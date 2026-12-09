@@ -15,7 +15,7 @@ use std::f32::consts::{PI, TAU};
 use std::sync::mpsc;
 
 const VARIANTS: usize = 3;
-const KINDS: usize = 7;
+const KINDS: usize = 9;
 /// Bank slots after the per-kind sounds: muffled far-away rifle shots.
 const DISTANT_BASE: usize = KINDS * VARIANTS;
 const DISTANT_VARIANTS: usize = 4;
@@ -358,6 +358,36 @@ fn synth_explosion(sr: f32, seed: u32) -> Vec<f32> {
     finish(out, sr)
 }
 
+/// Rocket launch: an ignition pop, then a roaring whoosh that falls in pitch
+/// as the rocket flies away.
+fn synth_rocket(sr: f32, seed: u32) -> Vec<f32> {
+    let n = (1.6 * sr) as usize;
+    let mut rng = Rng(seed.wrapping_mul(668265263).max(1));
+    let mut out = vec![0.0f32; n];
+    let (mut lo, mut bp) = (0.0f32, 0.0f32);
+    let a_pop = lp_coef(3000.0, sr);
+    let mut pop_lp = 0.0f32;
+    let mut phase = 0.0f32;
+    for (i, o) in out.iter_mut().enumerate() {
+        let t = i as f32 / sr;
+        let nz = rng.next();
+        pop_lp += a_pop * (nz - pop_lp);
+        let pop = pop_lp * 1.6 * (-t / 0.015).exp();
+        phase += 85.0 * (1.0 + (-t / 0.02).exp()) / sr;
+        let thump = (phase * TAU).sin() * 0.8 * (-t / 0.05).exp();
+        // Roar: band-passed noise, centre sweeping 1800 -> 500 Hz.
+        let fc = 500.0 + 1300.0 * (-t / 0.5).exp();
+        let f = 2.0 * (PI * fc / sr).sin();
+        let hp = nz - lo - 0.5 * bp;
+        bp += f * hp;
+        lo += f * bp;
+        let env = (t / 0.03).min(1.0) * (-t / 0.5).exp();
+        *o = pop + thump + bp * 1.4 * env;
+    }
+    add_echoes(&mut out, sr, &[(0.18, 0.3), (0.45, 0.15)]);
+    finish(out, sr)
+}
+
 /// Sample-bank index for a sound kind and variant.
 fn bank_index(kind: SoundKind, variant: usize) -> usize {
     kind as usize * VARIANTS + variant
@@ -372,6 +402,8 @@ fn base_gain(kind: SoundKind) -> f32 {
         SoundKind::Clash => 0.30,
         SoundKind::Cannon => 1.0,
         SoundKind::Explosion => 0.9,
+        SoundKind::Rocket => 0.7,
+        SoundKind::Mortar => 0.75,
     }
 }
 
@@ -381,6 +413,8 @@ fn heavy_rate(kind: SoundKind) -> Option<f32> {
         SoundKind::Sniper => Some(5.0),
         SoundKind::Cannon => Some(4.0),
         SoundKind::Explosion => Some(5.0),
+        SoundKind::Rocket => Some(4.0),
+        SoundKind::Mortar => Some(4.0),
         _ => None,
     }
 }
@@ -417,6 +451,11 @@ fn build_bank(sr: f32) -> Vec<Vec<f32>> {
         dur: 3.0, crack_decay: 0.008, crack_gain: 0.9, body_hz: 36.0, body_decay: 0.22, body_gain: 1.6,
         tail_decay: 0.6, tail_lp: 520.0, tail_gain: 1.0, echoes: &[(0.22, 0.45), (0.55, 0.28), (1.0, 0.16), (1.6, 0.08)],
     };
+    // Mortar: a hollow, low "thoomp" out of the tube with little crack.
+    let mortar = GunParams {
+        dur: 2.0, crack_decay: 0.003, crack_gain: 0.25, body_hz: 58.0, body_decay: 0.11, body_gain: 1.5,
+        tail_decay: 0.25, tail_lp: 450.0, tail_gain: 0.7, echoes: &[(0.2, 0.35), (0.5, 0.2), (0.9, 0.1)],
+    };
     let mut bank = Vec::new();
     // Order must match SoundKind discriminants.
     for k in 0..KINDS as u32 {
@@ -429,7 +468,9 @@ fn build_bank(sr: f32) -> Vec<Vec<f32>> {
                 3 => synth_gun(sr, seed, &pistol),
                 4 => synth_sword(sr, seed),
                 5 => synth_gun(sr, seed, &cannon),
-                _ => synth_explosion(sr, seed),
+                6 => synth_explosion(sr, seed),
+                7 => synth_rocket(sr, seed),
+                _ => synth_gun(sr, seed, &mortar),
             });
         }
     }
@@ -597,7 +638,9 @@ fn kind_of(k: usize) -> SoundKind {
         3 => SoundKind::Pistol,
         4 => SoundKind::Clash,
         5 => SoundKind::Cannon,
-        _ => SoundKind::Explosion,
+        6 => SoundKind::Explosion,
+        7 => SoundKind::Rocket,
+        _ => SoundKind::Mortar,
     }
 }
 
@@ -605,7 +648,7 @@ fn kind_of(k: usize) -> SoundKind {
 pub fn export_bank(dir: &std::path::Path) -> std::io::Result<()> {
     let sr = 48_000.0;
     let bank = build_bank(sr);
-    let names = ["rifle", "sniper", "lmg", "pistol", "sword", "cannon", "explosion"];
+    let names = ["rifle", "sniper", "lmg", "pistol", "sword", "cannon", "explosion", "rocket", "mortar"];
     std::fs::create_dir_all(dir)?;
     for (i, s) in bank.iter().enumerate() {
         let name = if i < DISTANT_BASE {

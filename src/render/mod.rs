@@ -135,6 +135,8 @@ pub struct Renderer {
     decals_need_clear: bool,
     wall_tex: wgpu::Texture,
     wall_version: u64,
+    wall_hp_version: u64,
+    wall_hp_time: f32,
     wall_staging: Vec<u8>,
     unit_buf: GrowBuffer,
     fx_buf: GrowBuffer,
@@ -427,6 +429,8 @@ impl Renderer {
             decals_need_clear: true,
             wall_tex,
             wall_version: 0,
+            wall_hp_version: 0,
+            wall_hp_time: 0.0,
             wall_staging: vec![0; NAV_W * NAV_W * 4],
             unit_buf: GrowBuffer::new(device, "units", vb, 1 << 20),
             fx_buf: GrowBuffer::new(device, "fx", vb, 1 << 20),
@@ -614,8 +618,13 @@ impl Renderer {
         queue.write_buffer(&self.globals_buf, 0, bytemuck::bytes_of(&globals));
 
         // ---- walls
-        if world.walls.version != self.wall_version {
+        // Layout changes upload at once; hit-point-only changes (damage, repair)
+        // at most a few times a second.
+        let hp_due = world.walls.hp_version != self.wall_hp_version && (time - self.wall_hp_time).abs() > 0.2;
+        if world.walls.version != self.wall_version || hp_due {
             self.wall_version = world.walls.version;
+            self.wall_hp_version = world.walls.hp_version;
+            self.wall_hp_time = time;
             for i in 0..NAV_W * NAV_W {
                 self.wall_staging[i * 4] = world.walls.tile[i];
                 self.wall_staging[i * 4 + 1] = (world.walls.hp_frac(i) * 255.0) as u8;
@@ -732,9 +741,17 @@ impl Renderer {
         for tr in &world.tracers {
             let k = (tr.t / tr.dur).min(1.0);
             let dir = (tr.to - tr.from).normalize_or_zero();
-            let head = tr.from.lerp(tr.to, k);
+            let mut head = tr.from.lerp(tr.to, k);
             let travelled = tr.from.distance(head);
-            let tail = head - dir * tr.len.min(travelled.max(0.3));
+            let mut tail = head - dir * tr.len.min(travelled.max(0.3));
+            if tr.style == 2 {
+                // Mortar shell: fake an arc by lifting it toward the top of the
+                // screen mid-flight (reads as height with the top-left light).
+                let lift = |kk: f32| glam::Vec2::new(0.0, -4.0 * kk * (1.0 - kk) * tr.from.distance(tr.to) * 0.22);
+                let k0 = (k - 0.03).max(0.0);
+                tail = tr.from.lerp(tr.to, k0) + lift(k0);
+                head += lift(k);
+            }
             self.fx_scratch.push(FxInstance {
                 a: tail.to_array(),
                 b: head.to_array(),

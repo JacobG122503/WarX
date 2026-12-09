@@ -62,6 +62,10 @@ pub struct Tracer {
     pub len: f32,
     /// Explosion radius on arrival (0 = plain bullet).
     pub splash: f32,
+    /// Fraction of armor the explosion ignores.
+    pub pierce: f32,
+    /// 0 bullet, 1 rocket (smoke trail), 2 mortar shell (arcs).
+    pub style: u8,
 }
 
 #[derive(Default)]

@@ -57,6 +57,8 @@ pub struct Walls {
     pub hp: Vec<f32>,
     /// Bumped whenever the layout changes (render upload + flow invalidation).
     pub version: u64,
+    /// Bumped when only hit points change (damage / repair shading).
+    pub hp_version: u64,
 }
 
 impl Default for Walls {
@@ -67,7 +69,7 @@ impl Default for Walls {
 
 impl Walls {
     pub fn new() -> Self {
-        Self { tile: vec![0; NAV_W * NAV_W], hp: vec![0.0; NAV_W * NAV_W], version: 1 }
+        Self { tile: vec![0; NAV_W * NAV_W], hp: vec![0.0; NAV_W * NAV_W], version: 1, hp_version: 0 }
     }
 
     pub fn clear(&mut self) {
@@ -144,6 +146,7 @@ impl Walls {
             return false;
         }
         self.hp[idx] -= amount;
+        self.hp_version += 1;
         if self.hp[idx] <= 0.0 {
             self.tile[idx] = 0;
             self.hp[idx] = 0.0;
@@ -151,6 +154,24 @@ impl Walls {
             return true;
         }
         false
+    }
+
+    /// Engineers: restore hit points of an existing defense.
+    pub fn repair(&mut self, idx: usize, amount: f32) {
+        let t = Tile::from_u8(self.tile[idx]);
+        if t != Tile::Empty && self.hp[idx] < t.max_hp() {
+            self.hp[idx] = (self.hp[idx] + amount).min(t.max_hp());
+            self.hp_version += 1;
+        }
+    }
+
+    /// Engineers: lay the foundation of a new defense (starts weak, then gets repaired up).
+    pub fn build(&mut self, idx: usize, t: Tile) {
+        if self.tile[idx] == 0 && t != Tile::Empty {
+            self.tile[idx] = t as u8;
+            self.hp[idx] = t.max_hp() * 0.12;
+            self.version += 1;
+        }
     }
 
     pub fn hp_frac(&self, idx: usize) -> f32 {

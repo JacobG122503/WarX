@@ -10,6 +10,10 @@ pub enum Kind {
     Heavy = 3,
     Medic = 4,
     Tank = 5,
+    Rocket = 6,
+    MortarNest = 7,
+    MgNest = 8,
+    Engineer = 9,
 }
 
 pub struct Stats {
@@ -44,9 +48,17 @@ pub struct Stats {
     pub wall_damage: f32,
     /// Explosion radius of each shot, m (0 = no splash).
     pub splash: f32,
+    /// Fraction of the target's armor ignored (anti-armor weapons).
+    pub pierce: f32,
+    /// Won't fire at targets closer than this, m.
+    pub min_range: f32,
+    /// Lobs shells: needs no line of sight and ignores cover.
+    pub indirect: bool,
+    /// Repair / build rate, HP per second (engineers only).
+    pub repair: f32,
 }
 
-pub const KIND_COUNT: usize = 6;
+pub const KIND_COUNT: usize = 10;
 
 pub static STATS: [Stats; KIND_COUNT] = [
     Stats {
@@ -68,6 +80,10 @@ pub static STATS: [Stats; KIND_COUNT] = [
         heal: 0.0,
         wall_damage: 12.0,
         splash: 0.0,
+        pierce: 0.0,
+        min_range: 0.0,
+        indirect: false,
+        repair: 0.0,
     },
     Stats {
         name: "Sniper",
@@ -88,6 +104,10 @@ pub static STATS: [Stats; KIND_COUNT] = [
         heal: 0.0,
         wall_damage: 25.0,
         splash: 0.0,
+        pierce: 0.0,
+        min_range: 0.0,
+        indirect: false,
+        repair: 0.0,
     },
     Stats {
         name: "Swordsman",
@@ -108,6 +128,10 @@ pub static STATS: [Stats; KIND_COUNT] = [
         heal: 0.0,
         wall_damage: 30.0,
         splash: 0.0,
+        pierce: 0.0,
+        min_range: 0.0,
+        indirect: false,
+        repair: 0.0,
     },
     Stats {
         name: "Heavy",
@@ -128,6 +152,10 @@ pub static STATS: [Stats; KIND_COUNT] = [
         heal: 0.0,
         wall_damage: 40.0,
         splash: 0.0,
+        pierce: 0.0,
+        min_range: 0.0,
+        indirect: false,
+        repair: 0.0,
     },
     Stats {
         name: "Medic",
@@ -148,6 +176,10 @@ pub static STATS: [Stats; KIND_COUNT] = [
         heal: 14.0,
         wall_damage: 6.0,
         splash: 0.0,
+        pierce: 0.0,
+        min_range: 0.0,
+        indirect: false,
+        repair: 0.0,
     },
     Stats {
         name: "Tank",
@@ -167,15 +199,139 @@ pub static STATS: [Stats; KIND_COUNT] = [
         melee: false,
         heal: 0.0,
         wall_damage: 260.0,
-        splash: 4.0,
+        splash: 3.2,
+        pierce: 0.0,
+        min_range: 0.0,
+        indirect: false,
+        repair: 0.0,
+    },
+    Stats {
+        name: "Rocket Soldier",
+        blurb: "Anti-armor rockets: wrecks tanks and nests, weak against infantry.",
+        hp: 100.0,
+        speed: 3.3,
+        radius: 0.45,
+        range: 80.0,
+        acquire: 90.0,
+        damage: 420.0,
+        cooldown: 5.0,
+        burst: 1,
+        burst_interval: 0.0,
+        accuracy: 0.8,
+        armor: 0.0,
+        bullet_speed: 85.0,
+        melee: false,
+        heal: 0.0,
+        wall_damage: 60.0,
+        splash: 2.0,
+        pierce: 0.85,
+        min_range: 0.0,
+        indirect: false,
+        repair: 0.0,
+    },
+    Stats {
+        name: "Mortar Nest",
+        blurb: "Lobs shells over walls from long range. Can't move or fire up close.",
+        hp: 800.0,
+        speed: 0.0,
+        radius: 1.15,
+        range: 170.0,
+        acquire: 175.0,
+        damage: 150.0,
+        cooldown: 5.5,
+        burst: 1,
+        burst_interval: 0.0,
+        accuracy: 0.45,
+        armor: 0.5,
+        bullet_speed: 75.0,
+        melee: false,
+        heal: 0.0,
+        wall_damage: 0.0,
+        splash: 5.0,
+        pierce: 0.0,
+        min_range: 28.0,
+        indirect: true,
+        repair: 0.0,
+    },
+    Stats {
+        name: "MG Nest",
+        blurb: "Fortified machine gun. Can't move; long bursts over a wide arc.",
+        hp: 1100.0,
+        speed: 0.0,
+        radius: 1.15,
+        range: 70.0,
+        acquire: 75.0,
+        damage: 15.0,
+        cooldown: 1.1,
+        burst: 14,
+        burst_interval: 0.07,
+        accuracy: 0.42,
+        armor: 0.6,
+        bullet_speed: 330.0,
+        melee: false,
+        heal: 0.0,
+        wall_damage: 0.0,
+        splash: 0.0,
+        pierce: 0.0,
+        min_range: 0.0,
+        indirect: false,
+        repair: 0.0,
+    },
+    Stats {
+        name: "Engineer",
+        blurb: "Builds sandbags and walls, repairs defenses, tanks and nests.",
+        hp: 100.0,
+        speed: 3.7,
+        radius: 0.45,
+        range: 22.0,
+        acquire: 26.0,
+        damage: 11.0,
+        cooldown: 1.1,
+        burst: 1,
+        burst_interval: 0.0,
+        accuracy: 0.45,
+        armor: 0.0,
+        bullet_speed: 260.0,
+        melee: false,
+        heal: 0.0,
+        wall_damage: 30.0,
+        splash: 0.0,
+        pierce: 0.0,
+        min_range: 0.0,
+        indirect: false,
+        repair: 70.0,
     },
 ];
 
 impl Kind {
-    pub const ALL: [Kind; KIND_COUNT] = [Kind::Infantry, Kind::Sniper, Kind::Swordsman, Kind::Heavy, Kind::Medic, Kind::Tank];
+    /// Display / hotkey order (not the same as the stored discriminants).
+    pub const ALL: [Kind; KIND_COUNT] = [
+        Kind::Infantry,
+        Kind::Sniper,
+        Kind::Swordsman,
+        Kind::Heavy,
+        Kind::Medic,
+        Kind::Rocket,
+        Kind::Engineer,
+        Kind::Tank,
+        Kind::MgNest,
+        Kind::MortarNest,
+    ];
 
     pub fn from_u8(v: u8) -> Option<Kind> {
-        Self::ALL.get(v as usize).copied()
+        Self::ALL.iter().copied().find(|k| *k as u8 == v)
+    }
+
+    /// Emplacements that never move.
+    #[inline]
+    pub fn is_static(self) -> bool {
+        matches!(self, Kind::MgNest | Kind::MortarNest)
+    }
+
+    /// Vehicles and emplacements: repaired by engineers, not healed by medics.
+    #[inline]
+    pub fn is_machine(self) -> bool {
+        matches!(self, Kind::Tank | Kind::MgNest | Kind::MortarNest)
     }
 
     #[inline]

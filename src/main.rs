@@ -232,16 +232,20 @@ impl App {
                 game.zoom_by(0.8, c);
             }
             KeyCode::Tab => game.team = (game.team + 1) % sim::MAX_TEAMS as u8,
-            KeyCode::Digit1 => game.select(Tool::Troop(Kind::Infantry)),
-            KeyCode::Digit2 => game.select(Tool::Troop(Kind::Sniper)),
-            KeyCode::Digit3 => game.select(Tool::Troop(Kind::Swordsman)),
-            KeyCode::Digit4 => game.select(Tool::Troop(Kind::Heavy)),
-            KeyCode::Digit5 => game.select(Tool::Troop(Kind::Medic)),
-            KeyCode::Digit6 => game.select(Tool::Troop(Kind::Tank)),
-            KeyCode::Digit7 => game.select(Tool::Defense(Tile::Wall)),
-            KeyCode::Digit8 => game.select(Tool::Defense(Tile::Sandbag)),
-            KeyCode::Digit9 => game.select(Tool::Defense(Tile::Wire)),
-            KeyCode::Digit0 | KeyCode::KeyX => game.select(Tool::Erase),
+            KeyCode::Digit1 => game.select(Tool::Troop(Kind::ALL[0])),
+            KeyCode::Digit2 => game.select(Tool::Troop(Kind::ALL[1])),
+            KeyCode::Digit3 => game.select(Tool::Troop(Kind::ALL[2])),
+            KeyCode::Digit4 => game.select(Tool::Troop(Kind::ALL[3])),
+            KeyCode::Digit5 => game.select(Tool::Troop(Kind::ALL[4])),
+            KeyCode::Digit6 => game.select(Tool::Troop(Kind::ALL[5])),
+            KeyCode::Digit7 => game.select(Tool::Troop(Kind::ALL[6])),
+            KeyCode::Digit8 => game.select(Tool::Troop(Kind::ALL[7])),
+            KeyCode::Digit9 => game.select(Tool::Troop(Kind::ALL[8])),
+            KeyCode::Digit0 => game.select(Tool::Troop(Kind::ALL[9])),
+            KeyCode::KeyZ => game.select(Tool::Defense(Tile::Wall)),
+            KeyCode::KeyC => game.select(Tool::Defense(Tile::Sandbag)),
+            KeyCode::KeyV => game.select(Tool::Defense(Tile::Wire)),
+            KeyCode::KeyX => game.select(Tool::Erase),
             KeyCode::Escape => game.select(Tool::None),
             KeyCode::KeyQ => game.place_mode = PlaceMode::Formation,
             KeyCode::KeyE => game.place_mode = PlaceMode::Brush,
@@ -438,6 +442,8 @@ fn screenshot(args: &[String]) {
         "stress10" => game.load_stress(10_000),
         "cover" => scenarios::cover_test(&mut game.world),
         "tanks" => scenarios::tank_test(&mut game.world),
+        "newtroops" => scenarios::new_troops_test(&mut game.world),
+        "antitank" => scenarios::antitank_test(&mut game.world),
         _ => game.load_demo(),
     }
     game.toast = None;
@@ -564,6 +570,10 @@ fn screenshot(args: &[String]) {
         if n > 0 {
             let c = game.world.centroids[t].unwrap_or_default();
             println!("  team {t}: {n} left {:?}, center ({:.0}, {:.0}), kills {}", game.world.counts[t], c.x, c.y, game.world.kills[t]);
+            let machines: Vec<f32> = game.world.units.iter().filter(|u| u.team as usize == t && u.kind.is_machine()).map(|u| u.hp / u.kind.stats().hp).collect();
+            if !machines.is_empty() {
+                println!("    machines avg hp {:.0}%", 100.0 * machines.iter().sum::<f32>() / machines.len() as f32);
+            }
         }
     }
 }

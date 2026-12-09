@@ -20,8 +20,9 @@ The first build takes a minute or two. After that it's fast.
 | Pick a troop or defense, then drag | Place it. The tool is put away afterwards |
 | Hold Shift while placing | Keep the tool selected to place more |
 | Esc, or click the selected card again | Put the tool away |
-| 1–6 | Infantry, Sniper, Swordsman, Heavy, Medic, Tank |
-| 7 / 8 / 9 / 0 (or X) | Wall, Sandbags, Barbed Wire, Eraser |
+| 1–7 | Infantry, Sniper, Swordsman, Heavy, Medic, Rocket Soldier, Engineer |
+| 8 / 9 / 0 | Tank, MG Nest, Mortar Nest |
+| Z / C / V / X | Wall, Sandbags, Barbed Wire, Eraser |
 | Q / E | Formation / Brush placement |
 | Space | Start / pause / resume |
 | R | Reset the battle to the moment you pressed Start |
@@ -48,8 +49,15 @@ Presets are stored in `~/Library/Application Support/WarX/presets/`.
 - **Swordsman**: armored, fast melee charger.
 - **Heavy**: LMG gunner that fires 8-round bursts. Slow and armored.
 - **Medic**: heals wounded allies nearby, hangs back, carries a weak pistol.
+- **Rocket Soldier**: anti-armor rockets that wreck tanks and nests, but are poor against infantry.
+  Picks armored targets first.
+- **Engineer**: builds and repairs. It constantly weighs what's most useful: repairing a damaged
+  tank or nest, walling off a mortar nest, sandbagging an MG nest, fixing damaged defenses,
+  digging in early in the battle, or shooting back when an enemy gets close.
 - **Tank**: heavily armored cannon. Shells explode on impact, hurting every enemy nearby and smashing defenses.
   Drives over barbed wire and grinds through sandbags and walls.
+- **MG Nest**: fixed, fortified machine gun that fires long bursts.
+- **Mortar Nest**: fixed. Lobs shells over walls at long range, but can't hit anything closer than 28 m.
 
 Ranged troops placed right behind sandbags dig in and hold that position, letting the enemy come to them.
 If no enemy shows up for 25 seconds, they leave cover and advance.
@@ -78,3 +86,4 @@ cargo run --release -- --export-sounds sounds/                # write every synt
 - `src/game.rs`: tools, battle phases, input handling.
 - `src/audio.rs`: procedural gunfire and battle ambience (cpal).
 - `src/presets.rs`: saving and loading layouts.
+- `TODO.txt`: ideas for later.

@@ -99,6 +99,21 @@ fn section(ui: &mut egui::Ui, title: &str) {
 /// Tiny procedural troop icon.
 fn paint_kind_icon(p: &egui::Painter, c: Pos2, r: f32, kind: Kind, team: Color32) {
     let gun = Color32::from_rgb(20, 20, 22);
+    if kind.is_static() {
+        // Sandbag ring with the weapon inside.
+        let bag = Color32::from_rgb(120, 98, 60);
+        p.circle_stroke(c, r * 1.05, Stroke::new(r * 0.45, bag));
+        p.circle_filled(c, r * 0.8, Color32::from_rgb(40, 34, 26));
+        if kind == Kind::MgNest {
+            p.line_segment([c, c + Vec2::new(r * 1.7, 0.0)], Stroke::new(r * 0.2, Color32::from_rgb(20, 20, 22)));
+            p.circle_filled(c - Vec2::new(r * 0.3, 0.0), r * 0.38, team);
+        } else {
+            p.line_segment([c - Vec2::new(r * 0.1, 0.0), c + Vec2::new(r * 0.7, 0.0)], Stroke::new(r * 0.38, Color32::from_rgb(30, 32, 30)));
+            p.circle_filled(c + Vec2::new(-r * 0.45, -r * 0.4), r * 0.26, team);
+            p.circle_filled(c + Vec2::new(-r * 0.45, r * 0.4), r * 0.26, team);
+        }
+        return;
+    }
     if kind == Kind::Tank {
         // Hull, tracks, turret and barrel.
         let hull = Rect::from_center_size(c, Vec2::new(r * 2.3, r * 1.7));
@@ -133,7 +148,16 @@ fn paint_kind_icon(p: &egui::Painter, c: Pos2, r: f32, kind: Kind, team: Color32
             p.line_segment([c + Vec2::new(r * 0.1, r * 0.25), c + Vec2::new(r * 1.8, r * 0.25)], Stroke::new(r * 0.3, gun));
             p.circle_filled(c, r * 0.58, Color32::from_rgb(28, 28, 30));
         }
-        Kind::Tank => {}
+        Kind::Tank | Kind::MgNest | Kind::MortarNest => {}
+        Kind::Rocket => {
+            p.line_segment([c + Vec2::new(-r * 0.9, r * 0.45), c + Vec2::new(r * 1.7, r * 0.45)], Stroke::new(r * 0.32, Color32::from_rgb(52, 58, 38)));
+            p.circle_filled(c, r * 0.52, Color32::from_rgb(60, 66, 44));
+        }
+        Kind::Engineer => {
+            p.line_segment([c + Vec2::new(r * 0.2, r * 0.3), c + Vec2::new(r * 1.2, r * 0.3)], Stroke::new(r * 0.16, gun));
+            p.circle_filled(c, r * 0.55, Color32::from_rgb(230, 170, 30));
+            p.line_segment([c - Vec2::new(r * 0.55, 0.0), c + Vec2::new(r * 0.55, 0.0)], Stroke::new(r * 0.12, Color32::from_rgb(150, 105, 15)));
+        }
         Kind::Medic => {
             p.circle_filled(c, r * 0.55, Color32::from_rgb(230, 230, 226));
             p.rect_filled(Rect::from_center_size(c, Vec2::new(r * 0.6, r * 0.18)), 0.0, Color32::from_rgb(200, 20, 20));
@@ -430,17 +454,15 @@ fn left_panel(ctx: &egui::Context, game: &mut Game) {
             section(ui, "TROOPS");
             let team_c = team_color32(game.team as usize);
             for (i, kind) in Kind::ALL.iter().enumerate() {
+                if i == 7 {
+                    section(ui, "VEHICLES & EMPLACEMENTS");
+                }
                 let s = kind.stats();
                 let sel = game.tool == Tool::Troop(*kind);
-                let sub = if s.melee {
-                    format!("HP {}  ·  melee  ·  {:.1} m/s", s.hp as i32, s.speed)
-                } else if s.heal > 0.0 {
-                    format!("HP {}  ·  heals {}/s  ·  {:.1} m/s", s.hp as i32, s.heal as i32, s.speed)
-                } else {
-                    format!("HP {}  ·  range {} m  ·  {:.1} m/s", s.hp as i32, s.range as i32, s.speed)
-                };
+                let sub = troop_subtitle(*kind);
                 let k = *kind;
-                let resp = tool_card(ui, sel, s.name, &format!("{}", i + 1), &sub, |p, r| {
+                let key = format!("{}", (i + 1) % 10);
+                let resp = tool_card(ui, sel, s.name, &key, &sub, |p, r| {
                     paint_kind_icon(p, r.center() - Vec2::new(3.0, 0.0), 7.5, k, team_c)
                 });
                 if resp.on_hover_text(s.blurb).clicked() {
@@ -473,10 +495,10 @@ fn left_panel(ctx: &egui::Context, game: &mut Game) {
 
             section(ui, "DEFENSES");
             let defs: [(Option<Tile>, &str, &str, &str); 4] = [
-                (Some(Tile::Wall), "Wall", "7", "Blocks movement and bullets"),
-                (Some(Tile::Sandbag), "Sandbags", "8", "Cover; can be shot over"),
-                (Some(Tile::Wire), "Barbed Wire", "9", "Slows troops to a crawl"),
-                (None, "Eraser", "0", "Removes troops & defenses"),
+                (Some(Tile::Wall), "Wall", "Z", "Blocks movement and bullets"),
+                (Some(Tile::Sandbag), "Sandbags", "C", "Cover; can be shot over"),
+                (Some(Tile::Wire), "Barbed Wire", "V", "Slows troops to a crawl"),
+                (None, "Eraser", "X", "Removes troops & defenses"),
             ];
             for (t, name, key, sub) in defs {
                 let tool = match t {
@@ -518,7 +540,8 @@ fn left_panel(ctx: &egui::Context, game: &mut Game) {
                 ("Drag with a tool", "place / draw"),
                 ("Shift while placing", "keep tool"),
                 ("Esc", "put tool away"),
-                ("1–6  /  7–9  /  0", "troops / defenses / eraser"),
+                ("1–9, 0", "troops"),
+                ("Z  /  C  /  V  /  X", "wall / sandbag / wire / erase"),
                 ("Space", "start / pause"),
                 ("R", "reset battle"),
                 ("F", "fit map"),
@@ -534,6 +557,23 @@ fn left_panel(ctx: &egui::Context, game: &mut Game) {
             }
         });
     });
+}
+
+fn troop_subtitle(kind: Kind) -> String {
+    let s = kind.stats();
+    if s.melee {
+        format!("HP {}  ·  melee  ·  {:.1} m/s", s.hp as i32, s.speed)
+    } else if s.heal > 0.0 {
+        format!("HP {}  ·  heals {}/s  ·  {:.1} m/s", s.hp as i32, s.heal as i32, s.speed)
+    } else if s.repair > 0.0 {
+        format!("HP {}  ·  builds & repairs", s.hp as i32)
+    } else if s.min_range > 0.0 {
+        format!("HP {}  ·  {}–{} m  ·  fixed", s.hp as i32, s.min_range as i32, s.range as i32)
+    } else if kind.is_static() {
+        format!("HP {}  ·  range {} m  ·  fixed", s.hp as i32, s.range as i32)
+    } else {
+        format!("HP {}  ·  {} m  ·  {:.1} m/s", s.hp as i32, s.range as i32, s.speed)
+    }
 }
 
 fn keep_hint(ui: &mut egui::Ui) {
@@ -666,9 +706,12 @@ fn army_panel(ctx: &egui::Context, game: &mut Game) {
                             });
                         });
                         ui.add_space(2.0);
-                        for (k, kind) in Kind::ALL.iter().enumerate() {
-                            let n = w.counts[t][k];
-                            let c = if n > 0 { TEXT } else { TEXT_DIM };
+                        for kind in Kind::ALL.iter() {
+                            let n = w.counts[t][*kind as usize];
+                            if n == 0 {
+                                continue;
+                            }
+                            let c = TEXT;
                             ui.horizontal(|ui| {
                                 ui.add_space(18.0);
                                 ui.label(RichText::new(kind.name()).size(13.5).color(c));
@@ -756,6 +799,26 @@ fn overlays(ctx: &egui::Context, game: &mut Game) {
     // Centered over the free map area.
     let free = ctx.available_rect();
     let center_off = free.center() - ctx.screen_rect().center();
+
+    // Scale bar in the bottom-left corner of the map.
+    {
+        let target_pt = 110.0;
+        let nice = [1.0f32, 2.0, 5.0, 10.0, 20.0, 50.0, 100.0, 200.0, 500.0];
+        let meters = nice.iter().copied().min_by(|a, b| (a * zoom_pt - target_pt).abs().total_cmp(&(b * zoom_pt - target_pt).abs())).unwrap_or(10.0);
+        let len = meters * zoom_pt;
+        let a = Pos2::new(free.left() + 22.0, free.bottom() - 22.0);
+        let b = a + Vec2::new(len, 0.0);
+        let shadow = Stroke::new(4.0_f32, Color32::from_black_alpha(110));
+        let line = Stroke::new(2.0_f32, Color32::from_gray(225));
+        for s in [shadow, line] {
+            painter.line_segment([a, b], s);
+            painter.line_segment([a, a - Vec2::new(0.0, 7.0)], s);
+            painter.line_segment([b, b - Vec2::new(0.0, 7.0)], s);
+        }
+        let label = format!("{} m", meters as i32);
+        painter.text(Pos2::new((a.x + b.x) * 0.5 + 1.0, a.y - 5.0), Align2::CENTER_BOTTOM, &label, FontId::new(13.5, semi()), Color32::from_black_alpha(150));
+        painter.text(Pos2::new((a.x + b.x) * 0.5, a.y - 6.0), Align2::CENTER_BOTTOM, label, FontId::new(13.5, semi()), Color32::from_gray(230));
+    }
 
     if let Some((msg, t)) = &game.toast {
         let a = (*t).min(1.0);

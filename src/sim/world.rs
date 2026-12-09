@@ -43,7 +43,16 @@ pub struct Unit {
     pub seed: u16,
     /// Seconds since this unit last had an enemy target.
     pub idle: f32,
+    /// Engineer job (TASK_*), and the wall cell it concerns.
+    pub task: u8,
+    pub task_cell: u32,
 }
+
+pub const TASK_NONE: u8 = 0;
+pub const TASK_REPAIR_UNIT: u8 = 1;
+pub const TASK_REPAIR_CELL: u8 = 2;
+pub const TASK_BUILD_SANDBAG: u8 = 3;
+pub const TASK_BUILD_WALL: u8 = 4;
 
 impl Unit {
     #[inline]
@@ -61,6 +70,10 @@ pub fn muzzle_offset(kind: Kind) -> (f32, f32) {
         Kind::Heavy => (1.75, 0.25),
         Kind::Medic => (0.95, 0.28),
         Kind::Tank => (1.95, 0.0),
+        Kind::Rocket => (1.7, 0.45),
+        Kind::Engineer => (1.1, 0.28),
+        Kind::MgNest => (1.3, 0.0),
+        Kind::MortarNest => (0.6, 0.0),
     }
 }
 
@@ -74,6 +87,8 @@ pub enum SoundKind {
     Clash = 4,
     Cannon = 5,
     Explosion = 6,
+    Rocket = 7,
+    Mortar = 8,
 }
 
 /// Something audible happened at `pos` (drained by the audio system each frame).
@@ -89,6 +104,10 @@ enum Ev {
     Fire { shooter: u32, target: u32 },
     Heal { target: u32, amount: f32 },
     Wall { cell: u32, dmg: f32, pos: Vec2 },
+    /// Engineer fixing a vehicle / emplacement.
+    Repair { target: u32, amount: f32 },
+    RepairCell { cell: u32, amount: f32 },
+    Build { cell: u32, tile: u8 },
 }
 
 #[derive(Clone)]
@@ -128,6 +147,7 @@ struct Ctx<'a> {
     tgrid: &'a TargetGrid,
     flow: &'a FlowFields,
     dt: f32,
+    time: f32,
     present: u8,
     centroids: &'a [Option<Vec2>; MAX_TEAMS],
 }
@@ -196,6 +216,8 @@ impl World {
             flags: 0,
             seed: self.rng.u16(..),
             idle: 0.0,
+            task: TASK_NONE,
+            task_cell: 0,
         });
         true
     }
@@ -307,6 +329,7 @@ impl World {
                 tgrid: &self.tgrid,
                 flow: &self.flow,
                 dt,
+                time: self.time,
                 present: self.present,
                 centroids: &self.centroids,
             };
@@ -363,6 +386,46 @@ impl World {
                     }
                 }
             }
+            Ev::Repair { target, amount } => {
+                let r = self.rng.f32();
+                let u = &mut self.units[target as usize];
+                let max = u.kind.stats().hp;
+                if u.hp > 0.0 && u.hp < max {
+                    u.hp = (u.hp + amount).min(max);
+                    let p = u.pos;
+                    if r < 0.08 {
+                        self.weld_sparks(p);
+                    }
+                }
+            }
+            Ev::RepairCell { cell, amount } => {
+                self.walls.repair(cell as usize, amount);
+                if self.rng.f32() < 0.06 {
+                    let p = cell_center(cell as usize);
+                    self.weld_sparks(p);
+                }
+            }
+            Ev::Build { cell, tile } => {
+                let c = cell as usize;
+                if self.walls.tile[c] == 0 && self.cgrid.cell(c).is_empty() {
+                    self.walls.build(c, super::Tile::from_u8(tile));
+                    let p = cell_center(c);
+                    for _ in 0..4 {
+                        let a = self.rng.f32() * std::f32::consts::TAU;
+                        self.fx.spawn(Particle {
+                            pos: p,
+                            vel: Vec2::from_angle(a) * rr(&mut self.rng, 0.5, 1.5),
+                            life: 0.8,
+                            max_life: 0.8,
+                            size: 0.5,
+                            grow: 1.0,
+                            drag: 2.0,
+                            color: [0.50, 0.44, 0.33, 0.45],
+                            kind: PKind::Smoke,
+                        });
+                    }
+                }
+            }
             Ev::Wall { cell, dmg, pos } => {
                 let destroyed = self.walls.damage(cell as usize, dmg);
                 let n = if destroyed { 10 } else { 2 };
@@ -398,6 +461,23 @@ impl World {
     }
 
 
+    fn weld_sparks(&mut self, p: Vec2) {
+        for _ in 0..3 {
+            let a = self.rng.f32() * std::f32::consts::TAU;
+            self.fx.spawn(Particle {
+                pos: p + Vec2::new(rr(&mut self.rng, -0.4, 0.4), rr(&mut self.rng, -0.4, 0.4)),
+                vel: Vec2::from_angle(a) * rr(&mut self.rng, 1.0, 4.0),
+                life: 0.25,
+                max_life: 0.25,
+                size: 0.1,
+                grow: 0.0,
+                drag: 4.0,
+                color: [3.5, 2.8, 1.4, 1.0],
+                kind: PKind::Spark,
+            });
+        }
+    }
+
     fn fire(&mut self, s: usize, t: usize) {
         let su = self.units[s];
         let tu = self.units[t];
@@ -406,7 +486,14 @@ impl World {
         }
         let st = su.kind.stats();
         let ts = tu.kind.stats();
-        let delta = tu.pos - su.pos;
+        // Slow projectiles (rockets, shells) aim where the target is heading.
+        let aim = if !st.melee && st.bullet_speed < 200.0 {
+            let t_flight = tu.pos.distance(su.pos) / st.bullet_speed;
+            tu.pos + tu.vel * t_flight
+        } else {
+            tu.pos
+        };
+        let delta = aim - su.pos;
         let d = delta.length().max(1e-3);
         let dir = delta / d;
 
@@ -418,6 +505,10 @@ impl World {
                 Kind::Swordsman => SoundKind::Clash,
                 Kind::Infantry => SoundKind::Rifle,
                 Kind::Tank => SoundKind::Cannon,
+                Kind::Rocket => SoundKind::Rocket,
+                Kind::MortarNest => SoundKind::Mortar,
+                Kind::MgNest => SoundKind::Lmg,
+                Kind::Engineer => SoundKind::Pistol,
             };
             self.sounds.push(SoundEvent { pos: su.pos, kind });
         }
@@ -449,16 +540,21 @@ impl World {
         if tu.vel.length_squared() > 1.0 {
             p *= 0.8;
         }
-        let cover = self.walls.cover(tu.pos, dir);
+        let cover = if st.indirect { None } else { self.walls.cover(tu.pos, dir) };
         let cover_mult = if cover.is_some() { 0.45 } else { 1.0 };
         let roll = self.rng.f32();
         let (fwd, right) = muzzle_offset(su.kind);
         let muzzle = su.pos + su.dir * fwd * st.radius + su.right() * right * st.radius;
 
-        let (to, target, dmg, wall) = if roll < p * cover_mult {
-            let dmg = st.damage * (1.0 - ts.armor) * rr(&mut self.rng, 0.85, 1.15);
+        let (to, target, dmg, wall) = if st.indirect {
+            // Shells land around the target: close on a "hit", scattered on a miss.
+            let spread = if roll < p { 1.5 } else { 7.0 };
+            let off = Vec2::new(rr(&mut self.rng, -spread, spread), rr(&mut self.rng, -spread, spread));
+            (aim + off, NONE, 0.0, NONE)
+        } else if roll < p * cover_mult {
+            let dmg = st.damage * (1.0 - ts.armor * (1.0 - st.pierce)) * rr(&mut self.rng, 0.85, 1.15);
             let jitter = Vec2::new(rr(&mut self.rng, -0.2, 0.2), rr(&mut self.rng, -0.2, 0.2));
-            (tu.pos + jitter, t as u32, dmg, NONE)
+            (aim + jitter, t as u32, dmg, NONE)
         } else if let (Some(c), true) = (cover, roll < p) {
             let cx = (c % NAV_W) as f32;
             let cy = (c / NAV_W) as f32;
@@ -469,17 +565,25 @@ impl World {
             // A shell that misses still lands close and explodes.
             let side = Vec2::new(-dir.y, dir.x) * rr(&mut self.rng, -2.0, 2.0);
             let over = dir * rr(&mut self.rng, -1.5, 4.0);
-            (tu.pos + side + over, NONE, 0.0, NONE)
+            (aim + side + over, NONE, 0.0, NONE)
         } else {
             let side = Vec2::new(-dir.y, dir.x) * rr(&mut self.rng, -2.5, 2.5);
             let over = dir * rr(&mut self.rng, 0.5, 9.0);
-            (tu.pos + side + over, NONE, 0.0, NONE)
+            (aim + side + over, NONE, 0.0, NONE)
         };
         // Shells deal their damage through the explosion, wherever they land.
         let dmg = if st.splash > 0.0 { st.damage * rr(&mut self.rng, 0.9, 1.1) } else { dmg };
 
+        let style = match su.kind {
+            Kind::Rocket => 1,
+            Kind::MortarNest => 2,
+            _ => 0,
+        };
         let (width, color, len) = match su.kind {
             Kind::Tank => (0.22, [5.0, 3.4, 1.6], 2.2),
+            Kind::Rocket => (0.16, [6.0, 3.0, 1.0], 1.2),
+            Kind::MortarNest => (0.24, [3.0, 2.2, 1.3], 0.5),
+            Kind::MgNest => (0.075, [2.8, 1.45, 0.5], 6.0),
             Kind::Sniper => (0.10, [4.2, 3.2, 1.9], 16.0),
             Kind::Heavy => (0.075, [2.8, 1.45, 0.5], 6.0),
             Kind::Medic => (0.05, [1.8, 1.5, 0.9], 4.0),
@@ -500,6 +604,38 @@ impl World {
                 color,
                 len,
                 splash: st.splash,
+                pierce: st.pierce,
+                style,
+            });
+        }
+        if matches!(su.kind, Kind::Rocket | Kind::MortarNest) {
+            // Launch flash + smoke (rockets also blast smoke out the back).
+            let back = if su.kind == Kind::Rocket { su.pos - su.dir * 0.9 + su.right() * 0.2 } else { muzzle };
+            for _ in 0..5 {
+                let v = (back - su.pos).normalize_or_zero() * rr(&mut self.rng, 0.5, 3.0)
+                    + Vec2::new(rr(&mut self.rng, -0.8, 0.8), rr(&mut self.rng, -0.8, 0.8));
+                self.fx.spawn(Particle {
+                    pos: back,
+                    vel: v,
+                    life: 1.2,
+                    max_life: 1.2,
+                    size: 0.45,
+                    grow: 1.2,
+                    drag: 1.5,
+                    color: [0.70, 0.68, 0.64, 0.4],
+                    kind: PKind::Smoke,
+                });
+            }
+            self.fx.spawn(Particle {
+                pos: muzzle,
+                vel: Vec2::ZERO,
+                life: 0.1,
+                max_life: 0.1,
+                size: 1.2,
+                grow: 2.0,
+                drag: 0.0,
+                color: [6.0, 3.6, 1.6, 1.0],
+                kind: PKind::Glow,
             });
         }
         if su.kind == Kind::Tank {
@@ -608,11 +744,26 @@ impl World {
         let mut i = 0;
         while i < trs.len() {
             trs[i].t += dt;
+            if trs[i].style == 1 && self.rng.f32() < 0.6 {
+                let tr = trs[i];
+                let k = (tr.t / tr.dur).min(1.0);
+                self.fx.spawn(Particle {
+                    pos: tr.from.lerp(tr.to, k),
+                    vel: Vec2::new(rr(&mut self.rng, -0.3, 0.3), rr(&mut self.rng, -0.3, 0.3)),
+                    life: 0.9,
+                    max_life: 0.9,
+                    size: 0.22,
+                    grow: 0.8,
+                    drag: 1.0,
+                    color: [0.75, 0.73, 0.70, 0.35],
+                    kind: PKind::Smoke,
+                });
+            }
             if trs[i].t >= trs[i].dur {
                 let tr = trs.swap_remove(i);
                 let dir = (tr.to - tr.from).normalize_or_zero();
                 if tr.splash > 0.0 {
-                    self.explode(tr.to, tr.splash, tr.dmg, tr.team);
+                    self.explode(tr.to, tr.splash, tr.dmg, tr.team, tr.pierce, tr.target);
                 } else if tr.target != NONE {
                     let t = tr.target as usize;
                     if t < self.units.len() && self.units[t].hp > 0.0 {
@@ -665,7 +816,8 @@ impl World {
     }
 
     /// Shell impact: damages enemy troops and defenses in a radius.
-    fn explode(&mut self, at: Vec2, radius: f32, dmg: f32, team: u8) {
+    /// `direct`: the unit the shot hit squarely (takes full damage), or NONE.
+    fn explode(&mut self, at: Vec2, radius: f32, dmg: f32, team: u8, pierce: f32, direct: u32) {
         if self.sounds.len() < MAX_SOUND_EVENTS {
             self.sounds.push(SoundEvent { pos: at, kind: SoundKind::Explosion });
         }
@@ -674,6 +826,12 @@ impl World {
         let (cx, cy) = Walls::cell_of(at);
         let reach = (radius / CELL).ceil() as i32 + 1;
         let mut hits: Vec<(usize, f32, Vec2)> = Vec::new();
+        let direct = direct as usize;
+        if direct < self.units.len() && self.units[direct].hp > 0.0 && self.units[direct].team != team {
+            let u = &self.units[direct];
+            let armor = u.kind.stats().armor * (1.0 - pierce);
+            hits.push((direct, dmg * (1.0 - armor), (u.pos - at).normalize_or_zero()));
+        }
         for yy in (cy - reach)..=(cy + reach) {
             for xx in (cx - reach)..=(cx + reach) {
                 if !Walls::in_bounds(xx, yy) {
@@ -685,13 +843,13 @@ impl World {
                         continue;
                     }
                     let u = &self.units[j];
-                    if u.team == team || u.hp <= 0.0 {
+                    if u.team == team || u.hp <= 0.0 || j == direct {
                         continue;
                     }
                     let d2 = u.pos.distance_squared(at);
                     if d2 < r2 {
                         let fall = 1.0 - d2 / r2;
-                        let armor = u.kind.stats().armor * 0.6;
+                        let armor = u.kind.stats().armor * 0.6 * (1.0 - pierce);
                         hits.push((j, dmg * fall * (1.0 - armor), (u.pos - at).normalize_or_zero()));
                     }
                 }
@@ -872,6 +1030,189 @@ impl World {
     }
 }
 
+/// Engineer brain: score every job it could do right now and pick the best.
+/// Returns the unit to target (an enemy to shoot or a machine to repair).
+fn engineer_plan(i: usize, c: &Ctx, n: &mut Unit, enemy: u32) -> u32 {
+    let u = &c.units[i];
+    let s = u.kind.stats();
+    let team = u.team as usize;
+    let enemies = c.present & !(1u8 << team);
+    let mut best = 0.0f32;
+    let mut task = TASK_NONE;
+    let mut cell = 0u32;
+    let mut target = NONE;
+
+    // Self-defense beats everything when an enemy is close.
+    if enemy != NONE && c.units[enemy as usize].team != u.team {
+        let d = c.units[enemy as usize].pos.distance(u.pos);
+        if d <= s.range + 2.0 {
+            best = if d < 12.0 { 4.0 } else { 2.2 };
+        }
+    }
+
+    // A damaged tank or nest: worth more the more it's hurt and if it's fighting.
+    let (j, _) = c.tgrid.nearest(c.units, u.pos, 35.0, 1 << team, true, |j, _| {
+        let o = &c.units[j as usize];
+        o.kind.is_machine() && o.hp < o.kind.stats().hp * 0.95
+    });
+    if j != NONE {
+        let o = &c.units[j as usize];
+        let missing = 1.0 - o.hp / o.kind.stats().hp;
+        let d = o.pos.distance(u.pos);
+        let mut score = 1.0 + 3.0 * missing - d / 35.0;
+        if o.flags & F_ENGAGED != 0 {
+            score += 0.5;
+        }
+        if score > best {
+            best = score;
+            task = TASK_REPAIR_UNIT;
+            target = j;
+        }
+    }
+
+    // Damaged walls / sandbags / wire close by.
+    let (cx, cy) = Walls::cell_of(u.pos);
+    for yy in (cy - 6)..=(cy + 6) {
+        for xx in (cx - 6)..=(cx + 6) {
+            if !Walls::in_bounds(xx, yy) {
+                continue;
+            }
+            let idx = yy as usize * NAV_W + xx as usize;
+            if c.walls.tile[idx] == 0 {
+                continue;
+            }
+            let frac = c.walls.hp_frac(idx);
+            if frac >= 0.9 {
+                continue;
+            }
+            let d = cell_center(idx).distance(u.pos);
+            if d > 12.0 {
+                continue;
+            }
+            let score = 0.6 + 2.0 * (1.0 - frac) - d / 12.0;
+            if score > best {
+                best = score;
+                task = TASK_REPAIR_CELL;
+                cell = idx as u32;
+                target = NONE;
+            }
+        }
+    }
+
+    // Fortify: walls in front of mortar nests (they don't need to see), sandbags
+    // in front of MG nests (they shoot over them). Early on, dig in yourself.
+    if enemies != 0 {
+        if let Some(ep) = nearest_enemy_army(c, enemies, u.pos) {
+            let (jn, _) = c.tgrid.nearest(c.units, u.pos, 25.0, 1 << team, false, |j, _| c.units[j as usize].kind.is_static());
+            if jn != NONE {
+                let o = &c.units[jn as usize];
+                if let Some(d) = (ep - o.pos).try_normalize() {
+                    let (job, score) = if o.kind == Kind::MortarNest { (TASK_BUILD_WALL, 1.8) } else { (TASK_BUILD_SANDBAG, 1.6) };
+                    if score > best {
+                        if let Some(idx) = free_build_cell(c, o.pos + d * (o.kind.stats().radius + 1.8), d, 2) {
+                            best = score;
+                            task = job;
+                            cell = idx;
+                            target = NONE;
+                        }
+                    }
+                }
+            }
+            if c.time < 30.0 && best < 1.2 {
+                if let Some(d) = (ep - u.pos).try_normalize() {
+                    if !c.walls.sandbag_cover(u.pos, d) {
+                        if let Some(idx) = free_build_cell(c, u.pos + d * 2.2, d, 1) {
+                            task = TASK_BUILD_SANDBAG;
+                            cell = idx;
+                            target = NONE;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    n.task = task;
+    n.task_cell = cell;
+    if task == TASK_NONE {
+        enemy
+    } else {
+        target
+    }
+}
+
+/// First empty, unoccupied cell along a short line across `dir` at `center`.
+fn free_build_cell(c: &Ctx, center: Vec2, dir: Vec2, half: i32) -> Option<u32> {
+    let side = Vec2::new(-dir.y, dir.x);
+    for k in [0i32, -1, 1, -2, 2] {
+        if k.abs() > half {
+            continue;
+        }
+        let (x, y) = Walls::cell_of(center + side * (k as f32 * CELL));
+        if !Walls::in_bounds(x, y) {
+            continue;
+        }
+        let idx = y as usize * NAV_W + x as usize;
+        if c.walls.tile[idx] == 0 && c.cgrid.cell(idx).is_empty() {
+            return Some(idx as u32);
+        }
+    }
+    None
+}
+
+/// Carry out the engineer's current job for this tick.
+fn engineer_work(c: &Ctx, u: &Unit, n: &mut Unit, desired: &mut Vec2, face: &mut Option<Vec2>, ev: &mut Vec<Ev>) {
+    let s = u.kind.stats();
+    let dt = c.dt;
+    if n.task == TASK_REPAIR_UNIT {
+        if n.target == NONE {
+            n.task = TASK_NONE;
+            return;
+        }
+        let o = &c.units[n.target as usize];
+        let delta = o.pos - u.pos;
+        let d = delta.length().max(1e-4);
+        let reach = s.radius + o.kind.stats().radius + 0.9;
+        if d > reach {
+            *desired = delta / d * s.speed;
+        } else {
+            *face = Some(delta / d);
+            n.flags |= F_HEALING;
+            n.flash = 1.0;
+            ev.push(Ev::Repair { target: n.target, amount: s.repair * 0.5 * dt });
+        }
+        return;
+    }
+    let idx = n.task_cell as usize;
+    let t = c.walls.tile[idx];
+    let full = t != 0 && c.walls.hp_frac(idx) >= 0.999;
+    if full || (n.task == TASK_REPAIR_CELL && t == 0) {
+        n.task = TASK_NONE;
+        n.retarget = 0.0;
+        return;
+    }
+    let delta = cell_center(idx) - u.pos;
+    let d = delta.length().max(1e-4);
+    if d > 2.4 {
+        *desired = delta / d * s.speed;
+    } else {
+        *face = Some(delta / d);
+        n.flags |= F_HEALING;
+        n.flash = 1.0;
+        if t == 0 {
+            let tile = if n.task == TASK_BUILD_WALL { 1 } else { 2 };
+            ev.push(Ev::Build { cell: n.task_cell, tile });
+        } else {
+            ev.push(Ev::RepairCell { cell: n.task_cell, amount: s.repair * dt });
+        }
+    }
+}
+
+#[inline]
+fn cell_center(c: usize) -> Vec2 {
+    Vec2::new(((c % NAV_W) as f32 + 0.5) * CELL, ((c / NAV_W) as f32 + 0.5) * CELL)
+}
+
 fn nearest_enemy_army(c: &Ctx, enemies: u8, p: Vec2) -> Option<Vec2> {
     let mut best = None;
     let mut bd = f32::MAX;
@@ -904,6 +1245,9 @@ fn think(i: usize, c: &Ctx, ev: &mut Vec<Ev>) -> Unit {
     let team = u.team as usize;
     let enemies = c.present & !(1u8 << team);
     let is_medic = u.kind == Kind::Medic;
+    let is_engineer = u.kind == Kind::Engineer;
+    // Support troops hang back behind the front instead of charging.
+    let is_support = is_medic || is_engineer;
 
     n.cooldown -= dt;
     n.retarget -= dt;
@@ -918,13 +1262,17 @@ fn think(i: usize, c: &Ctx, ev: &mut Vec<Ev>) -> Unit {
             let tu = &c.units[tgt as usize];
             tu.hp > 0.0
                 && if tu.team == u.team {
-                    is_medic && tgt as usize != i && tu.hp < tu.kind.stats().hp
+                    (is_medic && tgt as usize != i && tu.hp < tu.kind.stats().hp && !tu.kind.is_machine())
+                        || (is_engineer && n.task == TASK_REPAIR_UNIT && tu.kind.is_machine() && tu.hp < tu.kind.stats().hp)
                 } else {
                     true
                 }
         };
         if !ok {
             tgt = NONE;
+            if n.task == TASK_REPAIR_UNIT {
+                n.task = TASK_NONE;
+            }
         }
     }
 
@@ -935,23 +1283,39 @@ fn think(i: usize, c: &Ctx, ev: &mut Vec<Ev>) -> Unit {
         if is_medic {
             let (j, _) = c.tgrid.nearest(c.units, u.pos, 24.0, 1 << team, true, |j, _| {
                 let o = &c.units[j as usize];
-                j as usize != i && o.hp < o.kind.stats().hp * 0.97
+                j as usize != i && o.hp < o.kind.stats().hp * 0.97 && !o.kind.is_machine()
             });
             found = j;
         }
         if found == NONE && enemies != 0 {
-            let need_los = !s.melee;
-            let mut checks = 0;
-            let (j, _) = c.tgrid.nearest(c.units, u.pos, s.acquire, enemies, false, |j, d2| {
-                if !need_los || d2 < 9.0 {
-                    return true;
+            let need_los = !s.melee && !s.indirect;
+            let min2 = s.min_range * s.min_range;
+            // Rocket soldiers look for armor first, then settle for anything.
+            let passes: &[bool] = if u.kind == Kind::Rocket { &[true, false] } else { &[false] };
+            let mut j = NONE;
+            for &armored_only in passes {
+                let mut checks = 0;
+                let (jj, _) = c.tgrid.nearest(c.units, u.pos, s.acquire, enemies, false, |j, d2| {
+                    if d2 < min2 {
+                        return false;
+                    }
+                    if armored_only && c.units[j as usize].kind.stats().armor < 0.3 {
+                        return false;
+                    }
+                    if !need_los || d2 < 9.0 {
+                        return true;
+                    }
+                    if checks >= 5 {
+                        return false;
+                    }
+                    checks += 1;
+                    c.walls.los(u.pos, c.units[j as usize].pos)
+                });
+                if jj != NONE {
+                    j = jj;
+                    break;
                 }
-                if checks >= 5 {
-                    return false;
-                }
-                checks += 1;
-                c.walls.los(u.pos, c.units[j as usize].pos)
-            });
+            }
             found = j;
             if j != NONE {
                 let los = !s.melee || c.walls.los(u.pos, c.units[j as usize].pos);
@@ -965,7 +1329,7 @@ fn think(i: usize, c: &Ctx, ev: &mut Vec<Ev>) -> Unit {
         tgt = found;
 
         // Ranged troops behind sandbags facing the enemy dig in and hold.
-        let holder = !s.melee && !is_medic && u.kind != Kind::Tank;
+        let holder = !s.melee && !is_support && u.kind != Kind::Tank && !u.kind.is_static();
         let mut hold = false;
         if holder && enemies != 0 && n.idle < HOLD_PATIENCE {
             let toward = if tgt != NONE && c.units[tgt as usize].team != u.team {
@@ -984,6 +1348,10 @@ fn think(i: usize, c: &Ctx, ev: &mut Vec<Ev>) -> Unit {
         } else {
             n.flags &= !F_HOLD;
         }
+
+        if is_engineer {
+            tgt = engineer_plan(i, c, &mut n, tgt);
+        }
     }
     n.target = tgt;
     let has_enemy_target = tgt != NONE && c.units[tgt as usize].team != u.team;
@@ -1000,7 +1368,9 @@ fn think(i: usize, c: &Ctx, ev: &mut Vec<Ev>) -> Unit {
     let mut fire_at = NONE;
     let fd = c.flow.dist_at(team, u.pos);
 
-    if tgt != NONE {
+    if is_engineer && n.task != TASK_NONE {
+        engineer_work(c, u, &mut n, &mut desired, &mut face, ev);
+    } else if tgt != NONE {
         let tu = &c.units[tgt as usize];
         let delta = tu.pos - u.pos;
         let d = delta.length().max(1e-4);
@@ -1018,7 +1388,7 @@ fn think(i: usize, c: &Ctx, ev: &mut Vec<Ev>) -> Unit {
             }
         } else {
             let reach = s.range + s.radius + tu.kind.stats().radius;
-            let can_hit = d <= reach && (s.melee || n.flags & F_LOS != 0);
+            let can_hit = d <= reach && d >= s.min_range && (s.melee || s.indirect || n.flags & F_LOS != 0);
             if can_hit {
                 face = Some(dirv);
                 n.flags |= F_ENGAGED;
@@ -1029,8 +1399,8 @@ fn think(i: usize, c: &Ctx, ev: &mut Vec<Ev>) -> Unit {
             } else if holding {
                 // Dug in: let the enemy come into range instead of leaving cover.
                 face = Some(dirv);
-            } else if is_medic {
-                // Medics don't chase; hold behind the line.
+            } else if is_support {
+                // Medics and engineers don't chase; hold behind the line.
                 if fd != UNREACHABLE && fd > 26 {
                     if let Some(dir) = c.flow.dir(team, u.pos, c.walls) {
                         desired = dir * s.speed;
@@ -1073,13 +1443,16 @@ fn think(i: usize, c: &Ctx, ev: &mut Vec<Ev>) -> Unit {
                 desired = (cp - u.pos).normalize_or_zero() * s.speed;
                 n.flags |= F_BREACH;
             }
-        } else if !(is_medic && fd <= 26) {
+        } else if !(is_support && fd <= 26) {
             if let Some(dir) = c.flow.dir(team, u.pos, c.walls) {
                 desired = dir * s.speed;
             }
         }
     }
 
+    if u.kind.is_static() {
+        n.vel = Vec2::ZERO;
+    } else {
     // ---- integrate velocity
     let is_tank = u.kind == Kind::Tank;
     let mult = if c.walls.at(u.pos) == 3 && !is_tank { 0.35 } else { 1.0 };
@@ -1158,6 +1531,7 @@ fn think(i: usize, c: &Ctx, ev: &mut Vec<Ev>) -> Unit {
         }
     }
     n.pos = p;
+    }
 
     // ---- facing
     let want = face.or_else(|| {
@@ -1196,4 +1570,45 @@ fn think(i: usize, c: &Ctx, ev: &mut Vec<Ev>) -> Unit {
     }
 
     n
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sim::Tile;
+
+    fn run(w: &mut World, secs: f32) {
+        let dt = 1.0 / 60.0;
+        for _ in 0..(secs / dt) as usize {
+            w.step(dt);
+        }
+    }
+
+    #[test]
+    fn engineer_repairs_damaged_nest() {
+        let mut w = World::new();
+        assert!(w.spawn(Kind::MgNest, 0, Vec2::new(300.0, 300.0), Vec2::X));
+        assert!(w.spawn(Kind::Engineer, 0, Vec2::new(292.0, 300.0), Vec2::X));
+        // An enemy far out of range so the battle is "on".
+        assert!(w.spawn(Kind::Infantry, 1, Vec2::new(700.0, 300.0), -Vec2::X));
+        w.units[0].hp = 500.0;
+        run(&mut w, 6.0);
+        let nest = w.units.iter().find(|u| u.kind == Kind::MgNest).unwrap();
+        assert!(nest.hp > 600.0, "nest hp {}", nest.hp);
+    }
+
+    #[test]
+    fn engineer_walls_off_mortar_nest() {
+        let mut w = World::new();
+        assert!(w.spawn(Kind::MortarNest, 0, Vec2::new(300.0, 300.0), Vec2::X));
+        assert!(w.spawn(Kind::Engineer, 0, Vec2::new(295.0, 304.0), Vec2::X));
+        assert!(w.spawn(Kind::Infantry, 1, Vec2::new(700.0, 300.0), -Vec2::X));
+        run(&mut w, 15.0);
+        let walls = w.walls.tile.iter().filter(|&&t| t == Tile::Wall as u8).count();
+        assert!(walls >= 2, "walls built: {walls}");
+        // Built in front of the nest (toward the enemy, +x).
+        let (cx, _) = Walls::cell_of(Vec2::new(300.0, 300.0));
+        let ahead = (0..NAV_W * NAV_W).filter(|&i| w.walls.tile[i] == 1 && (i % NAV_W) as i32 > cx).count();
+        assert_eq!(ahead, walls);
+    }
 }

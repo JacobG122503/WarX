@@ -158,7 +158,7 @@ mod tests {
         w.walls.set_cell(10, 12, Tile::Wall);
         w.walls.set_cell(11, 12, Tile::Sandbag);
         for (i, k) in Kind::ALL.iter().enumerate() {
-            assert!(w.spawn(*k, i as u8, Vec2::new(100.0 + i as f32 * 3.0, 200.0), Vec2::X));
+            assert!(w.spawn(*k, (i % 8) as u8, Vec2::new(100.0 + i as f32 * 3.0, 200.0), Vec2::X));
         }
         save("Test Layout", &w).unwrap();
         assert!(list().contains(&"Test Layout".to_string()));

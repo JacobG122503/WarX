@@ -89,6 +89,9 @@ fn fs_unit(in: UOut) -> @location(0) vec4<f32> {
     if (kind == 5u) {
         return health_bar(draw_tank(in.dir, q, team, flash, hit, aa), q, rpx, hp, aa);
     }
+    if (kind == 7u || kind == 8u) {
+        return health_bar(draw_nest(in.dir, q, team, flash, hit, aa, kind), q, rpx, hp, aa);
+    }
 
     // Far zoom: plain dot, bright so huge armies read as solid color masses.
     if (rpx < 3.0) {
@@ -114,6 +117,10 @@ fn fs_unit(in: UOut) -> @location(0) vec4<f32> {
     if (kind == 3u) {
         let pack = sd_box(f - vec2<f32>(-0.72, 0.0), vec2<f32>(0.3, 0.55)) - 0.08;
         col = over(col, vec3<f32>(0.06, 0.06, 0.04), cov(pack, aa));
+    } else if (kind == 9u) {
+        // Engineer's toolbox backpack.
+        let pack = sd_box(f - vec2<f32>(-0.75, 0.0), vec2<f32>(0.26, 0.5)) - 0.06;
+        col = over(col, vec3<f32>(0.22, 0.10, 0.04), cov(pack, aa));
     }
 
     // Body.
@@ -178,6 +185,43 @@ fn fs_unit(in: UOut) -> @location(0) vec4<f32> {
         col = over(col, vec3<f32>(0.07, 0.07, 0.075) * (0.8 + 0.6 * clamp(dot(q, L), -1.0, 1.0)), cov(hd, aa));
         let band = abs(length(f - vec2<f32>(-0.05, 0.0)) - 0.42) - 0.05;
         col = over(col, team * 0.8, cov(band, aa));
+    } else if (kind == 6u) {
+        // Rocket soldier: launcher tube over the shoulder, olive helmet.
+        let tube = sd_box(f - vec2<f32>(0.45, 0.45), vec2<f32>(1.05, 0.14)) - 0.02;
+        col = over(col, vec3<f32>(0.30, 0.33, 0.20) * (0.85 + 0.3 * clamp(dot(q, L), -1.0, 1.0)), cov(tube, aa));
+        let ends = min(sd_box(f - vec2<f32>(1.48, 0.45), vec2<f32>(0.05, 0.17)), sd_box(f - vec2<f32>(-0.58, 0.45), vec2<f32>(0.05, 0.17)));
+        col = over(col, gunmetal, cov(ends, aa));
+        if (flash < 0.05) {
+            let warhead = length((f - vec2<f32>(1.66, 0.45)) / vec2<f32>(1.6, 1.0)) - 0.14;
+            col = over(col, vec3<f32>(0.22, 0.24, 0.15), cov(warhead, aa));
+        }
+        col = muzzle_glow(col, f, vec2<f32>(1.6, 0.45), flash, 0.6);
+        // Backblast out of the rear of the tube.
+        col = muzzle_glow(col, vec2<f32>(-f.x, f.y), vec2<f32>(0.7, 0.45), flash, 0.8);
+        let hp_ = f - vec2<f32>(-0.05, 0.0);
+        let hd = length(hp_) - 0.47;
+        let hl = clamp(dot(hp_ / 0.47, L), -1.0, 1.0);
+        col = over(col, mix(team * 0.55, vec3<f32>(0.10, 0.11, 0.07), 0.3) * (0.8 + 0.45 * hl), cov(hd, aa));
+    } else if (kind == 9u) {
+        // Engineer: carbine, yellow hard hat, welding sparks while working.
+        let working = (flags & 4u) != 0u;
+        let gun = sd_box(f - vec2<f32>(0.75, 0.28), vec2<f32>(0.45, 0.065)) - 0.02;
+        col = over(col, gunmetal, cov(gun, aa));
+        if (!working) {
+            col = muzzle_glow(col, f, vec2<f32>(1.22, 0.28), flash, 0.45);
+        }
+        let hp_ = f - vec2<f32>(-0.05, 0.0);
+        let hd = length(hp_) - 0.5;
+        let hl = clamp(dot(hp_ / 0.5, L), -1.0, 1.0);
+        col = over(col, vec3<f32>(0.85, 0.62, 0.10) * (0.8 + 0.4 * hl), cov(hd, aa));
+        let ridge = sd_box(hp_, vec2<f32>(0.42, 0.06));
+        col = over(col, vec3<f32>(0.55, 0.38, 0.05), cov(ridge, aa));
+        if (working) {
+            let fl = 0.5 + 0.5 * sin(g.time * 47.0 + f32(in.team) * 3.0 + q.x * 2.0);
+            let d = f - vec2<f32>(1.0, -0.1);
+            let gl = exp(-dot(d, d) * 25.0) * fl;
+            col = vec4<f32>(col.rgb + vec3<f32>(3.0, 2.6, 1.6) * gl, max(col.a, min(gl, 1.0)));
+        }
     } else {
         // Medic: pistol, white helmet with red cross, green aura while healing.
         let healing = (flags & 4u) != 0u;
@@ -202,7 +246,10 @@ fn fs_unit(in: UOut) -> @location(0) vec4<f32> {
     return health_bar(col, q, rpx, hp, aa);
 }
 
-fn draw_tank(fwd: vec2<f32>, q: vec2<f32>, team: vec3<f32>, flash: f32, hit: f32, aa: f32) -> vec4<f32> {
+fn draw_tank(fwd: vec2<f32>, q_in: vec2<f32>, team: vec3<f32>, flash: f32, hit: f32, aa_in: f32) -> vec4<f32> {
+    // Drawn a bit smaller than the quad so the hull fits the collision circle.
+    let q = q_in / 0.86;
+    let aa = aa_in / 0.86;
     let rt = vec2<f32>(-fwd.y, fwd.x);
     let f = vec2<f32>(dot(q, fwd), dot(q, rt));
     let L = normalize(vec2<f32>(-0.6, -0.8));
@@ -241,6 +288,64 @@ fn draw_tank(fwd: vec2<f32>, q: vec2<f32>, team: vec3<f32>, flash: f32, hit: f32
     col = over(col, team * 0.45, cov(hatch, aa));
 
     return muzzle_glow(col, f, vec2<f32>(2.2 - recoil, 0.0), flash, 0.9);
+}
+
+// MG / mortar nest: a dug-in pit inside a ring of sandbags, weapon and crew in the middle.
+fn draw_nest(fwd: vec2<f32>, q: vec2<f32>, team: vec3<f32>, flash: f32, hit: f32, aa: f32, kind: u32) -> vec4<f32> {
+    let rt = vec2<f32>(-fwd.y, fwd.x);
+    let f = vec2<f32>(dot(q, fwd), dot(q, rt));
+    let L = normalize(vec2<f32>(-0.6, -0.8));
+    let gunmetal = vec3<f32>(0.035, 0.035, 0.04);
+    let lit = clamp(dot(q, L), -1.0, 1.0);
+    var col = vec4<f32>(0.0);
+    let r = length(q);
+
+    col = over(col, vec3<f32>(0.055, 0.047, 0.033), cov(r - 0.75, aa));
+    // Sandbags (screen-aligned so the ring doesn't spin with the weapon),
+    // two staggered rows.
+    let ring = abs(r - 0.88) - 0.21;
+    let ang = atan2(q.y, q.x) / 6.2831853;
+    let outer = r > 0.88;
+    let seg = fract(ang * 13.0 + select(0.0, 0.5, outer));
+    let seam = smoothstep(0.40, 0.5, abs(seg - 0.5)) + (1.0 - smoothstep(0.0, 0.03, abs(r - 0.88)));
+    var bag = vec3<f32>(0.255, 0.205, 0.120) * (0.85 + 0.35 * lit) * (1.0 - clamp(seam, 0.0, 1.0) * 0.4);
+    bag = mix(bag, vec3<f32>(1.0, 0.95, 0.9), hit * 0.4);
+    col = over(col, bag, cov(ring, aa));
+
+    if (kind == 8u) {
+        // Machine gun on a tripod with its gunner.
+        let tri = min(sd_seg(f, vec2<f32>(0.2, 0.0), vec2<f32>(-0.1, 0.3)), sd_seg(f, vec2<f32>(0.2, 0.0), vec2<f32>(-0.1, -0.3))) - 0.03;
+        col = over(col, vec3<f32>(0.07, 0.07, 0.075), cov(tri, aa));
+        let rc = flash * 0.08;
+        let body = sd_box(f - vec2<f32>(0.25 - rc, 0.0), vec2<f32>(0.28, 0.09)) - 0.02;
+        let jacket = sd_box(f - vec2<f32>(0.72 - rc, 0.0), vec2<f32>(0.22, 0.06));
+        let barrel = sd_box(f - vec2<f32>(1.0 - rc, 0.0), vec2<f32>(0.3, 0.035));
+        col = over(col, gunmetal, cov(min(min(body, jacket), barrel), aa));
+        let ammo = sd_box(f - vec2<f32>(0.25, 0.24), vec2<f32>(0.1, 0.08)) - 0.02;
+        col = over(col, vec3<f32>(0.14, 0.15, 0.08), cov(ammo, aa));
+        let gp = f - vec2<f32>(-0.28, 0.0);
+        col = over(col, team * (0.85 + 0.3 * lit), cov(length(gp) - 0.3, aa));
+        col = over(col, mix(team * 0.55, vec3<f32>(0.10, 0.11, 0.07), 0.3) * (0.8 + 0.4 * lit), cov(length(gp) - 0.19, aa));
+        col = muzzle_glow(col, f, vec2<f32>(1.32 - rc, 0.0), flash, 0.5);
+    } else {
+        // Mortar tube on its base plate, shells, two crew.
+        col = over(col, vec3<f32>(0.08, 0.08, 0.085), cov(length(f - vec2<f32>(-0.05, 0.0)) - 0.2, aa));
+        let tube = sd_box(f - vec2<f32>(0.22, 0.0), vec2<f32>(0.32, 0.11)) - 0.03;
+        col = over(col, vec3<f32>(0.10, 0.11, 0.09) * (0.9 + 0.3 * lit), cov(tube, aa));
+        col = over(col, vec3<f32>(0.01, 0.01, 0.01), cov(length(f - vec2<f32>(0.54, 0.0)) - 0.07, aa));
+        for (var k = 0; k < 3; k = k + 1) {
+            let sp = f - vec2<f32>(-0.52, -0.14 + f32(k) * 0.14);
+            col = over(col, vec3<f32>(0.42, 0.32, 0.10) * (0.8 + 0.3 * lit), cov(sd_box(sp, vec2<f32>(0.11, 0.045)) - 0.02, aa));
+        }
+        for (var k = 0; k < 2; k = k + 1) {
+            let side = f32(k) * 2.0 - 1.0;
+            let cp = f - vec2<f32>(-0.12, 0.44 * side);
+            col = over(col, team * (0.85 + 0.3 * lit), cov(length(cp) - 0.22, aa));
+            col = over(col, mix(team * 0.55, vec3<f32>(0.10, 0.11, 0.07), 0.3), cov(length(cp) - 0.14, aa));
+        }
+        col = muzzle_glow(col, f, vec2<f32>(0.62, 0.0), flash, 0.7);
+    }
+    return col;
 }
 
 fn health_bar(c: vec4<f32>, q: vec2<f32>, rpx: f32, hp: f32, aa: f32) -> vec4<f32> {

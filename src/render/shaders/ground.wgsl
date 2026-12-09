@@ -29,29 +29,127 @@ fn tile_world(p: vec2<f32>) -> u32 {
     return tile_at(vec2<i32>(floor(p / g.cell)));
 }
 
+fn hash22(p: vec2<f32>) -> vec2<f32> {
+    return vec2<f32>(hash21(p), hash21(p + vec2<f32>(19.19, 7.37)));
+}
+
+// Nearest scattered feature point: (distance in cell units, random id 0..1,
+// offset from the feature to this pixel).
+fn voronoi(p: vec2<f32>) -> vec4<f32> {
+    let i = floor(p);
+    let f = fract(p);
+    var best = 8.0;
+    var id = 0.0;
+    var off = vec2<f32>(0.0);
+    for (var y = -1; y <= 1; y = y + 1) {
+        for (var x = -1; x <= 1; x = x + 1) {
+            let o = vec2<f32>(f32(x), f32(y));
+            let h = hash22(i + o);
+            let dv = f - (o + 0.1 + h * 0.8);
+            let d = length(dv);
+            if (d < best) {
+                best = d;
+                id = hash21(i + o + vec2<f32>(3.1, 5.7));
+                off = dv;
+            }
+        }
+    }
+    return vec4<f32>(best, id, off);
+}
+
+// Irregular blob around a feature: radius r wobbles with angle. `spikes`
+// lobes, `sharp` > 1 makes them pointy (grass tufts), ~1 lumpy (stones).
+fn shape(v: vec4<f32>, r: f32, spikes: f32, amp: f32, sharp: f32, aa: f32) -> f32 {
+    let a = atan2(v.w, v.z);
+    let w = pow(abs(cos(a * spikes * 0.5 + v.y * 37.0)), sharp);
+    let rr = r * (1.0 - amp + amp * w);
+    return 1.0 - smoothstep(rr - aa, rr + aa, v.x);
+}
+
 fn terrain(p: vec2<f32>, px: f32) -> vec3<f32> {
+    // Broad, low-contrast color variation across the field.
     let n1 = vnoise(rot2(p, 0.5) * 0.011) * 0.65 + vnoise(rot2(p, 1.9) * 0.023) * 0.35;
     let n2 = vnoise(rot2(p, 1.1) * 0.043 + vec2<f32>(17.0, 3.0));
     let n3 = vnoise(rot2(p, 2.3) * 0.19 + vec2<f32>(3.0, 41.0));
     let n4 = vnoise(rot2(p, 0.8) * 0.9 + vec2<f32>(9.0, 5.0));
-    let n5 = vnoise(rot2(p, 2.9) * 3.1 + vec2<f32>(1.0, 77.0));
-    // Fade fine octaves out before they alias.
-    let f3 = 1.0 - smoothstep(0.25, 0.8, px * 0.19 * 4.0);
     let f4 = 1.0 - smoothstep(0.25, 0.8, px * 0.9 * 4.0);
-    let f5 = 1.0 - smoothstep(0.25, 0.8, px * 3.1 * 4.0);
 
-    let grass_dark = vec3<f32>(0.070, 0.088, 0.046);
-    let grass_light = vec3<f32>(0.096, 0.112, 0.058);
-    let dry = vec3<f32>(0.118, 0.115, 0.066);
-    let dirt = vec3<f32>(0.112, 0.094, 0.066);
+    let grass_dark = vec3<f32>(0.072, 0.092, 0.046);
+    let grass_light = vec3<f32>(0.094, 0.114, 0.056);
+    let dry = vec3<f32>(0.120, 0.116, 0.066);
+    let dirt = vec3<f32>(0.112, 0.094, 0.068);
 
     let m = n1 * 0.6 + n2 * 0.4;
     var col = mix(grass_dark, grass_light, smoothstep(0.2, 0.8, m));
-    col = mix(col, dry, smoothstep(0.5, 0.9, n2 * 0.7 + n3 * 0.3) * 0.5);
-    let dirt_mask = smoothstep(0.6, 0.8, n1 * 0.55 + n2 * 0.30 + (n3 - 0.5) * 0.3 * f3 + 0.08);
+    col = mix(col, dry, smoothstep(0.5, 0.9, n2 * 0.7 + n3 * 0.3) * 0.45);
+    col = col * (1.0 + (n4 - 0.5) * 0.16 * f4);
+
+    // Dirt patches with a defined (but anti-aliased) edge.
+    let dm = n1 * 0.55 + n2 * 0.30 + (n3 - 0.5) * 0.3 + 0.08;
+    let dw = max(fwidth(dm) * 1.2, 0.03);
+    let dirt_mask = smoothstep(0.72 - dw, 0.72 + dw, dm);
+    let worn = smoothstep(0.62, 0.72, dm) * (1.0 - dirt_mask);
+    col = mix(col, mix(col, dirt, 0.4), worn);
     col = mix(col, dirt, dirt_mask * 0.8);
-    let detail = (n3 - 0.5) * 0.14 * f3 + (n4 - 0.5) * 0.22 * f4 + (n5 - 0.5) * 0.16 * f5;
-    col = col * (1.0 + detail);
+    let grass = 1.0 - dirt_mask * 0.85;
+
+    // ---- small crisp details: these give the ground a readable scale.
+    // Grass tufts, ~1.1 m apart: spiky clumps, darker at the root.
+    let s1 = 1.1;
+    let fade1 = smoothstep(2.5, 6.0, s1 / px);
+    if (fade1 > 0.0) {
+        let v = voronoi(rot2(p, 0.7) / s1);
+        if (v.y > 0.3) {
+            let r = 0.24 + 0.18 * fract(v.y * 5.7);
+            let aa = px / s1 * 1.2;
+            let mask = shape(v, r, 7.0, 0.65, 3.0, aa);
+            let lightish = fract(v.y * 11.3) > 0.5;
+            var tint = vec3<f32>(0.80, 0.82, 0.76);
+            if (lightish) {
+                tint = vec3<f32>(1.22, 1.24, 1.05);
+            }
+            let root = mix(0.8, 1.0, smoothstep(0.0, r, v.x));
+            col = col * mix(vec3<f32>(1.0), tint * root, mask * fade1 * grass * (1.0 - worn * 0.5));
+        }
+    }
+    // Small tufts and straw flecks, ~0.5 m.
+    let s2 = 0.5;
+    let fade2 = smoothstep(3.0, 7.0, s2 / px);
+    if (fade2 > 0.0) {
+        let v = voronoi(rot2(p, 2.1) / s2 + vec2<f32>(11.0, 4.0));
+        let aa = px / s2 * 1.2;
+        if (v.y > 0.55) {
+            let mask = shape(v, 0.3, 5.0, 0.7, 3.0, aa);
+            col = col * mix(1.0, mix(0.82, 1.15, fract(v.y * 3.3)), mask * fade2 * grass);
+        } else if (v.y < 0.06) {
+            let fleck = shape(v, 0.22, 2.0, 0.8, 2.0, aa) * fade2 * grass;
+            col = mix(col, vec3<f32>(0.15, 0.14, 0.078), fleck * 0.7);
+        }
+    }
+    // Stones in the dirt, ~0.9 m: sparse, lumpy, a little lighter than the soil.
+    let s3 = 0.9;
+    let fade3 = smoothstep(2.5, 6.0, s3 / px);
+    if (fade3 > 0.0 && dirt_mask > 0.0) {
+        let q = p / s3 + vec2<f32>(5.0, 23.0);
+        let v = voronoi(q);
+        if (v.y > 0.72) {
+            let r = 0.1 + 0.14 * fract(v.y * 7.3);
+            let aa = px / s3 * 1.2;
+            let body = shape(v, r, 3.0, 0.3, 1.0, aa);
+            // Shadow: the same stone nudged toward the bottom-right.
+            let vs = vec4<f32>(length(v.zw - vec2<f32>(0.05, 0.07)), v.y, v.zw - vec2<f32>(0.05, 0.07));
+            let shadow = shape(vs, r, 3.0, 0.3, 1.0, aa) * (1.0 - body);
+            let k = fade3 * dirt_mask;
+            col = col * (1.0 - shadow * 0.4 * k);
+            let stone = dirt * mix(1.15, 1.45, fract(v.y * 13.1));
+            let lit = 1.08 - smoothstep(-r, r, v.z + v.w) * 0.25;
+            col = mix(col, stone * lit, body * k);
+        }
+    }
+    // Dirt grain.
+    let n5 = vnoise(rot2(p, 2.9) * 3.1 + vec2<f32>(1.0, 77.0));
+    let f5 = 1.0 - smoothstep(0.25, 0.8, px * 3.1 * 4.0);
+    col = col * (1.0 + (n5 - 0.5) * 0.2 * f5 * dirt_mask);
     return col;
 }
 

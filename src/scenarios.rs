@@ -148,6 +148,32 @@ pub fn tank_test(world: &mut World) {
     world.recount();
 }
 
+/// Every new troop type in action: red engineers fortify an MG and a mortar
+/// nest; blue attacks with a tank, rocket soldiers and infantry.
+pub fn new_troops_test(world: &mut World) {
+    world.clear_all();
+    let m = MAP_SIZE * 0.5;
+    world.spawn(Kind::MgNest, 0, Vec2::new(m - 10.0, m - 12.0), Vec2::X);
+    world.spawn(Kind::MgNest, 0, Vec2::new(m - 10.0, m + 12.0), Vec2::X);
+    world.spawn(Kind::MortarNest, 0, Vec2::new(m - 45.0, m), Vec2::X);
+    fill_rect(world, Kind::Engineer, 0, Vec2::new(m - 30.0, m - 10.0), Vec2::new(m - 24.0, m + 10.0), 2.5, Vec2::X);
+    fill_rect(world, Kind::Infantry, 0, Vec2::new(m - 22.0, m - 30.0), Vec2::new(m - 16.0, m + 30.0), 1.6, Vec2::X);
+    fill_rect(world, Kind::Rocket, 0, Vec2::new(m - 36.0, m - 25.0), Vec2::new(m - 33.0, m + 25.0), 2.5, Vec2::X);
+    fill_rect(world, Kind::Tank, 1, Vec2::new(m + 120.0, m - 10.0), Vec2::new(m + 124.0, m + 10.0), 5.0, -Vec2::X);
+    fill_rect(world, Kind::Rocket, 1, Vec2::new(m + 110.0, m - 20.0), Vec2::new(m + 114.0, m + 20.0), 2.0, -Vec2::X);
+    fill_rect(world, Kind::Infantry, 1, Vec2::new(m + 126.0, m - 35.0), Vec2::new(m + 136.0, m + 35.0), 1.5, -Vec2::X);
+    world.recount();
+}
+
+/// Rocket soldiers against a few tanks in the open.
+pub fn antitank_test(world: &mut World) {
+    world.clear_all();
+    let m = MAP_SIZE * 0.5;
+    fill_rect(world, Kind::Rocket, 0, Vec2::new(m - 50.0, m - 20.0), Vec2::new(m - 46.0, m + 20.0), 2.5, Vec2::X);
+    fill_rect(world, Kind::Tank, 1, Vec2::new(m + 50.0, m - 10.0), Vec2::new(m + 54.0, m + 10.0), 5.0, -Vec2::X);
+    world.recount();
+}
+
 /// Four big armies in the corners. `per_team` troops each (approx).
 pub fn stress(world: &mut World, per_team: usize) {
     world.clear_all();
