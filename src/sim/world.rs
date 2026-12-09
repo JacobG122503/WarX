@@ -59,6 +59,8 @@ pub const TASK_BUILD_SANDBAG: u8 = 3;
 pub const TASK_BUILD_WALL: u8 = 4;
 /// Reaper mid-leap toward `target`.
 pub const TASK_LEAP: u8 = 5;
+/// Shardbearer lunging at `target`.
+pub const TASK_LUNGE: u8 = 6;
 
 impl Unit {
     #[inline]
@@ -151,7 +153,15 @@ enum Hit {
     Melee,
     /// A speedster's attack: nothing outruns it.
     Speedster,
+    /// A soul-severing blade: any clean hit on a person kills.
+    Soul,
 }
+
+/// Shardbearer lunge tuning.
+const LUNGE_MIN: f32 = 4.0;
+const LUNGE_MAX: f32 = 18.0;
+const LUNGE_SPEED: f32 = 24.0;
+const LUNGE_COOLDOWN: f32 = 2.5;
 
 /// Reaper's pulse shield turns most bullets and shrapnel, but not blades.
 const PULSE_SHIELD: f32 = 0.7;
@@ -652,7 +662,7 @@ impl World {
         }
         if st.melee {
             if self.rng.f32() < st.accuracy {
-                let dmg = st.damage * (1.0 - ts.armor * 0.5) * rr(&mut self.rng, 0.8, 1.2);
+                let dmg = st.damage * (1.0 - tu.kind.melee_armor()) * rr(&mut self.rng, 0.8, 1.2);
                 self.damage_unit(t, dmg, su.team, dir, Hit::Melee);
             }
             let contact = su.pos + dir * (st.radius + 0.25);
@@ -871,10 +881,16 @@ impl World {
                 continue;
             }
             let o = self.units[j];
-            let armor = o.kind.stats().armor * 0.5 * (1.0 - st.pierce);
-            let dmg = st.damage * (1.0 - armor) * rr(&mut self.rng, 0.85, 1.15);
             let dir = (o.pos - su.pos).normalize_or_zero();
-            self.damage_unit(j, dmg, su.team, dir, Hit::Melee);
+            if su.kind == Kind::Shardbearer && !o.kind.is_machine() {
+                // The blade passes through the body and severs the soul.
+                self.damage_unit(j, o.hp + 1.0, su.team, dir, Hit::Soul);
+            } else {
+                // Steel and stone just part (pierce 1 for the Shardbearer).
+                let armor = o.kind.melee_armor() * (1.0 - st.pierce);
+                let dmg = st.damage * (1.0 - armor) * rr(&mut self.rng, 0.85, 1.15);
+                self.damage_unit(j, dmg, su.team, dir, Hit::Melee);
+            }
             for _ in 0..2 {
                 self.fx.spawn(Particle {
                     pos: o.pos - dir * o.kind.stats().radius,
@@ -1009,7 +1025,7 @@ impl World {
         let team;
         let victim = self.units[t].kind;
         let evade = match (victim, hit) {
-            (Kind::Flash, Hit::Ranged | Hit::Melee) => FLASH_DODGE,
+            (Kind::Flash, Hit::Ranged | Hit::Melee | Hit::Soul) => FLASH_DODGE,
             (Kind::Reaper, Hit::Ranged) => PULSE_SHIELD,
             _ => 0.0,
         };
@@ -1062,6 +1078,27 @@ impl World {
         }
         if killed {
             self.kills[from_team as usize] += 1;
+        }
+        if hit == Hit::Soul && killed {
+            // Eyes burn out: two wisps of dark smoke (blood still shows, so
+            // every death marks where the fighting was).
+            {
+                let face = self.units[t].dir;
+                let side = Vec2::new(-face.y, face.x) * 0.15;
+                for s in [-1.0f32, 1.0] {
+                    self.fx.spawn(Particle {
+                        pos: pos + face * 0.25 + side * s,
+                        vel: Vec2::new(rr(&mut self.rng, -0.2, 0.2), -0.8),
+                        life: 1.3,
+                        max_life: 1.3,
+                        size: 0.12,
+                        grow: 0.35,
+                        drag: 0.8,
+                        color: [0.05, 0.05, 0.06, 0.75],
+                        kind: PKind::Smoke,
+                    });
+                }
+            }
         }
         let n = if killed { 2 } else { 2 + (self.rng.u8(..) % 2) as usize };
         for _ in 0..n {
@@ -1577,6 +1614,29 @@ fn cell_center(c: usize) -> Vec2 {
     Vec2::new(((c % NAV_W) as f32 + 0.5) * CELL, ((c / NAV_W) as f32 + 0.5) * CELL)
 }
 
+/// Shardbearer lunge: with a target 4-18 m out, bound at it and arrive
+/// swinging. Movement itself happens in think (walls still block, and get cut).
+fn shard_lunge(c: &Ctx, u: &Unit, n: &mut Unit) {
+    n.special -= c.dt;
+    let tgt = n.target;
+    let Some(tu) = c.units.get(tgt as usize).filter(|t| tgt != NONE && t.team != u.team && t.hp > 0.0) else {
+        n.task = TASK_NONE;
+        return;
+    };
+    let s = u.kind.stats();
+    let d = tu.pos.distance(u.pos);
+    let reach = s.range + s.radius + tu.kind.stats().radius;
+    if n.task == TASK_LUNGE {
+        if d <= reach {
+            n.task = TASK_NONE;
+            n.cooldown = n.cooldown.min(0.0);
+        }
+    } else if n.special <= 0.0 && (LUNGE_MIN..=LUNGE_MAX).contains(&d) {
+        n.task = TASK_LUNGE;
+        n.special = LUNGE_COOLDOWN;
+    }
+}
+
 /// Reaper grav-boot leap. Starts one when a target is 10-70 m out and the boots
 /// are charged; while airborne flies straight at the target over walls and
 /// troops, then lands with a shockwave. Returns true while it owns movement.
@@ -1897,6 +1957,10 @@ fn think(i: usize, c: &Ctx, ev: &mut Vec<Ev>) -> Unit {
     if u.kind == Kind::Reaper && reaper_leap(i, c, &mut n, ev) {
         return n;
     }
+    if u.kind == Kind::Shardbearer {
+        shard_lunge(c, u, &mut n);
+    }
+    let lunging = n.task == TASK_LUNGE;
     let has_enemy_target = tgt != NONE && c.units[tgt as usize].team != u.team;
     if has_enemy_target {
         n.idle = 0.0;
@@ -1962,7 +2026,7 @@ fn think(i: usize, c: &Ctx, ev: &mut Vec<Ev>) -> Unit {
                 } else {
                     c.flow.dir(team, u.pos, c.walls).unwrap_or(dirv)
                 };
-                desired = dir * s.speed;
+                desired = dir * if lunging { LUNGE_SPEED } else { s.speed };
                 if fd == UNREACHABLE {
                     n.flags |= F_BREACH;
                 }
@@ -2007,9 +2071,16 @@ fn think(i: usize, c: &Ctx, ev: &mut Vec<Ev>) -> Unit {
     } else {
     // ---- integrate velocity
     let is_tank = u.kind == Kind::Tank;
-    let mult = if c.walls.at(u.pos) == 3 && !is_tank { 0.35 } else { 1.0 };
-    let a = 1.0 - (-dt * 9.0).exp();
-    n.vel = n.vel.lerp(desired * mult, a);
+    // Tanks and plate-wearers trample wire.
+    let tramples = is_tank || u.kind == Kind::Shardbearer;
+    let mult = if c.walls.at(u.pos) == 3 && !tramples { 0.35 } else { 1.0 };
+    if lunging {
+        // A plate-powered bound: full speed at once.
+        n.vel = desired;
+    } else {
+        let a = 1.0 - (-dt * 9.0).exp();
+        n.vel = n.vel.lerp(desired * mult, a);
+    }
     let mut p = u.pos + n.vel * dt;
 
     // ---- separation from neighbours (allies and enemies)
@@ -2188,6 +2259,39 @@ mod tests {
         run(&mut w, 20.0);
         assert_eq!(w.units.iter().filter(|u| u.team == 1).count(), 0, "squad behind stone should be cut down");
         assert!(w.units.iter().any(|u| u.kind == Kind::Shardbearer));
+    }
+
+    #[test]
+    fn shardblade_kills_people_in_one_strike() {
+        let mut w = World::new();
+        assert!(w.spawn(Kind::Shardbearer, 0, Vec2::new(200.0, 300.0), Vec2::X));
+        // Heavies have 240 hp and armor; a blade that severs the soul doesn't care.
+        assert!(w.spawn(Kind::Heavy, 1, Vec2::new(201.9, 300.0), -Vec2::X));
+        w.units[1].cooldown = 99.0;
+        let mut swings = 0;
+        for _ in 0..240 {
+            w.step(1.0 / 60.0);
+            if w.units.len() == 1 {
+                break;
+            }
+            swings += 1;
+        }
+        assert_eq!(w.units.len(), 1, "heavy should be dead");
+        // Within ~2 swings (0.7 s apart, 90% accurate).
+        assert!(swings < 100, "took {swings} steps");
+        assert!(w.fx.new_decals.iter().any(|d| d.kind == 0), "every death leaves blood");
+    }
+
+    #[test]
+    fn shardbearer_lunges_at_nearby_target() {
+        let mut w = World::new();
+        assert!(w.spawn(Kind::Shardbearer, 0, Vec2::new(200.0, 300.0), Vec2::X));
+        assert!(w.spawn(Kind::Infantry, 1, Vec2::new(214.0, 300.0), -Vec2::X));
+        w.units[1].cooldown = 99.0;
+        run(&mut w, 0.5);
+        let sb = w.units.iter().find(|u| u.kind == Kind::Shardbearer).unwrap();
+        // Walking at 8.5 m/s he'd be ~4 m along; the lunge closes most of the gap.
+        assert!(sb.pos.x > 208.0 || w.units.len() == 1, "shardbearer x {}", sb.pos.x);
     }
 
     #[test]

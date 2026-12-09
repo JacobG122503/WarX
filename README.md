@@ -74,11 +74,16 @@ Presets are stored in `~/Library/Application Support/WarX/presets/`.
   up to 3 enemies per strike. Grav boots launch him over walls and troops onto targets 10–70 m
   away, and he lands with a shockwave. His pulse shield turns 70% of bullets and shrapnel, but
   not blades, so swordsmen are his weakness.
-- **Shardbearer**: a knight in powered plate, inspired by the Stormlight Archive. The plate
-  shrugs off almost all small-arms fire and regrows (40 HP/s), and glowing cracks spread across
-  it as it takes damage. The greatsword ignores armor, cleaves up to 4 enemies per swing, and
-  cuts straight through stone walls instead of walking around them. Rockets and tank shells
-  crack the plate.
+- **Shardbearer**: a knight in powered plate, inspired by the Stormlight Archive.
+  - **The plate:** charged plate is weightless to its wearer and boosts strength and speed. He
+    sprints at 8.5 m/s, tramples barbed wire, and lunges 4–18 m to arrive swinging. The plate
+    turns 97% of bullet damage and stops ordinary blades outright. It regrows at 40 HP/s, and
+    glowing cracks spread across it as it takes damage.
+  - **The blade:** it passes through living bodies without a wound and severs the soul. Any
+    clean hit kills a person outright, however armored, and the eyes burn out in dark smoke. Each swing can hit up to 4 people. Steel and stone simply part: vehicles
+    and emplacements take 600 damage per swing, and walls are cut straight through.
+  - **Weaknesses:** heavy, repeated impacts crack plate. Rockets and tank shells are his
+    counter, and so is a big enough rifle line.
 
 All specials are click-only, with no hotkey.
 

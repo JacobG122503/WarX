@@ -373,23 +373,26 @@ pub static STATS: [Stats; KIND_COUNT] = [
         repair: 0.0,
         regen: 6.0,
     },
-    // Inspired by the Stormlight Archive's living plate armor and its blade:
-    // near-impervious plate that regrows (regen), a greatsword that cuts
-    // through stone and armor alike (pierce 1, huge wall damage), wide swings.
+    // Inspired by the Stormlight Archive. Charged plate weighs nothing to its
+    // wearer and boosts strength and speed, so they sprint and lunge across the
+    // field; it only cracks under heavy or repeated blows and regrows. The
+    // blade cuts stone and steel, and passes through the living without a wound:
+    // it severs the soul, so any clean hit on a person kills (see cleave()).
+    // `damage` is what each swing does to vehicles and emplacements.
     Stats {
         name: "Shardbearer",
-        blurb: "Powered plate that shrugs off bullets and regrows. Greatsword cleaves armor, troops and stone. Rockets crack it.",
+        blurb: "Weightless powered plate: sprints, lunges, shrugs off bullets and regrows. The blade kills any person in one strike and cuts steel and stone.",
         hp: 2600.0,
-        speed: 5.0,
+        speed: 8.5,
         radius: 0.7,
         range: 1.6,
-        acquire: 50.0,
-        damage: 220.0,
-        cooldown: 1.0,
+        acquire: 60.0,
+        damage: 600.0,
+        cooldown: 0.7,
         burst: 1,
         burst_interval: 0.0,
         accuracy: 0.9,
-        armor: 0.95,
+        armor: 0.97,
         bullet_speed: 0.0,
         melee: true,
         heal: 0.0,
@@ -441,6 +444,18 @@ impl Kind {
     #[inline]
     pub fn is_special(self) -> bool {
         matches!(self, Kind::Flash | Kind::Reaper | Kind::Shardbearer)
+    }
+
+    /// Armor against blades and fists. Most armor only half-stops a blade;
+    /// Shardplate stops ordinary ones completely.
+    #[inline]
+    pub fn melee_armor(self) -> f32 {
+        let a = self.stats().armor;
+        if self == Kind::Shardbearer {
+            a
+        } else {
+            a * 0.5
+        }
     }
 
     /// Enemies a melee swing can hit at once (wide-arc weapons).
