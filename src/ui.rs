@@ -800,24 +800,19 @@ fn overlays(ctx: &egui::Context, game: &mut Game) {
     let free = ctx.available_rect();
     let center_off = free.center() - ctx.screen_rect().center();
 
-    // Scale bar in the bottom-left corner of the map.
+    // Small, unobtrusive scale bar tucked into the bottom-left corner.
     {
-        let target_pt = 110.0;
+        let target_pt = 48.0;
         let nice = [1.0f32, 2.0, 5.0, 10.0, 20.0, 50.0, 100.0, 200.0, 500.0];
         let meters = nice.iter().copied().min_by(|a, b| (a * zoom_pt - target_pt).abs().total_cmp(&(b * zoom_pt - target_pt).abs())).unwrap_or(10.0);
         let len = meters * zoom_pt;
-        let a = Pos2::new(free.left() + 22.0, free.bottom() - 22.0);
+        let a = Pos2::new(free.left() + 8.0, free.bottom() - 7.0);
         let b = a + Vec2::new(len, 0.0);
-        let shadow = Stroke::new(4.0_f32, Color32::from_black_alpha(110));
-        let line = Stroke::new(2.0_f32, Color32::from_gray(225));
-        for s in [shadow, line] {
-            painter.line_segment([a, b], s);
-            painter.line_segment([a, a - Vec2::new(0.0, 7.0)], s);
-            painter.line_segment([b, b - Vec2::new(0.0, 7.0)], s);
-        }
-        let label = format!("{} m", meters as i32);
-        painter.text(Pos2::new((a.x + b.x) * 0.5 + 1.0, a.y - 5.0), Align2::CENTER_BOTTOM, &label, FontId::new(13.5, semi()), Color32::from_black_alpha(150));
-        painter.text(Pos2::new((a.x + b.x) * 0.5, a.y - 6.0), Align2::CENTER_BOTTOM, label, FontId::new(13.5, semi()), Color32::from_gray(230));
+        let line = Stroke::new(1.0_f32, Color32::from_white_alpha(130));
+        painter.line_segment([a, b], line);
+        painter.line_segment([a, a - Vec2::new(0.0, 4.0)], line);
+        painter.line_segment([b, b - Vec2::new(0.0, 4.0)], line);
+        painter.text(b + Vec2::new(4.0, 1.0), Align2::LEFT_BOTTOM, format!("{} m", meters as i32), FontId::proportional(10.5), Color32::from_white_alpha(140));
     }
 
     if let Some((msg, t)) = &game.toast {
@@ -836,29 +831,6 @@ fn overlays(ctx: &egui::Context, game: &mut Game) {
             });
     }
 
-    if game.show_help && game.world.units.is_empty() && game.phase == Phase::Setup {
-        egui::Area::new(egui::Id::new("hint"))
-            .anchor(Align2::CENTER_CENTER, [center_off.x, center_off.y])
-            .interactable(false)
-            .show(ctx, |ui| {
-                egui::Frame::default()
-                    .fill(Color32::from_rgba_unmultiplied(12, 14, 18, 215))
-                    .corner_radius(CornerRadius::same(10))
-                    .inner_margin(Margin::symmetric(26, 18))
-                    .show(ui, |ui| {
-                        ui.vertical_centered(|ui| {
-                            ui.label(RichText::new("BUILD YOUR BATTLE").size(24.0).family(bold()).color(Color32::WHITE));
-                            ui.add_space(6.0);
-                            ui.label(RichText::new("Pick a team color and a troop type on the left,").size(15.0).color(TEXT));
-                            ui.label(RichText::new("then drag on the map to deploy a formation.").size(15.0).color(TEXT));
-                            ui.label(RichText::new("Add walls & defenses, then hit START BATTLE.").size(15.0).color(TEXT));
-                            ui.add_space(4.0);
-                            ui.label(RichText::new("With nothing selected, drag to move the map.").size(13.5).color(TEXT_DIM));
-                        });
-                    });
-            });
-    }
-
     if let Some(w) = game.winner {
         egui::Area::new(egui::Id::new("winner"))
             .anchor(Align2::CENTER_TOP, [center_off.x, 90.0])
@@ -867,7 +839,7 @@ fn overlays(ctx: &egui::Context, game: &mut Game) {
                 egui::Frame::default()
                     .fill(Color32::from_rgba_unmultiplied(10, 11, 14, 225))
                     .corner_radius(CornerRadius::same(10))
-                    .inner_margin(Margin::symmetric(36, 16))
+                    .inner_margin(Margin::symmetric(32, 12))
                     .stroke(Stroke::new(1.5_f32, w.map(|t| team_color32(t as usize)).unwrap_or(TEXT_DIM)))
                     .show(ui, |ui| {
                         ui.vertical_centered(|ui| match w {
@@ -878,7 +850,6 @@ fn overlays(ctx: &egui::Context, game: &mut Game) {
                                         .family(bold())
                                         .color(team_color32(t as usize)),
                                 );
-                                ui.label(RichText::new("R to replay  ·  Clear to start over").size(14.0).color(TEXT_DIM));
                             }
                             None => {
                                 ui.label(RichText::new("MUTUAL ANNIHILATION").size(34.0).family(bold()).color(TEXT));

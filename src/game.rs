@@ -67,7 +67,6 @@ pub struct Game {
     pub initial_teams: u32,
     pub winner: Option<Option<u8>>,
     pub toast: Option<(String, f32)>,
-    pub show_help: bool,
     /// Frames left during which the camera re-fits the map (panel sizes settle
     /// over egui's first few frames).
     pub fit_frames: u32,
@@ -117,7 +116,6 @@ impl Game {
             initial_teams: 0,
             winner: None,
             toast: None,
-            show_help: true,
             fit_frames: 4,
             show_left: true,
             show_right: true,
@@ -179,7 +177,6 @@ impl Game {
                 self.initial_teams = teams;
                 self.winner = None;
                 self.phase = Phase::Running;
-                self.show_help = false;
             }
             Phase::Running => self.phase = Phase::Paused,
             Phase::Paused => self.phase = Phase::Running,
@@ -235,7 +232,6 @@ impl Game {
         self.winner = None;
         match crate::presets::load(name, &mut self.world) {
             Ok(n) => {
-                self.show_help = false;
                 self.toast(format!("Loaded \"{name}\" ({} troops)", fmt_num(n)));
             }
             Err(e) => self.toast(format!("Couldn't load preset: {e}")),

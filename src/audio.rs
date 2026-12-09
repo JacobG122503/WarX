@@ -83,6 +83,9 @@ impl Mixer {
     }
 
     fn start(&mut self, sample: usize, gain: f32, pan: f32, rate: f32) {
+        if sample >= self.bank.len() || !gain.is_finite() || !pan.is_finite() || !(rate > 0.0 && rate.is_finite()) {
+            return;
+        }
         let active = self.voices.iter().filter(|v| !v.releasing).count();
         if active >= MAX_VOICES {
             // Steal the quietest voice if the new one is louder, with a short
@@ -145,6 +148,15 @@ impl Mixer {
             // clean instead of clipping them into distortion.
             let mut l = l * self.master;
             let mut r = r * self.master;
+            // Never let one bad value poison the limiter (it would stay NaN and
+            // mute everything from then on).
+            if !l.is_finite() || !r.is_finite() {
+                l = 0.0;
+                r = 0.0;
+            }
+            if !self.lim_env.is_finite() {
+                self.lim_env = 0.0;
+            }
             let peak = l.abs().max(r.abs());
             if peak > self.lim_env {
                 self.lim_env = peak;
@@ -202,6 +214,11 @@ struct GunParams {
 }
 
 fn finish(mut s: Vec<f32>, sr: f32) -> Vec<f32> {
+    for x in s.iter_mut() {
+        if !x.is_finite() {
+            *x = 0.0;
+        }
+    }
     let peak = s.iter().fold(0.0f32, |m, x| m.max(x.abs())).max(1e-6);
     let fade = (0.03 * sr) as usize;
     let n = s.len();
@@ -303,7 +320,9 @@ fn synth_sword(sr: f32, seed: u32) -> Vec<f32> {
             let hp = nz - lo - q * bp;
             bp += f * hp;
             lo += f * bp;
-            let env = (x * PI).sin().powf(1.5);
+            // max(0): sin(PI) rounds to a tiny negative, and a negative
+            // base to a fractional power is NaN.
+            let env = (x * PI).sin().max(0.0).powf(1.5);
             s += bp * env * 0.9;
         }
         // Impact.
@@ -676,4 +695,20 @@ pub fn export_bank(dir: &std::path::Path) -> std::io::Result<()> {
         std::fs::write(dir.join(name), buf)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bank_is_finite() {
+        for sr in [44_100.0, 48_000.0, 96_000.0] {
+            let bank = build_bank(sr);
+            for (i, s) in bank.iter().enumerate() {
+                let bad = s.iter().position(|x| !x.is_finite());
+                assert!(bad.is_none(), "sr {sr}: sample {i} has a non-finite value at {:?}", bad);
+            }
+        }
+    }
 }
