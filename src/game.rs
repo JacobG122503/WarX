@@ -84,8 +84,10 @@ pub struct Game {
     /// Startup view: whole map (true) or zoomed in on the middle (false).
     pub start_fit_whole_map: bool,
     pub muted: bool,
-    /// Smoothed frames per second, for the top-bar counter.
+    /// Frames per second for the top-bar counter, refreshed once a second.
     pub fps: f32,
+    fps_frames: u32,
+    fps_time: f32,
     /// Shift held: keep the tool selected after placing.
     pub keep_tool: bool,
     /// Panning with the left button (no tool selected).
@@ -142,6 +144,8 @@ impl Game {
             start_fit_whole_map: false,
             muted: false,
             fps: 0.0,
+            fps_frames: 0,
+            fps_time: 0.0,
             keep_tool: false,
             left_panning: false,
             preset_name: String::new(),
@@ -156,11 +160,14 @@ impl Game {
         }
     }
 
-    /// Track the frame rate (exponential average over roughly half a second).
+    /// Count frames; the displayed rate updates once a second so it's readable.
     pub fn note_frame(&mut self, dt: f32) {
-        if dt > 0.0 && dt < 1.0 {
-            let inst = 1.0 / dt;
-            self.fps = if self.fps == 0.0 { inst } else { self.fps + (inst - self.fps) * (dt * 2.0).min(1.0) };
+        self.fps_frames += 1;
+        self.fps_time += dt;
+        if self.fps_time >= 1.0 {
+            self.fps = self.fps_frames as f32 / self.fps_time;
+            self.fps_frames = 0;
+            self.fps_time = 0.0;
         }
     }
 

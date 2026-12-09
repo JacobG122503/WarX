@@ -39,13 +39,15 @@ struct App {
     audio: Option<audio::Audio>,
     last_frame: Instant,
     mods: winit::keyboard::ModifiersState,
+    /// When the next frame is due (frame-rate cap).
+    next_frame: Instant,
 }
 
 impl App {
     fn new() -> Self {
         let egui_ctx = egui::Context::default();
         ui::setup_style(&egui_ctx);
-        Self { window: None, gfx: None, egui_ctx, egui_state: None, game: None, audio: None, last_frame: Instant::now(), mods: Default::default() }
+        Self { window: None, gfx: None, egui_ctx, egui_state: None, game: None, audio: None, last_frame: Instant::now(), mods: Default::default(), next_frame: Instant::now() }
     }
 
     fn init(&mut self, el: &ActiveEventLoop) {
@@ -376,15 +378,22 @@ impl ApplicationHandler for App {
     }
 
     fn about_to_wait(&mut self, el: &ActiveEventLoop) {
-        let next = self.last_frame + Duration::from_secs_f64(1.0 / MAX_FPS);
-        if Instant::now() >= next {
+        // Frames run on a fixed 120 Hz clock. Ask for each one a little early
+        // and let vsync land it exactly on the display refresh: waking right on
+        // the deadline (timers run late) misses refreshes and averages ~110.
+        let interval = Duration::from_secs_f64(1.0 / MAX_FPS);
+        let slack = Duration::from_micros(1500);
+        let now = Instant::now();
+        if now + slack >= self.next_frame {
+            // Advance the clock; if we fell far behind, restart it from now.
+            self.next_frame = (self.next_frame + interval).max(now);
             el.set_control_flow(ControlFlow::Poll);
             if let Some(w) = &self.window {
                 w.request_redraw();
             }
         } else {
             // Sleep until the next frame is due instead of spinning.
-            el.set_control_flow(ControlFlow::WaitUntil(next));
+            el.set_control_flow(ControlFlow::WaitUntil(self.next_frame - slack));
         }
     }
 }
