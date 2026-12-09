@@ -14,6 +14,8 @@ pub struct Camera {
 
 pub const MIN_ZOOM: f32 = 0.35;
 pub const MAX_ZOOM: f32 = 90.0;
+/// How many meters of map are visible across the screen when the game starts.
+pub const START_VIEW_M: f32 = 90.0;
 
 impl Camera {
     pub fn new(viewport: Vec2) -> Self {
@@ -27,6 +29,18 @@ impl Camera {
         self.zoom = (usable.x.min(usable.y) / (MAP_SIZE * 1.04)).clamp(MIN_ZOOM, MAX_ZOOM);
         let screen_mid = self.free_min + usable * 0.5;
         self.center = Vec2::splat(MAP_SIZE * 0.5) - (screen_mid - self.viewport * 0.5) / self.zoom;
+    }
+
+    /// Starting view: zoomed in on the middle of the map.
+    pub fn home(&mut self) {
+        let usable = (self.free_max - self.free_min).max(Vec2::splat(64.0));
+        self.zoom = (usable.x / START_VIEW_M).clamp(MIN_ZOOM, MAX_ZOOM);
+        self.look_at(Vec2::splat(MAP_SIZE * 0.5));
+    }
+
+    /// Put world point `p` in the middle of the visible map area.
+    pub fn look_at(&mut self, p: Vec2) {
+        self.center = p - (self.free_center() - self.viewport * 0.5) / self.zoom;
     }
 
     pub fn screen_to_world(&self, px: Vec2) -> Vec2 {

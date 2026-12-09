@@ -60,6 +60,8 @@ pub struct Tracer {
     pub width: f32,
     pub color: [f32; 3],
     pub len: f32,
+    /// Explosion radius on arrival (0 = plain bullet).
+    pub splash: f32,
 }
 
 #[derive(Default)]

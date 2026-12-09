@@ -14,18 +14,32 @@ The first build takes a minute or two. After that it's fast.
 
 | Input | Action |
 |---|---|
-| Left drag | Place a troop formation, or draw walls and defenses |
-| Right / middle drag, WASD, arrows | Pan |
-| Scroll / trackpad pinch / + − | Zoom (scroll and pinch zoom toward the cursor) |
+| Drag with nothing selected | Move the map |
+| Two-finger trackpad swipe, right / middle drag, WASD, arrows | Move the map |
+| Pinch / mouse wheel / + − | Zoom (toward the cursor) |
+| Pick a troop or defense, then drag | Place it. The tool is put away afterwards |
+| Hold Shift while placing | Keep the tool selected to place more |
+| Esc, or click the selected card again | Put the tool away |
+| 1–6 | Infantry, Sniper, Swordsman, Heavy, Medic, Tank |
+| 7 / 8 / 9 / 0 (or X) | Wall, Sandbags, Barbed Wire, Eraser |
+| Q / E | Formation / Brush placement |
 | Space | Start / pause / resume |
 | R | Reset the battle to the moment you pressed Start |
 | F | Fit the whole map in view |
 | Tab | Next team color |
 | H / J | Hide or show the tools menu / armies bar |
-| 1–5 | Infantry, Sniper, Swordsman, Heavy, Medic |
-| 6 / 7 / 8 / X | Wall, Sandbags, Barbed Wire, Eraser |
-| Q / E | Formation / Brush placement |
-| [ ] | Smaller / bigger brush |
+| M | Mute / unmute |
+
+The game opens zoomed in close enough to see individual soldiers. Press F to see the whole map.
+While you drag a formation, faint outlines show where each troop will go. The eraser works the same way:
+drag a box and everything inside it is removed.
+
+## Presets
+
+Place your troops and defenses, type a name under **Presets** in the left menu, and press **Save** (or Enter).
+Click a saved preset to load that exact layout. Click × and then **Delete?** to remove one.
+You can only save before a battle starts. If a battle is running, press Reset first.
+Presets are stored in `~/Library/Application Support/WarX/presets/`.
 
 ## Troops
 
@@ -34,6 +48,11 @@ The first build takes a minute or two. After that it's fast.
 - **Swordsman**: armored, fast melee charger.
 - **Heavy**: LMG gunner that fires 8-round bursts. Slow and armored.
 - **Medic**: heals wounded allies nearby, hangs back, carries a weak pistol.
+- **Tank**: heavily armored cannon. Shells explode on impact, hurting every enemy nearby and smashing defenses.
+  Drives over barbed wire and grinds through sandbags and walls.
+
+Ranged troops placed right behind sandbags dig in and hold that position, letting the enemy come to them.
+If no enemy shows up for 25 seconds, they leave cover and advance.
 
 ## Defenses
 
@@ -48,6 +67,7 @@ Troops that are fully walled off will break through the walls.
 ```sh
 cargo run --release -- --bench 25000          # headless sim benchmark (4 teams x 25k)
 cargo run --release -- --shot out.png --scenario demo --seconds 30 --paused 1
+cargo run --release -- --export-sounds sounds/                # write every synthesized sound as a WAV
 ```
 
 ## Layout
@@ -56,3 +76,5 @@ cargo run --release -- --shot out.png --scenario demo --seconds 30 --paused 1
 - `src/render/`: wgpu renderer and WGSL shaders. Covers terrain, decals, troops, effects and bloom.
 - `src/ui.rs`: egui interface.
 - `src/game.rs`: tools, battle phases, input handling.
+- `src/audio.rs`: procedural gunfire and battle ambience (cpal).
+- `src/presets.rs`: saving and loading layouts.

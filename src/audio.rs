@@ -1,0 +1,636 @@
+//! Battle audio: procedurally synthesized weapon sounds, a small real-time
+//! mixer on the cpal audio thread, and a bed of distant gunfire whose density
+//! follows how much fighting is on screen.
+//!
+//! Tens of thousands of shots per second can't each get a voice (and stacking
+//! hundreds of overlapping cracks just sounds like static), so only a small,
+//! rate-limited selection of on-screen shots plays up close. Distant, muffled
+//! shots represent the rest of the battle.
+
+use crate::camera::Camera;
+use crate::sim::world::{SoundEvent, SoundKind};
+use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use glam::Vec2;
+use std::f32::consts::{PI, TAU};
+use std::sync::mpsc;
+
+const VARIANTS: usize = 3;
+const KINDS: usize = 7;
+/// Bank slots after the per-kind sounds: muffled far-away rifle shots.
+const DISTANT_BASE: usize = KINDS * VARIANTS;
+const DISTANT_VARIANTS: usize = 4;
+const MAX_VOICES: usize = 36;
+
+/// Close-up light weapon shots (rifle, LMG, pistol, sword) started per second.
+const LIGHT_RATE: f32 = 14.0;
+/// Distant shots per second at full battle intensity.
+const DISTANT_RATE: f32 = 11.0;
+
+enum Msg {
+    Play { sample: usize, gain: f32, pan: f32, rate: f32 },
+    Ambience(f32),
+    Master(f32),
+}
+
+pub struct Audio {
+    _stream: cpal::Stream,
+    tx: mpsc::Sender<Msg>,
+    rng: fastrand::Rng,
+    last_master: f32,
+    shots_per_sec: f32,
+    light_tokens: f32,
+    distant_tokens: f32,
+    /// Rate-limit buckets for the big sounds, indexed by SoundKind.
+    heavy_tokens: [f32; KINDS],
+    scratch: Vec<u32>,
+}
+
+struct Voice {
+    sample: usize,
+    pos: f32,
+    rate: f32,
+    gl: f32,
+    gr: f32,
+    /// 1 while playing; ramps to 0 when the voice is stolen.
+    fade: f32,
+    releasing: bool,
+}
+
+struct Mixer {
+    bank: Vec<Vec<f32>>,
+    voices: Vec<Voice>,
+    rx: mpsc::Receiver<Msg>,
+    channels: usize,
+    master: f32,
+    master_target: f32,
+    amb: f32,
+    amb_target: f32,
+    rumble: f32,
+    rumble_lp: f32,
+    lim_env: f32,
+    lim_release: f32,
+    rng: u32,
+    sr: f32,
+}
+
+impl Mixer {
+    #[inline]
+    fn rand(&mut self) -> f32 {
+        self.rng ^= self.rng << 13;
+        self.rng ^= self.rng >> 17;
+        self.rng ^= self.rng << 5;
+        (self.rng as f32 / u32::MAX as f32) * 2.0 - 1.0
+    }
+
+    fn start(&mut self, sample: usize, gain: f32, pan: f32, rate: f32) {
+        let active = self.voices.iter().filter(|v| !v.releasing).count();
+        if active >= MAX_VOICES {
+            // Steal the quietest voice if the new one is louder, with a short
+            // fade so the cut doesn't click.
+            let quietest = self
+                .voices
+                .iter_mut()
+                .filter(|v| !v.releasing)
+                .min_by(|a, b| (a.gl + a.gr).total_cmp(&(b.gl + b.gr)));
+            match quietest {
+                Some(v) if v.gl + v.gr < gain * 1.4 => v.releasing = true,
+                _ => return,
+            }
+        }
+        let a = (pan.clamp(-1.0, 1.0) + 1.0) * std::f32::consts::FRAC_PI_4;
+        self.voices.push(Voice { sample, pos: 0.0, rate, gl: a.cos() * gain, gr: a.sin() * gain, fade: 1.0, releasing: false });
+    }
+
+    fn fill(&mut self, out: &mut [f32]) {
+        while let Ok(m) = self.rx.try_recv() {
+            match m {
+                Msg::Play { sample, gain, pan, rate } => self.start(sample, gain, pan, rate),
+                Msg::Ambience(v) => self.amb_target = v,
+                Msg::Master(v) => self.master_target = v,
+            }
+        }
+        let ch = self.channels.max(1);
+        let lp_r = 1.0 - (-2.0 * PI * 70.0 / self.sr).exp();
+        let fade_step = 1.0 / (0.006 * self.sr);
+        for frame in out.chunks_mut(ch) {
+            let mut l = 0.0;
+            let mut r = 0.0;
+            for v in &mut self.voices {
+                let buf = &self.bank[v.sample];
+                let i = v.pos as usize;
+                if i + 1 < buf.len() {
+                    let f = v.pos - i as f32;
+                    let s = (buf[i] + (buf[i + 1] - buf[i]) * f) * v.fade;
+                    l += s * v.gl;
+                    r += s * v.gr;
+                }
+                v.pos += v.rate;
+                if v.releasing {
+                    v.fade -= fade_step;
+                }
+            }
+
+            // Low battle rumble under everything.
+            self.amb += (self.amb_target - self.amb) * 0.00005;
+            self.master += (self.master_target - self.master) * 0.001;
+            if self.amb > 0.001 {
+                self.rumble += lp_r * (self.rand() - self.rumble);
+                self.rumble_lp += lp_r * (self.rumble - self.rumble_lp);
+                let rb = self.rumble_lp * 4.0 * self.amb;
+                l += rb;
+                r += rb;
+            }
+
+            // Peak limiter: instant attack, smooth release. Keeps loud moments
+            // clean instead of clipping them into distortion.
+            let mut l = l * self.master;
+            let mut r = r * self.master;
+            let peak = l.abs().max(r.abs());
+            if peak > self.lim_env {
+                self.lim_env = peak;
+            } else {
+                self.lim_env = peak + (self.lim_env - peak) * self.lim_release;
+            }
+            const CEIL: f32 = 0.85;
+            if self.lim_env > CEIL {
+                let g = CEIL / self.lim_env;
+                l *= g;
+                r *= g;
+            }
+            frame[0] = l.clamp(-1.0, 1.0);
+            if ch > 1 {
+                frame[1] = r.clamp(-1.0, 1.0);
+                for x in frame.iter_mut().skip(2) {
+                    *x = 0.0;
+                }
+            }
+        }
+        let bank = &self.bank;
+        self.voices.retain(|v| (v.pos as usize) + 1 < bank[v.sample].len() && v.fade > 0.0);
+    }
+}
+
+// ------------------------------------------------------------------ synthesis
+
+struct Rng(u32);
+impl Rng {
+    fn next(&mut self) -> f32 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 17;
+        self.0 ^= self.0 << 5;
+        (self.0 as f32 / u32::MAX as f32) * 2.0 - 1.0
+    }
+}
+
+#[inline]
+fn lp_coef(hz: f32, sr: f32) -> f32 {
+    1.0 - (-2.0 * PI * hz / sr).exp()
+}
+
+struct GunParams {
+    dur: f32,
+    crack_decay: f32,
+    crack_gain: f32,
+    body_hz: f32,
+    body_decay: f32,
+    body_gain: f32,
+    tail_decay: f32,
+    tail_lp: f32,
+    tail_gain: f32,
+    /// (delay seconds, gain) reflections, like a shot echoing off terrain.
+    echoes: &'static [(f32, f32)],
+}
+
+fn finish(mut s: Vec<f32>, sr: f32) -> Vec<f32> {
+    let peak = s.iter().fold(0.0f32, |m, x| m.max(x.abs())).max(1e-6);
+    let fade = (0.03 * sr) as usize;
+    let n = s.len();
+    for (i, x) in s.iter_mut().enumerate() {
+        *x *= 0.9 / peak;
+        if i + fade > n {
+            *x *= (n - i) as f32 / fade as f32;
+        }
+    }
+    s
+}
+
+fn add_echoes(out: &mut [f32], sr: f32, echoes: &[(f32, f32)]) {
+    if echoes.is_empty() {
+        return;
+    }
+    let dry = out.to_vec();
+    // Each reflection is a little duller than the direct sound.
+    for &(delay, gain) in echoes {
+        let d = (delay * sr) as usize;
+        let a = lp_coef(1400.0, sr);
+        let mut lp = 0.0f32;
+        for i in d..out.len() {
+            lp += a * (dry[i - d] - lp);
+            out[i] += lp * gain;
+        }
+    }
+}
+
+fn synth_gun(sr: f32, seed: u32, p: &GunParams) -> Vec<f32> {
+    let n = (p.dur * sr) as usize;
+    let mut rng = Rng(seed.wrapping_mul(2654435761).max(1));
+    let mut out = vec![0.0f32; n];
+    let a_tail = lp_coef(p.tail_lp, sr);
+    let a_crack = lp_coef(6000.0, sr);
+    let mut tail = 0.0f32;
+    let mut tail2 = 0.0f32;
+    let mut crack_lp = 0.0f32;
+    let mut phase = 0.0f32;
+    for (i, o) in out.iter_mut().enumerate() {
+        let t = i as f32 / sr;
+        let nz = rng.next();
+        crack_lp += a_crack * (nz - crack_lp);
+        let crack = crack_lp * (-t / p.crack_decay).exp() * p.crack_gain;
+        // Body: a pitch-dropping thump.
+        let f = p.body_hz * (1.0 + 1.5 * (-t / 0.01).exp());
+        phase += f / sr;
+        let body = (phase * TAU).sin() * (-t / p.body_decay).exp() * p.body_gain;
+        tail += a_tail * (nz - tail);
+        tail2 += a_tail * (tail - tail2);
+        let tl = tail2 * 3.0 * (-t / p.tail_decay).exp() * p.tail_gain;
+        let atk = (t / 0.0008).min(1.0);
+        *o = (crack + body + tl) * atk;
+    }
+    add_echoes(&mut out, sr, p.echoes);
+    finish(out, sr)
+}
+
+/// Run a finished sound through a low-pass and add long, faint echoes:
+/// what a shot sounds like from far across the battlefield.
+fn muffle(src: &[f32], sr: f32, cutoff: f32, extra: f32) -> Vec<f32> {
+    let mut out = vec![0.0f32; src.len() + (extra * sr) as usize];
+    let a = lp_coef(cutoff, sr);
+    let (mut s1, mut s2) = (0.0f32, 0.0f32);
+    for i in 0..out.len() {
+        let x = src.get(i).copied().unwrap_or(0.0);
+        s1 += a * (x - s1);
+        s2 += a * (s1 - s2);
+        out[i] = s2;
+    }
+    add_echoes(&mut out, sr, &[(0.21, 0.35), (0.48, 0.2)]);
+    finish(out, sr)
+}
+
+/// Sword: a fast whoosh, then a heavy, dull impact (blade on armor/shield)
+/// with a short damped metallic edge rather than a ringing bell tone.
+fn synth_sword(sr: f32, seed: u32) -> Vec<f32> {
+    let n = (0.42 * sr) as usize;
+    let mut rng = Rng(seed.wrapping_mul(2246822519).max(1));
+    let pitch = 1.0 + rng.next() * 0.12;
+    let swing = 0.11 + rng.next().abs() * 0.03;
+    let mut out = vec![0.0f32; n];
+    // State-variable band-pass for the whoosh.
+    let (mut lo, mut bp) = (0.0f32, 0.0f32);
+    let a_hit = lp_coef(2600.0 * pitch, sr);
+    let mut hit_lp = 0.0f32;
+    let partials = [(780.0, 0.5, 0.05), (1190.0, 0.35, 0.04), (1730.0, 0.25, 0.03), (2460.0, 0.15, 0.022)];
+    let mut thump_phase = 0.0f32;
+    for (i, o) in out.iter_mut().enumerate() {
+        let t = i as f32 / sr;
+        let nz = rng.next();
+        // Whoosh: noise swept upward through a band-pass, swelling then cut.
+        let mut s = 0.0;
+        if t < swing + 0.01 {
+            let x = (t / swing).min(1.0);
+            let fc = (350.0 + 2200.0 * x * x) * pitch;
+            let f = 2.0 * (PI * fc / sr).sin();
+            let q = 0.6;
+            let hp = nz - lo - q * bp;
+            bp += f * hp;
+            lo += f * bp;
+            let env = (x * PI).sin().powf(1.5);
+            s += bp * env * 0.9;
+        }
+        // Impact.
+        let ti = t - swing;
+        if ti >= 0.0 {
+            hit_lp += a_hit * (nz - hit_lp);
+            let mut hit = hit_lp * 2.2 * (-ti / 0.012).exp();
+            let fth = 150.0 * pitch * (1.0 + 0.8 * (-ti / 0.008).exp());
+            thump_phase += fth / sr;
+            hit += (thump_phase * TAU).sin() * 0.9 * (-ti / 0.045).exp();
+            for (f, a, d) in partials {
+                hit += (ti * f * pitch * TAU).sin() * a * 0.5 * (-ti / d).exp();
+            }
+            s += hit * (ti / 0.0006).min(1.0);
+        }
+        *o = s;
+    }
+    finish(out, sr)
+}
+
+fn synth_explosion(sr: f32, seed: u32) -> Vec<f32> {
+    let n = (2.8 * sr) as usize;
+    let mut rng = Rng(seed.wrapping_mul(3266489917).max(1));
+    let mut out = vec![0.0f32; n];
+    let (mut s1, mut s2, mut deb) = (0.0f32, 0.0f32, 0.0f32);
+    let mut phase = 0.0f32;
+    let mut pop = 0.0f32;
+    let a_deb = lp_coef(2500.0, sr);
+    for (i, o) in out.iter_mut().enumerate() {
+        let t = i as f32 / sr;
+        let nz = rng.next();
+        // Roar: noise through a low-pass whose cutoff falls as the blast fades.
+        let fc = 180.0 + 3200.0 * (-t / 0.12).exp();
+        let a = lp_coef(fc, sr);
+        s1 += a * (nz - s1);
+        s2 += a * (s1 - s2);
+        let roar = s2 * 4.0 * (-t / 0.55).exp();
+        // Sub thump.
+        let f = 34.0 * (1.0 + 2.0 * (-t / 0.02).exp());
+        phase += f / sr;
+        let sub = (phase * TAU).sin() * 1.3 * (-t / 0.3).exp();
+        // Falling debris: sparse crackles.
+        if t > 0.08 && t < 1.2 && (rng.next() * 0.5 + 0.5) < 60.0 / sr * (-t / 0.5).exp() {
+            pop = 0.4 + 0.6 * (rng.next() * 0.5 + 0.5);
+        }
+        pop *= 0.996;
+        deb += a_deb * (nz * pop - deb);
+        let atk = (t / 0.002).min(1.0);
+        *o = (roar + sub + deb * 0.35) * atk;
+    }
+    add_echoes(&mut out, sr, &[(0.25, 0.4), (0.6, 0.25), (1.05, 0.12)]);
+    finish(out, sr)
+}
+
+/// Sample-bank index for a sound kind and variant.
+fn bank_index(kind: SoundKind, variant: usize) -> usize {
+    kind as usize * VARIANTS + variant
+}
+
+fn base_gain(kind: SoundKind) -> f32 {
+    match kind {
+        SoundKind::Rifle => 0.30,
+        SoundKind::Sniper => 0.85,
+        SoundKind::Lmg => 0.24,
+        SoundKind::Pistol => 0.16,
+        SoundKind::Clash => 0.30,
+        SoundKind::Cannon => 1.0,
+        SoundKind::Explosion => 0.9,
+    }
+}
+
+/// Big, rare sounds that bypass the light-shot budget (each with its own rate cap).
+fn heavy_rate(kind: SoundKind) -> Option<f32> {
+    match kind {
+        SoundKind::Sniper => Some(5.0),
+        SoundKind::Cannon => Some(4.0),
+        SoundKind::Explosion => Some(5.0),
+        _ => None,
+    }
+}
+
+/// Selection weight among light shots.
+fn weight(kind: SoundKind) -> f32 {
+    match kind {
+        SoundKind::Clash => 1.4,
+        SoundKind::Pistol => 0.5,
+        _ => 1.0,
+    }
+}
+
+fn build_bank(sr: f32) -> Vec<Vec<f32>> {
+    // The infantry rifle: a sharp crack with a booming tail that echoes.
+    let rifle = GunParams {
+        dur: 1.2, crack_decay: 0.004, crack_gain: 1.0, body_hz: 70.0, body_decay: 0.07, body_gain: 1.0,
+        tail_decay: 0.22, tail_lp: 1100.0, tail_gain: 0.6, echoes: &[(0.11, 0.28), (0.27, 0.14)],
+    };
+    // Sniper: deeper, heavier and longer, rolling echoes like a big-bore rifle.
+    let sniper = GunParams {
+        dur: 2.4, crack_decay: 0.005, crack_gain: 1.0, body_hz: 44.0, body_decay: 0.13, body_gain: 1.35,
+        tail_decay: 0.42, tail_lp: 750.0, tail_gain: 0.85, echoes: &[(0.17, 0.42), (0.41, 0.26), (0.78, 0.15), (1.25, 0.08)],
+    };
+    let lmg = GunParams {
+        dur: 0.75, crack_decay: 0.004, crack_gain: 0.9, body_hz: 90.0, body_decay: 0.05, body_gain: 0.9,
+        tail_decay: 0.12, tail_lp: 1300.0, tail_gain: 0.5, echoes: &[(0.12, 0.22)],
+    };
+    let pistol = GunParams {
+        dur: 0.5, crack_decay: 0.003, crack_gain: 0.85, body_hz: 160.0, body_decay: 0.025, body_gain: 0.6,
+        tail_decay: 0.07, tail_lp: 2200.0, tail_gain: 0.4, echoes: &[(0.1, 0.18)],
+    };
+    let cannon = GunParams {
+        dur: 3.0, crack_decay: 0.008, crack_gain: 0.9, body_hz: 36.0, body_decay: 0.22, body_gain: 1.6,
+        tail_decay: 0.6, tail_lp: 520.0, tail_gain: 1.0, echoes: &[(0.22, 0.45), (0.55, 0.28), (1.0, 0.16), (1.6, 0.08)],
+    };
+    let mut bank = Vec::new();
+    // Order must match SoundKind discriminants.
+    for k in 0..KINDS as u32 {
+        for v in 0..VARIANTS as u32 {
+            let seed = k * 101 + v * 7 + 1;
+            bank.push(match k {
+                0 => synth_gun(sr, seed, &rifle),
+                1 => synth_gun(sr, seed, &sniper),
+                2 => synth_gun(sr, seed, &lmg),
+                3 => synth_gun(sr, seed, &pistol),
+                4 => synth_sword(sr, seed),
+                5 => synth_gun(sr, seed, &cannon),
+                _ => synth_explosion(sr, seed),
+            });
+        }
+    }
+    for v in 0..DISTANT_VARIANTS as u32 {
+        let src = synth_gun(sr, 900 + v * 13, &rifle);
+        bank.push(muffle(&src, sr, 600.0 + v as f32 * 120.0, 0.6));
+    }
+    bank
+}
+
+// ------------------------------------------------------------------ public API
+
+impl Audio {
+    /// Open the default output device. Returns None (game stays silent) if
+    /// there is no usable device.
+    pub fn new() -> Option<Self> {
+        let host = cpal::default_host();
+        let device = host.default_output_device()?;
+        let supported = device.default_output_config().ok()?;
+        if supported.sample_format() != cpal::SampleFormat::F32 {
+            eprintln!("audio: unsupported sample format {:?}, sound disabled", supported.sample_format());
+            return None;
+        }
+        let config: cpal::StreamConfig = supported.into();
+        let sr = config.sample_rate.0 as f32;
+        let (tx, rx) = mpsc::channel();
+        let mut mixer = Mixer {
+            bank: build_bank(sr),
+            voices: Vec::with_capacity(MAX_VOICES + 16),
+            rx,
+            channels: config.channels as usize,
+            master: 0.0,
+            master_target: 0.0,
+            amb: 0.0,
+            amb_target: 0.0,
+            rumble: 0.0,
+            rumble_lp: 0.0,
+            lim_env: 0.0,
+            lim_release: (-1.0 / (0.25 * sr)).exp(),
+            rng: 0x9E3779B9,
+            sr,
+        };
+        let stream = device
+            .build_output_stream(
+                &config,
+                move |data: &mut [f32], _: &cpal::OutputCallbackInfo| mixer.fill(data),
+                |e| eprintln!("audio stream error: {e}"),
+                None,
+            )
+            .ok()?;
+        stream.play().ok()?;
+        Some(Self {
+            _stream: stream,
+            tx,
+            rng: fastrand::Rng::new(),
+            last_master: -1.0,
+            shots_per_sec: 0.0,
+            light_tokens: 0.0,
+            distant_tokens: 0.0,
+            heavy_tokens: [1.0; KINDS],
+            scratch: Vec::new(),
+        })
+    }
+
+    /// Feed this frame's sim sound events. `volume` is 0 (muted) ..= 1.
+    pub fn update(&mut self, events: &[SoundEvent], cam: &Camera, volume: f32, dt: f32) {
+        if (volume - self.last_master).abs() > 1e-4 {
+            self.last_master = volume;
+            let _ = self.tx.send(Msg::Master(volume * 1.2));
+        }
+
+        let a = cam.screen_to_world(cam.free_min);
+        let b = cam.screen_to_world(cam.free_max);
+        let size = b - a;
+        let margin = size * 0.15;
+        let (lo, hi) = (a - margin, b + margin);
+        let center = (a + b) * 0.5;
+        // Zoomed far out, everything is "distant".
+        let zoom_att = (cam.zoom / 22.0).clamp(0.12, 1.0);
+        let audible = |p: Vec2| p.x >= lo.x && p.y >= lo.y && p.x <= hi.x && p.y <= hi.y;
+
+        for (k, t) in self.heavy_tokens.iter_mut().enumerate() {
+            let kind = kind_of(k);
+            if let Some(r) = heavy_rate(kind) {
+                *t = (*t + r * dt).min(2.0);
+            }
+        }
+        self.light_tokens = (self.light_tokens + LIGHT_RATE * dt).min(2.0);
+
+        let mut count = 0usize;
+        self.scratch.clear();
+        for (i, e) in events.iter().enumerate() {
+            if !audible(e.pos) {
+                continue;
+            }
+            count += 1;
+            if heavy_rate(e.kind).is_some() {
+                let t = &mut self.heavy_tokens[e.kind as usize];
+                if *t >= 1.0 {
+                    *t -= 1.0;
+                    self.play(e, a, b, center, size, zoom_att);
+                }
+            } else {
+                self.scratch.push(i as u32);
+            }
+        }
+        if dt > 0.0 {
+            let inst = count as f32 / dt;
+            self.shots_per_sec += (inst - self.shots_per_sec) * (dt * 2.0).min(1.0);
+        }
+        let intensity = ((1.0 + self.shots_per_sec / 20.0).ln() / (1.0 + 5000.0 / 20.0f32).ln()).clamp(0.0, 1.0);
+        let _ = self.tx.send(Msg::Ambience(intensity * (0.35 + 0.65 * zoom_att)));
+
+        // A few close-up light shots, picked at random weighted by kind.
+        let mut tries = 0;
+        while self.light_tokens >= 1.0 && !self.scratch.is_empty() && tries < 24 {
+            tries += 1;
+            let k = self.rng.usize(..self.scratch.len());
+            let e = events[self.scratch[k] as usize];
+            if self.rng.f32() * 1.4 > weight(e.kind) {
+                continue;
+            }
+            self.scratch.swap_remove(k);
+            self.light_tokens -= 1.0;
+            self.play(&e, a, b, center, size, zoom_att);
+        }
+
+        // Distant gunfire bed: the rest of the battle, muffled and spread out.
+        if intensity > 0.0 {
+            self.distant_tokens = (self.distant_tokens + DISTANT_RATE * intensity * dt).min(2.0);
+            while self.distant_tokens >= 1.0 {
+                self.distant_tokens -= 1.0;
+                let sample = DISTANT_BASE + self.rng.usize(..DISTANT_VARIANTS);
+                let gain = (0.10 + 0.12 * self.rng.f32()) * (0.4 + 0.6 * intensity);
+                let pan = self.rng.f32() * 1.6 - 0.8;
+                let rate = 0.85 + self.rng.f32() * 0.25;
+                let _ = self.tx.send(Msg::Play { sample, gain, pan, rate });
+            }
+        } else {
+            self.distant_tokens = 0.0;
+        }
+    }
+
+    fn play(&mut self, e: &SoundEvent, a: Vec2, b: Vec2, center: Vec2, size: Vec2, zoom_att: f32) {
+        // Fade shots in the margin outside the visible area.
+        let inside = e.pos.x >= a.x && e.pos.y >= a.y && e.pos.x <= b.x && e.pos.y <= b.y;
+        let edge = if inside { 1.0 } else { 0.35 };
+        let pan = ((e.pos.x - center.x) / (size.x * 0.5).max(1.0)).clamp(-1.0, 1.0) * 0.8;
+        let d = (e.pos - center) / (size * 0.5).max(Vec2::ONE);
+        let dist_att = 1.0 / (1.0 + d.length_squared() * 0.4);
+        // Big booms carry: they're attenuated less when zoomed out.
+        let za = if heavy_rate(e.kind).is_some() { zoom_att.sqrt() } else { zoom_att };
+        let gain = base_gain(e.kind) * za * edge * dist_att;
+        let variant = self.rng.usize(..VARIANTS);
+        let rate = 0.93 + self.rng.f32() * 0.14;
+        let _ = self.tx.send(Msg::Play { sample: bank_index(e.kind, variant), gain, pan, rate });
+    }
+}
+
+fn kind_of(k: usize) -> SoundKind {
+    match k {
+        0 => SoundKind::Rifle,
+        1 => SoundKind::Sniper,
+        2 => SoundKind::Lmg,
+        3 => SoundKind::Pistol,
+        4 => SoundKind::Clash,
+        5 => SoundKind::Cannon,
+        _ => SoundKind::Explosion,
+    }
+}
+
+/// Render every sound in the bank to WAV files (for listening tests).
+pub fn export_bank(dir: &std::path::Path) -> std::io::Result<()> {
+    let sr = 48_000.0;
+    let bank = build_bank(sr);
+    let names = ["rifle", "sniper", "lmg", "pistol", "sword", "cannon", "explosion"];
+    std::fs::create_dir_all(dir)?;
+    for (i, s) in bank.iter().enumerate() {
+        let name = if i < DISTANT_BASE {
+            format!("{}_{}.wav", names[i / VARIANTS], i % VARIANTS)
+        } else {
+            format!("distant_{}.wav", i - DISTANT_BASE)
+        };
+        let mut buf = Vec::with_capacity(44 + s.len() * 2);
+        let data_len = (s.len() * 2) as u32;
+        buf.extend_from_slice(b"RIFF");
+        buf.extend_from_slice(&(36 + data_len).to_le_bytes());
+        buf.extend_from_slice(b"WAVEfmt ");
+        buf.extend_from_slice(&16u32.to_le_bytes());
+        buf.extend_from_slice(&1u16.to_le_bytes());
+        buf.extend_from_slice(&1u16.to_le_bytes());
+        buf.extend_from_slice(&48_000u32.to_le_bytes());
+        buf.extend_from_slice(&96_000u32.to_le_bytes());
+        buf.extend_from_slice(&2u16.to_le_bytes());
+        buf.extend_from_slice(&16u16.to_le_bytes());
+        buf.extend_from_slice(b"data");
+        buf.extend_from_slice(&data_len.to_le_bytes());
+        for x in s {
+            buf.extend_from_slice(&((x.clamp(-1.0, 1.0) * 32767.0) as i16).to_le_bytes());
+        }
+        std::fs::write(dir.join(name), buf)?;
+    }
+    Ok(())
+}

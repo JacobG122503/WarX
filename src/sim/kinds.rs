@@ -9,6 +9,7 @@ pub enum Kind {
     Swordsman = 2,
     Heavy = 3,
     Medic = 4,
+    Tank = 5,
 }
 
 pub struct Stats {
@@ -41,9 +42,13 @@ pub struct Stats {
     pub heal: f32,
     /// Damage dealt to walls when breaching.
     pub wall_damage: f32,
+    /// Explosion radius of each shot, m (0 = no splash).
+    pub splash: f32,
 }
 
-pub static STATS: [Stats; 5] = [
+pub const KIND_COUNT: usize = 6;
+
+pub static STATS: [Stats; KIND_COUNT] = [
     Stats {
         name: "Infantry",
         blurb: "Reliable rifleman. Medium range, steady fire.",
@@ -62,6 +67,7 @@ pub static STATS: [Stats; 5] = [
         melee: false,
         heal: 0.0,
         wall_damage: 12.0,
+        splash: 0.0,
     },
     Stats {
         name: "Sniper",
@@ -81,6 +87,7 @@ pub static STATS: [Stats; 5] = [
         melee: false,
         heal: 0.0,
         wall_damage: 25.0,
+        splash: 0.0,
     },
     Stats {
         name: "Swordsman",
@@ -100,6 +107,7 @@ pub static STATS: [Stats; 5] = [
         melee: true,
         heal: 0.0,
         wall_damage: 30.0,
+        splash: 0.0,
     },
     Stats {
         name: "Heavy",
@@ -119,6 +127,7 @@ pub static STATS: [Stats; 5] = [
         melee: false,
         heal: 0.0,
         wall_damage: 40.0,
+        splash: 0.0,
     },
     Stats {
         name: "Medic",
@@ -138,11 +147,36 @@ pub static STATS: [Stats; 5] = [
         melee: false,
         heal: 14.0,
         wall_damage: 6.0,
+        splash: 0.0,
+    },
+    Stats {
+        name: "Tank",
+        blurb: "Armored cannon. Shells explode on impact; crushes sandbags and wire.",
+        hp: 2200.0,
+        speed: 2.4,
+        radius: 1.6,
+        range: 75.0,
+        acquire: 85.0,
+        damage: 170.0,
+        cooldown: 4.2,
+        burst: 1,
+        burst_interval: 0.0,
+        accuracy: 0.7,
+        armor: 0.8,
+        bullet_speed: 170.0,
+        melee: false,
+        heal: 0.0,
+        wall_damage: 260.0,
+        splash: 4.0,
     },
 ];
 
 impl Kind {
-    pub const ALL: [Kind; 5] = [Kind::Infantry, Kind::Sniper, Kind::Swordsman, Kind::Heavy, Kind::Medic];
+    pub const ALL: [Kind; KIND_COUNT] = [Kind::Infantry, Kind::Sniper, Kind::Swordsman, Kind::Heavy, Kind::Medic, Kind::Tank];
+
+    pub fn from_u8(v: u8) -> Option<Kind> {
+        Self::ALL.get(v as usize).copied()
+    }
 
     #[inline]
     pub fn stats(self) -> &'static Stats {

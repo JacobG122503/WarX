@@ -8,6 +8,8 @@ use glam::Vec2;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Tool {
+    /// Nothing selected: left drag pans the map.
+    None,
     Troop(Kind),
     Defense(Tile),
     Erase,
@@ -71,6 +73,21 @@ pub struct Game {
     pub fit_frames: u32,
     pub show_left: bool,
     pub show_right: bool,
+    /// Startup view: whole map (true) or zoomed in on the middle (false).
+    pub start_fit_whole_map: bool,
+    pub muted: bool,
+    /// Shift held: keep the tool selected after placing.
+    pub keep_tool: bool,
+    /// Panning with the left button (no tool selected).
+    left_panning: bool,
+    /// Name typed in the "save preset" box.
+    pub preset_name: String,
+    /// Saved preset names on disk.
+    pub presets: Vec<String>,
+    /// Preset awaiting a second click to confirm deletion.
+    pub pending_delete: Option<String>,
+    /// egui id of the preset name text box (allowed to keep keyboard focus).
+    pub text_focus_id: Option<egui::Id>,
     rng: fastrand::Rng,
 }
 
@@ -79,7 +96,7 @@ impl Game {
         Self {
             world: World::new(),
             cam: Camera::new(viewport),
-            tool: Tool::Troop(Kind::Infantry),
+            tool: Tool::None,
             team: 0,
             place_mode: PlaceMode::Formation,
             wall_line: true,
@@ -104,8 +121,43 @@ impl Game {
             fit_frames: 4,
             show_left: true,
             show_right: true,
+            start_fit_whole_map: false,
+            muted: false,
+            keep_tool: false,
+            left_panning: false,
+            preset_name: String::new(),
+            presets: crate::presets::list(),
+            pending_delete: None,
+            text_focus_id: None,
             rng: fastrand::Rng::new(),
         }
+    }
+
+    pub fn effective_volume(&self) -> f32 {
+        if self.muted {
+            0.0
+        } else {
+            1.0
+        }
+    }
+
+    /// Pick a tool; picking the one already selected puts it away.
+    pub fn select(&mut self, tool: Tool) {
+        self.tool = if self.tool == tool { Tool::None } else { tool };
+        self.drag = None;
+    }
+
+    /// After a placement: back to "nothing selected" unless Shift is held.
+    fn placed(&mut self) {
+        if !self.keep_tool {
+            self.tool = Tool::None;
+        }
+    }
+
+    /// The eraser box being dragged right now, if any.
+    pub fn erase_preview(&self) -> Option<(Vec2, Vec2)> {
+        let d = self.drag?;
+        (self.tool == Tool::Erase).then_some((d.start, self.mouse_world))
     }
 
     pub fn toast(&mut self, msg: impl Into<String>) {
@@ -150,6 +202,55 @@ impl Game {
         self.winner = None;
     }
 
+    pub fn can_save_preset(&self) -> bool {
+        self.phase == Phase::Setup && !crate::presets::sanitize(&self.preset_name).is_empty()
+    }
+
+    pub fn save_preset(&mut self) {
+        if self.phase != Phase::Setup {
+            self.toast("Reset the battle first: presets save the starting layout");
+            return;
+        }
+        let name = crate::presets::sanitize(&self.preset_name);
+        if name.is_empty() {
+            self.toast("Type a name for the preset first");
+            return;
+        }
+        let overwrite = crate::presets::exists(&name);
+        match crate::presets::save(&name, &self.world) {
+            Ok(()) => {
+                self.presets = crate::presets::list();
+                self.preset_name.clear();
+                let n = self.world.units.len();
+                let verb = if overwrite { "Updated" } else { "Saved" };
+                self.toast(format!("{verb} preset \"{name}\" ({} troops)", fmt_num(n)));
+            }
+            Err(e) => self.toast(format!("Couldn't save preset: {e}")),
+        }
+    }
+
+    pub fn load_preset(&mut self, name: &str) {
+        self.snapshot = None;
+        self.phase = Phase::Setup;
+        self.winner = None;
+        match crate::presets::load(name, &mut self.world) {
+            Ok(n) => {
+                self.show_help = false;
+                self.toast(format!("Loaded \"{name}\" ({} troops)", fmt_num(n)));
+            }
+            Err(e) => self.toast(format!("Couldn't load preset: {e}")),
+        }
+    }
+
+    pub fn delete_preset(&mut self, name: &str) {
+        match crate::presets::delete(name) {
+            Ok(()) => self.toast(format!("Deleted preset \"{name}\"")),
+            Err(e) => self.toast(format!("Couldn't delete preset: {e}")),
+        }
+        self.presets = crate::presets::list();
+        self.pending_delete = None;
+    }
+
     pub fn load_demo(&mut self) {
         self.clear();
         scenarios::demo(&mut self.world);
@@ -162,6 +263,17 @@ impl Game {
         scenarios::stress(&mut self.world, per_team);
         let n = self.world.units.len();
         self.toast(format!("4-way battle loaded: {} troops", fmt_num(n)));
+    }
+
+    /// The formation box being dragged right now, if any (for the ghost preview).
+    pub fn formation_preview(&self) -> Option<scenarios::FormationPreview> {
+        let d = self.drag?;
+        match self.tool {
+            Tool::Troop(kind) if self.place_mode == PlaceMode::Formation && d.start.distance(self.mouse_world) >= 0.5 => {
+                Some(scenarios::FormationPreview { kind, team: self.team, a: d.start, b: self.mouse_world, spacing: self.spacing })
+            }
+            _ => None,
+        }
     }
 
     // ------------------------------------------------------------------ input
@@ -177,6 +289,11 @@ impl Game {
 
     pub fn left_pressed(&mut self) {
         let p = self.mouse_world;
+        if self.tool == Tool::None {
+            self.left_panning = true;
+            self.panning = true;
+            return;
+        }
         self.drag = Some(Drag { start: p, last: p });
         match self.tool {
             Tool::Troop(kind) if self.place_mode == PlaceMode::Single => {
@@ -184,12 +301,15 @@ impl Game {
                 self.world.spawn(kind, self.team, p, f);
             }
             Tool::Defense(t) if !self.wall_line => self.world.walls.paint(p, self.wall_radius, t),
-            Tool::Erase => self.world.erase(p, self.brush_radius, true, true),
             _ => {}
         }
     }
 
     pub fn left_released(&mut self) {
+        if self.left_panning {
+            self.left_panning = false;
+            self.panning = false;
+        }
         let Some(d) = self.drag.take() else { return };
         let end = self.mouse_world;
         match self.tool {
@@ -207,8 +327,33 @@ impl Game {
             Tool::Defense(t) if self.wall_line => {
                 self.world.walls.paint_line(d.start, end, self.wall_radius, t);
             }
+            Tool::Erase => {
+                // A plain click erases a small square under the cursor.
+                let (a, b) = if d.start.distance(end) < 0.5 {
+                    (end - Vec2::splat(1.0), end + Vec2::splat(1.0))
+                } else {
+                    (d.start, end)
+                };
+                self.world.erase_rect(a, b);
+            }
             _ => {}
         }
+        self.placed();
+    }
+
+    /// Right / middle button drag pans (works with any tool selected).
+    pub fn right_button(&mut self, pressed: bool, over_ui: bool) {
+        if pressed {
+            self.panning = !over_ui;
+        } else {
+            self.panning = self.left_panning;
+        }
+    }
+
+    /// Two-finger trackpad swipe.
+    pub fn pan_by(&mut self, d: Vec2) {
+        self.cam.pan_pixels(d);
+        self.mouse_world = self.cam.screen_to_world(self.mouse_px);
     }
 
     pub fn scroll(&mut self, lines: f32) {
@@ -286,9 +431,6 @@ impl Game {
                 }
                 Tool::Defense(t) if !self.wall_line => {
                     self.world.walls.paint_line(d.last, p, self.wall_radius, t);
-                }
-                Tool::Erase => {
-                    self.world.erase(p, self.brush_radius, true, true);
                 }
                 _ => {}
             }

@@ -3,24 +3,51 @@
 use crate::sim::{Kind, Tile, World, MAP_SIZE};
 use glam::Vec2;
 
-/// Fill an axis-aligned rectangle with a grid of units. Returns the count spawned.
-pub fn fill_rect(world: &mut World, kind: Kind, team: u8, a: Vec2, b: Vec2, spacing: f32, facing: Vec2) -> usize {
+/// A formation box the player is currently dragging out.
+#[derive(Clone, Copy)]
+pub struct FormationPreview {
+    pub kind: Kind,
+    pub team: u8,
+    pub a: Vec2,
+    pub b: Vec2,
+    pub spacing: f32,
+}
+
+/// Closest two troops of a kind are packed in a formation.
+fn min_spacing(kind: Kind) -> f32 {
+    let r = kind.stats().radius;
+    if kind == Kind::Tank {
+        r * 2.7
+    } else {
+        r * 2.05
+    }
+}
+
+/// Every position a formation box would place a troop at, in a deterministic
+/// order (the preview and the real placement use the exact same points).
+pub fn formation_positions(kind: Kind, a: Vec2, b: Vec2, spacing: f32, mut f: impl FnMut(Vec2)) {
     let mn = a.min(b);
     let mx = a.max(b);
-    let spacing = spacing.max(kind.stats().radius * 2.05);
+    let spacing = spacing.max(min_spacing(kind));
     let nx = ((mx.x - mn.x) / spacing).floor() as i32 + 1;
     let ny = ((mx.y - mn.y) / spacing).floor() as i32 + 1;
-    let mut count = 0;
-    let mut rng = fastrand::Rng::with_seed((a.x * 7.0 + a.y * 13.0 + b.x * 17.0) as u64);
+    let mut rng = fastrand::Rng::with_seed((mn.x * 7.0 + mn.y * 13.0 + spacing * 17.0) as u64);
     for iy in 0..ny {
         for ix in 0..nx {
             let jitter = Vec2::new(rng.f32() - 0.5, rng.f32() - 0.5) * spacing * 0.15;
-            let p = mn + Vec2::new(ix as f32, iy as f32) * spacing + jitter;
-            if world.spawn(kind, team, p, facing) {
-                count += 1;
-            }
+            f(mn + Vec2::new(ix as f32, iy as f32) * spacing + jitter);
         }
     }
+}
+
+/// Fill an axis-aligned rectangle with a grid of units. Returns the count spawned.
+pub fn fill_rect(world: &mut World, kind: Kind, team: u8, a: Vec2, b: Vec2, spacing: f32, facing: Vec2) -> usize {
+    let mut count = 0;
+    formation_positions(kind, a, b, spacing, |p| {
+        if world.spawn(kind, team, p, facing) {
+            count += 1;
+        }
+    });
     count
 }
 
@@ -28,7 +55,7 @@ pub fn fill_rect(world: &mut World, kind: Kind, team: u8, a: Vec2, b: Vec2, spac
 pub fn rect_count(kind: Kind, a: Vec2, b: Vec2, spacing: f32) -> usize {
     let mn = a.min(b);
     let mx = a.max(b);
-    let spacing = spacing.max(kind.stats().radius * 2.05);
+    let spacing = spacing.max(min_spacing(kind));
     let nx = ((mx.x - mn.x) / spacing).floor() as usize + 1;
     let ny = ((mx.y - mn.y) / spacing).floor() as usize + 1;
     nx * ny
@@ -95,6 +122,29 @@ pub fn demo(world: &mut World) {
 
     army(world, 0, Vec2::new(m * 0.30, m * 0.5), Vec2::X, 150.0, 1.25);
     army(world, 1, Vec2::new(m * 0.66, m * 0.5), -Vec2::X, 120.0, 1.25);
+    world.recount();
+}
+
+/// Snipers dug in behind sandbags, swordsmen charging from out of range.
+pub fn cover_test(world: &mut World) {
+    world.clear_all();
+    let m = MAP_SIZE * 0.5;
+    world.walls.paint_line(Vec2::new(m, m - 30.0), Vec2::new(m, m + 30.0), 1.0, Tile::Sandbag);
+    fill_rect(world, Kind::Sniper, 0, Vec2::new(m - 8.0, m - 25.0), Vec2::new(m - 3.0, m + 25.0), 1.6, Vec2::X);
+    fill_rect(world, Kind::Swordsman, 1, Vec2::new(m + 160.0, m - 20.0), Vec2::new(m + 172.0, m + 20.0), 1.4, -Vec2::X);
+    world.recount();
+}
+
+/// A tank column with infantry against riflemen behind sandbags.
+pub fn tank_test(world: &mut World) {
+    world.clear_all();
+    let m = MAP_SIZE * 0.5;
+    world.walls.paint_line(Vec2::new(m + 30.0, m - 40.0), Vec2::new(m + 30.0, m + 40.0), 1.0, Tile::Sandbag);
+    world.walls.paint_line(Vec2::new(m + 10.0, m - 40.0), Vec2::new(m + 10.0, m + 40.0), 2.0, Tile::Wire);
+    fill_rect(world, Kind::Infantry, 1, Vec2::new(m + 33.0, m - 38.0), Vec2::new(m + 40.0, m + 38.0), 1.4, -Vec2::X);
+    fill_rect(world, Kind::Heavy, 1, Vec2::new(m + 42.0, m - 30.0), Vec2::new(m + 46.0, m + 30.0), 1.6, -Vec2::X);
+    fill_rect(world, Kind::Tank, 0, Vec2::new(m - 60.0, m - 25.0), Vec2::new(m - 56.0, m + 25.0), 4.0, Vec2::X);
+    fill_rect(world, Kind::Infantry, 0, Vec2::new(m - 75.0, m - 30.0), Vec2::new(m - 64.0, m + 30.0), 1.4, Vec2::X);
     world.recount();
 }
 

@@ -41,6 +41,9 @@ fn vs_unit(@builtin(vertex_index) vi: u32, inst: UIn) -> UOut {
 
 @fragment
 fn fs_shadow(in: UOut) -> @location(0) vec4<f32> {
+    if (((in.kind_flags >> 8u) & 128u) != 0u) {
+        return vec4<f32>(0.0);
+    }
     let rpx = in.misc.w;
     let d = length(in.q - vec2<f32>(0.32, 0.45));
     let a = (1.0 - smoothstep(0.5, 1.4, d)) * 0.42 * smoothstep(2.5, 5.0, rpx);
@@ -72,6 +75,20 @@ fn fs_unit(in: UOut) -> @location(0) vec4<f32> {
     let q = in.q;
     let team = g.team[in.team].rgb;
     let body_d = length(q) - 1.0;
+
+    // Placement preview: faint outline where the troop will stand.
+    if ((flags & 128u) != 0u) {
+        let ring = abs(body_d + 0.1) - 0.1;
+        let a_ring = cov(ring, aa) * 0.6 * smoothstep(2.5, 4.5, rpx);
+        let a_fill = cov(body_d, aa) * mix(0.35, 0.10, smoothstep(2.5, 4.5, rpx));
+        let a = max(a_ring, a_fill);
+        let c = min(team * 1.3 + vec3<f32>(0.12), vec3<f32>(1.0));
+        return vec4<f32>(c * a, a);
+    }
+
+    if (kind == 5u) {
+        return health_bar(draw_tank(in.dir, q, team, flash, hit, aa), q, rpx, hp, aa);
+    }
 
     // Far zoom: plain dot, bright so huge armies read as solid color masses.
     if (rpx < 3.0) {
@@ -182,6 +199,52 @@ fn fs_unit(in: UOut) -> @location(0) vec4<f32> {
         col = over(col, vec3<f32>(0.75, 0.04, 0.04), cov(cross, aa));
     }
 
+    return health_bar(col, q, rpx, hp, aa);
+}
+
+fn draw_tank(fwd: vec2<f32>, q: vec2<f32>, team: vec3<f32>, flash: f32, hit: f32, aa: f32) -> vec4<f32> {
+    let rt = vec2<f32>(-fwd.y, fwd.x);
+    let f = vec2<f32>(dot(q, fwd), dot(q, rt));
+    let L = normalize(vec2<f32>(-0.6, -0.8));
+    let lit = 0.85 + 0.3 * clamp(dot(q, L) * 0.6, -1.0, 1.0);
+    var col = vec4<f32>(0.0);
+
+    // Tracks with tread stripes.
+    let tr = sd_box(vec2<f32>(f.x, abs(f.y) - 0.8), vec2<f32>(1.22, 0.24)) - 0.04;
+    let tread = 0.7 + 0.3 * step(0.5, fract(f.x * 3.2));
+    col = over(col, vec3<f32>(0.05, 0.05, 0.055) * tread, cov(tr, aa));
+
+    // Hull: team color toned toward olive so it reads as armor.
+    let hull = sd_box(f, vec2<f32>(1.1, 0.6)) - 0.06;
+    var hc = mix(team, vec3<f32>(0.16, 0.17, 0.12), 0.3) * 0.85 * lit;
+    hc = mix(hc, vec3<f32>(1.0, 0.95, 0.9), hit * 0.5);
+    col = over(col, hc, cov(hull, aa));
+    let edge = abs(hull + 0.05) - 0.05;
+    col = over(col, team * 0.25, cov(edge, aa) * 0.8);
+    let deck = sd_box(f - vec2<f32>(-0.78, 0.0), vec2<f32>(0.16, 0.36));
+    col = over(col, vec3<f32>(0.05, 0.05, 0.05), cov(deck, aa) * 0.75);
+
+    // Barrel (recoils when firing) with a muzzle brake.
+    let recoil = flash * 0.3;
+    let barrel = sd_box(f - vec2<f32>(1.2 - recoil, 0.0), vec2<f32>(0.9, 0.075)) - 0.02;
+    col = over(col, vec3<f32>(0.08, 0.085, 0.08), cov(barrel, aa));
+    let brake = sd_box(f - vec2<f32>(2.08 - recoil, 0.0), vec2<f32>(0.08, 0.12)) - 0.01;
+    col = over(col, vec3<f32>(0.06, 0.06, 0.06), cov(brake, aa));
+
+    // Turret with hatch.
+    let tp = f - vec2<f32>(-0.05, 0.0);
+    let tur = sd_box(tp, vec2<f32>(0.42, 0.34)) - 0.15;
+    let tl = 0.8 + 0.4 * clamp(dot(tp, L), -1.0, 1.0);
+    col = over(col, mix(team, vec3<f32>(0.16, 0.17, 0.12), 0.2) * tl, cov(tur, aa));
+    col = over(col, team * 0.3, cov(abs(tur + 0.04) - 0.04, aa) * 0.8);
+    let hatch = length(tp - vec2<f32>(-0.18, 0.14)) - 0.13;
+    col = over(col, team * 0.45, cov(hatch, aa));
+
+    return muzzle_glow(col, f, vec2<f32>(2.2 - recoil, 0.0), flash, 0.9);
+}
+
+fn health_bar(c: vec4<f32>, q: vec2<f32>, rpx: f32, hp: f32, aa: f32) -> vec4<f32> {
+    var col = c;
     // Health bar (screen aligned) once zoomed in.
     if (rpx > 7.0 && hp < 0.999) {
         let bq = q - vec2<f32>(0.0, -1.85);

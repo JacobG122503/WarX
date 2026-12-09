@@ -62,9 +62,9 @@ pub fn setup_style(ctx: &egui::Context) {
     let mut v = egui::Visuals::dark();
     v.panel_fill = PANEL_BG;
     v.window_fill = PANEL_BG;
-    v.window_stroke = Stroke::new(1.0, BORDER);
+    v.window_stroke = Stroke::new(1.0_f32, BORDER);
     v.selection.bg_fill = ACCENT.linear_multiply(0.5);
-    v.selection.stroke = Stroke::new(1.0, ACCENT);
+    v.selection.stroke = Stroke::new(1.0_f32, ACCENT);
     v.widgets.inactive.weak_bg_fill = CARD_BG;
     v.widgets.inactive.bg_fill = CARD_BG;
     v.widgets.hovered.weak_bg_fill = CARD_HOVER;
@@ -73,8 +73,8 @@ pub fn setup_style(ctx: &egui::Context) {
     for w in [&mut v.widgets.inactive, &mut v.widgets.hovered, &mut v.widgets.active, &mut v.widgets.noninteractive] {
         w.corner_radius = CornerRadius::same(6);
     }
-    v.widgets.noninteractive.fg_stroke = Stroke::new(1.0, TEXT);
-    v.widgets.inactive.fg_stroke = Stroke::new(1.0, TEXT);
+    v.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, TEXT);
+    v.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, TEXT);
     v.slider_trailing_fill = true;
     style.visuals = v;
     style.text_styles.insert(egui::TextStyle::Body, FontId::proportional(15.0));
@@ -99,11 +99,21 @@ fn section(ui: &mut egui::Ui, title: &str) {
 /// Tiny procedural troop icon.
 fn paint_kind_icon(p: &egui::Painter, c: Pos2, r: f32, kind: Kind, team: Color32) {
     let gun = Color32::from_rgb(20, 20, 22);
+    if kind == Kind::Tank {
+        // Hull, tracks, turret and barrel.
+        let hull = Rect::from_center_size(c, Vec2::new(r * 2.3, r * 1.7));
+        p.rect_filled(hull.expand2(Vec2::new(r * 0.08, r * 0.12)), 2.0, Color32::from_rgb(24, 24, 26));
+        p.rect_filled(hull.shrink2(Vec2::new(0.0, r * 0.28)), 2.0, team);
+        p.line_segment([c, c + Vec2::new(r * 2.0, 0.0)], Stroke::new(r * 0.26, Color32::from_rgb(30, 30, 32)));
+        p.circle_filled(c, r * 0.6, team.linear_multiply(0.75));
+        p.circle_stroke(c, r * 0.6, Stroke::new(1.0_f32, Color32::from_rgb(24, 24, 26)));
+        return;
+    }
     if kind == Kind::Heavy {
         p.rect_filled(Rect::from_center_size(c + Vec2::new(-r * 0.75, 0.0), Vec2::new(r * 0.6, r * 1.1)), 2.0, Color32::from_rgb(30, 30, 22));
     }
     p.circle_filled(c, r, team);
-    p.circle_stroke(c, r, Stroke::new(1.0, team.linear_multiply(0.4)));
+    p.circle_stroke(c, r, Stroke::new(1.0_f32, team.linear_multiply(0.4)));
     match kind {
         Kind::Infantry => {
             p.line_segment([c + Vec2::new(r * 0.2, r * 0.3), c + Vec2::new(r * 1.7, r * 0.3)], Stroke::new(r * 0.18, gun));
@@ -123,6 +133,7 @@ fn paint_kind_icon(p: &egui::Painter, c: Pos2, r: f32, kind: Kind, team: Color32
             p.line_segment([c + Vec2::new(r * 0.1, r * 0.25), c + Vec2::new(r * 1.8, r * 0.25)], Stroke::new(r * 0.3, gun));
             p.circle_filled(c, r * 0.58, Color32::from_rgb(28, 28, 30));
         }
+        Kind::Tank => {}
         Kind::Medic => {
             p.circle_filled(c, r * 0.55, Color32::from_rgb(230, 230, 226));
             p.rect_filled(Rect::from_center_size(c, Vec2::new(r * 0.6, r * 0.18)), 0.0, Color32::from_rgb(200, 20, 20));
@@ -136,7 +147,7 @@ fn paint_tile_icon(p: &egui::Painter, rect: Rect, t: Option<Tile>) {
         Some(Tile::Wall) => {
             p.rect_filled(rect.shrink(2.0).translate(Vec2::new(2.0, 2.0)), 2.0, Color32::from_black_alpha(120));
             p.rect_filled(rect.shrink(2.0), 2.0, Color32::from_rgb(120, 120, 124));
-            p.rect_stroke(rect.shrink(2.0), 2.0, Stroke::new(1.0, Color32::from_rgb(70, 70, 74)), egui::StrokeKind::Inside);
+            p.rect_stroke(rect.shrink(2.0), 2.0, Stroke::new(1.0_f32, Color32::from_rgb(70, 70, 74)), egui::StrokeKind::Inside);
         }
         Some(Tile::Sandbag) => {
             let r = rect.shrink(3.0);
@@ -154,7 +165,7 @@ fn paint_tile_icon(p: &egui::Painter, rect: Rect, t: Option<Tile>) {
         }
         Some(Tile::Wire) => {
             let r = rect.shrink(3.0);
-            let s = Stroke::new(1.2, Color32::from_rgb(160, 160, 165));
+            let s = Stroke::new(1.2_f32, Color32::from_rgb(160, 160, 165));
             for i in 0..4 {
                 let x = r.left() + i as f32 * r.width() / 3.0;
                 p.line_segment([Pos2::new(x - 4.0, r.top()), Pos2::new(x + 4.0, r.bottom())], s);
@@ -163,10 +174,10 @@ fn paint_tile_icon(p: &egui::Painter, rect: Rect, t: Option<Tile>) {
         }
         _ => {
             let r = rect.shrink(4.0);
-            p.circle_stroke(r.center(), r.width() * 0.45, Stroke::new(1.5, Color32::from_rgb(230, 90, 80)));
+            p.circle_stroke(r.center(), r.width() * 0.45, Stroke::new(1.5_f32, Color32::from_rgb(230, 90, 80)));
             p.line_segment(
                 [r.left_top() + Vec2::splat(4.0), r.right_bottom() - Vec2::splat(4.0)],
-                Stroke::new(1.5, Color32::from_rgb(230, 90, 80)),
+                Stroke::new(1.5_f32, Color32::from_rgb(230, 90, 80)),
             );
         }
     }
@@ -193,7 +204,7 @@ fn tool_card(
     };
     p.rect_filled(rect, 6.0, bg);
     if selected {
-        p.rect_stroke(rect, 6.0, Stroke::new(1.0, ACCENT), egui::StrokeKind::Inside);
+        p.rect_stroke(rect, 6.0, Stroke::new(1.0_f32, ACCENT), egui::StrokeKind::Inside);
     }
     let icon_rect = Rect::from_center_size(Pos2::new(rect.left() + 22.0, rect.center().y), Vec2::splat(26.0));
     icon(p, icon_rect);
@@ -207,6 +218,17 @@ fn tool_card(
     p.text(Pos2::new(rect.left() + 44.0, rect.bottom() - 5.0), Align2::LEFT_BOTTOM, sub, FontId::proportional(12.0), TEXT_DIM);
     p.text(Pos2::new(rect.right() - 10.0, rect.center().y), Align2::RIGHT_CENTER, hotkey, FontId::proportional(12.5), TEXT_DIM);
     resp
+}
+
+/// "Label  [slider] value" that always fits the panel width.
+fn slider_row(ui: &mut egui::Ui, label: &str, slider: egui::Slider<'_>) {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        let (r, _) = ui.allocate_exact_size(Vec2::new(64.0, 20.0), Sense::hover());
+        ui.painter().text(r.left_center(), egui::Align2::LEFT_CENTER, label, FontId::proportional(13.5), TEXT);
+        ui.spacing_mut().slider_width = (ui.available_width() - 70.0).max(40.0);
+        ui.add(slider);
+    });
 }
 
 fn segmented<T: PartialEq + Copy>(ui: &mut egui::Ui, value: &mut T, options: &[(T, &str)]) {
@@ -235,7 +257,39 @@ fn menu_button(ui: &mut egui::Ui, active: bool) -> egui::Response {
     let c = if active { ACCENT } else { TEXT };
     for i in -1..=1 {
         let y = rect.center().y + i as f32 * 5.5;
-        p.line_segment([Pos2::new(rect.left() + 9.0, y), Pos2::new(rect.right() - 9.0, y)], Stroke::new(2.0, c));
+        p.line_segment([Pos2::new(rect.left() + 9.0, y), Pos2::new(rect.right() - 9.0, y)], Stroke::new(2.0_f32, c));
+    }
+    resp
+}
+
+/// Speaker icon toggle, drawn rather than a font glyph.
+fn speaker_button(ui: &mut egui::Ui, muted: bool) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(32.0, 28.0), Sense::click());
+    let p = ui.painter();
+    p.rect_filled(rect, 6.0, if resp.hovered() { CARD_HOVER } else { CARD_BG });
+    let c = rect.center() + Vec2::new(-4.0, 0.0);
+    let col = if muted { TEXT_DIM } else { TEXT };
+    p.rect_filled(Rect::from_center_size(c + Vec2::new(-4.0, 0.0), Vec2::new(4.0, 6.0)), 1.0, col);
+    p.add(egui::Shape::convex_polygon(
+        vec![c + Vec2::new(-2.0, -3.0), c + Vec2::new(3.0, -7.0), c + Vec2::new(3.0, 7.0), c + Vec2::new(-2.0, 3.0)],
+        col,
+        Stroke::NONE,
+    ));
+    if muted {
+        let s = Stroke::new(1.6_f32, Color32::from_rgb(230, 90, 80));
+        let o = c + Vec2::new(9.0, 0.0);
+        p.line_segment([o + Vec2::new(-3.0, -3.0), o + Vec2::new(3.0, 3.0)], s);
+        p.line_segment([o + Vec2::new(-3.0, 3.0), o + Vec2::new(3.0, -3.0)], s);
+    } else {
+        for (r, a) in [(6.0f32, 0.9f32), (10.0, 0.6)] {
+            let pts: Vec<Pos2> = (0..=8)
+                .map(|i| {
+                    let t = -0.8 + 1.6 * i as f32 / 8.0;
+                    c + Vec2::new(2.0 + r * t.cos(), r * t.sin())
+                })
+                .collect();
+            p.add(egui::Shape::line(pts, Stroke::new(1.5_f32, col.linear_multiply(a))));
+        }
     }
     resp
 }
@@ -243,9 +297,13 @@ fn menu_button(ui: &mut egui::Ui, active: bool) -> egui::Response {
 pub fn draw(ctx: &egui::Context, game: &mut Game) {
     // No text inputs anywhere: never let a clicked button keep keyboard focus,
     // otherwise Space would both "press" it and fire the Start/Pause hotkey.
+    // The preset name box is the one exception.
+    let keep = game.text_focus_id;
     ctx.memory_mut(|m| {
         if let Some(id) = m.focused() {
-            m.surrender_focus(id);
+            if Some(id) != keep {
+                m.surrender_focus(id);
+            }
         }
     });
     top_bar(ctx, game);
@@ -262,7 +320,11 @@ pub fn draw(ctx: &egui::Context, game: &mut Game) {
     game.cam.free_min = glam::Vec2::new(r.min.x * ppp, r.min.y * ppp);
     game.cam.free_max = glam::Vec2::new(r.max.x * ppp, r.max.y * ppp);
     if game.fit_frames > 0 {
-        game.cam.fit();
+        if game.start_fit_whole_map {
+            game.cam.fit();
+        } else {
+            game.cam.home();
+        }
         game.fit_frames -= 1;
     }
 }
@@ -319,12 +381,18 @@ fn top_bar(ctx: &egui::Context, game: &mut Game) {
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let sel = game.show_right;
+                    let armies_resp;
                     let b = egui::Button::new(
                         RichText::new("ARMIES").size(13.5).family(semi()).color(if sel { Color32::WHITE } else { TEXT }),
                     )
                     .fill(if sel { ACCENT.linear_multiply(0.35) } else { CARD_BG });
-                    if ui.add_sized([84.0, 28.0], b).on_hover_text("Show / hide the armies bar (J)").clicked() {
+                    armies_resp = ui.add_sized([84.0, 28.0], b).on_hover_text("Show / hide the armies bar (J)");
+                    if armies_resp.clicked() {
                         game.show_right = !game.show_right;
+                    }
+                    ui.add_space(14.0);
+                    if speaker_button(ui, game.muted).on_hover_text("Mute / unmute (M)").clicked() {
+                        game.muted = !game.muted;
                     }
                 });
             });
@@ -344,9 +412,9 @@ fn left_panel(ctx: &egui::Context, game: &mut Game) {
                     let sel = game.team as usize == t;
                     p.circle_filled(rect.center(), if sel { 10.0 } else { 8.5 }, c);
                     if sel {
-                        p.circle_stroke(rect.center(), 12.0, Stroke::new(2.0, Color32::WHITE));
+                        p.circle_stroke(rect.center(), 12.0, Stroke::new(2.0_f32, Color32::WHITE));
                     } else if resp.hovered() {
-                        p.circle_stroke(rect.center(), 11.0, Stroke::new(1.0, Color32::from_gray(150)));
+                        p.circle_stroke(rect.center(), 11.0, Stroke::new(1.0_f32, Color32::from_gray(150)));
                     }
                     if resp.on_hover_text(TEAM_NAMES[t]).clicked() {
                         game.team = t as u8;
@@ -376,7 +444,7 @@ fn left_panel(ctx: &egui::Context, game: &mut Game) {
                     paint_kind_icon(p, r.center() - Vec2::new(3.0, 0.0), 7.5, k, team_c)
                 });
                 if resp.on_hover_text(s.blurb).clicked() {
-                    game.tool = Tool::Troop(*kind);
+                    game.select(Tool::Troop(*kind));
                 }
                 ui.add_space(1.0);
             }
@@ -389,25 +457,26 @@ fn left_panel(ctx: &egui::Context, game: &mut Game) {
                 );
                 match game.place_mode {
                     PlaceMode::Formation => {
-                        ui.add(egui::Slider::new(&mut game.spacing, 1.0..=5.0).text("spacing").suffix(" m"));
+                        slider_row(ui, "Spacing", egui::Slider::new(&mut game.spacing, 1.0..=5.0).suffix(" m"));
                         ui.label(RichText::new("Drag a rectangle to fill it with troops.").size(12.5).color(TEXT_DIM));
                     }
                     PlaceMode::Brush => {
-                        ui.add(egui::Slider::new(&mut game.brush_radius, 1.0..=60.0).text("radius").suffix(" m"));
-                        ui.add(egui::Slider::new(&mut game.brush_rate, 1..=400).text("per frame"));
+                        slider_row(ui, "Radius", egui::Slider::new(&mut game.brush_radius, 1.0..=60.0).suffix(" m"));
+                        slider_row(ui, "Per frame", egui::Slider::new(&mut game.brush_rate, 1..=400));
                     }
                     PlaceMode::Single => {
                         ui.label(RichText::new("Click to place one troop.").size(12.5).color(TEXT_DIM));
                     }
                 }
+                keep_hint(ui);
             }
 
             section(ui, "DEFENSES");
             let defs: [(Option<Tile>, &str, &str, &str); 4] = [
-                (Some(Tile::Wall), "Wall", "6", "Blocks movement and bullets"),
-                (Some(Tile::Sandbag), "Sandbags", "7", "Cover; can be shot over"),
-                (Some(Tile::Wire), "Barbed Wire", "8", "Slows troops to a crawl"),
-                (None, "Eraser", "X", "Removes troops & defenses"),
+                (Some(Tile::Wall), "Wall", "7", "Blocks movement and bullets"),
+                (Some(Tile::Sandbag), "Sandbags", "8", "Cover; can be shot over"),
+                (Some(Tile::Wire), "Barbed Wire", "9", "Slows troops to a crawl"),
+                (None, "Eraser", "0", "Removes troops & defenses"),
             ];
             for (t, name, key, sub) in defs {
                 let tool = match t {
@@ -416,7 +485,7 @@ fn left_panel(ctx: &egui::Context, game: &mut Game) {
                 };
                 let sel = game.tool == tool;
                 if tool_card(ui, sel, name, key, sub, |p, r| paint_tile_icon(p, r, t)).clicked() {
-                    game.tool = tool;
+                    game.select(tool);
                 }
                 ui.add_space(1.0);
             }
@@ -426,26 +495,35 @@ fn left_panel(ctx: &egui::Context, game: &mut Game) {
                     let mut line = game.wall_line;
                     segmented(ui, &mut line, &[(true, "Line"), (false, "Paint")]);
                     game.wall_line = line;
-                    ui.add(egui::Slider::new(&mut game.wall_radius, 1.0..=8.0).text("thickness").suffix(" m"));
+                    slider_row(ui, "Thickness", egui::Slider::new(&mut game.wall_radius, 1.0..=8.0).suffix(" m"));
+                    keep_hint(ui);
                 }
                 Tool::Erase => {
-                    ui.add_space(4.0);
-                    ui.add(egui::Slider::new(&mut game.brush_radius, 1.0..=60.0).text("radius").suffix(" m"));
+                    ui.add_space(2.0);
+                    ui.label(RichText::new("Drag a box to erase everything inside it.").size(12.5).color(TEXT_DIM));
+                    keep_hint(ui);
                 }
                 _ => {}
             }
 
+            section(ui, "PRESETS");
+            presets_section(ui, game);
+
             section(ui, "CONTROLS");
             for (k, d) in [
-                ("Left drag", "place / draw"),
-                ("Right / middle drag", "pan"),
-                ("Scroll / pinch / + −", "zoom"),
-                ("WASD / arrows", "pan"),
+                ("Drag (nothing selected)", "move map"),
+                ("Two-finger swipe", "move map"),
+                ("Right / middle drag", "move map"),
+                ("Pinch / wheel / + −", "zoom"),
+                ("Drag with a tool", "place / draw"),
+                ("Shift while placing", "keep tool"),
+                ("Esc", "put tool away"),
+                ("1–6  /  7–9  /  0", "troops / defenses / eraser"),
                 ("Space", "start / pause"),
                 ("R", "reset battle"),
                 ("F", "fit map"),
                 ("H  /  J", "hide menus"),
-                ("[  ]", "brush size"),
+                ("M", "mute"),
             ] {
                 ui.horizontal(|ui| {
                     ui.label(RichText::new(k).size(13.0).color(TEXT));
@@ -456,6 +534,80 @@ fn left_panel(ctx: &egui::Context, game: &mut Game) {
             }
         });
     });
+}
+
+fn keep_hint(ui: &mut egui::Ui) {
+    ui.label(RichText::new("Hold Shift to keep placing  ·  Esc to cancel").size(12.0).color(TEXT_DIM.linear_multiply(0.8)));
+}
+
+fn presets_section(ui: &mut egui::Ui, game: &mut Game) {
+    let setup = game.phase == Phase::Setup;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        let te = egui::TextEdit::singleline(&mut game.preset_name)
+            .hint_text("Preset name")
+            .font(FontId::proportional(14.5))
+            .margin(Margin::symmetric(8, 5))
+            .desired_width(ui.available_width() - 64.0 - 16.0);
+        let resp = ui.add_enabled(setup, te);
+        game.text_focus_id = Some(resp.id);
+        let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+        let can = game.can_save_preset();
+        let b = egui::Button::new(RichText::new("Save").size(14.5).family(semi()).color(Color32::WHITE))
+            .fill(if can { ACCENT.linear_multiply(0.55) } else { CARD_BG });
+        let clicked = ui.add_enabled(can, b).on_hover_text("Save every troop and defense on the map").clicked();
+        if (clicked || enter) && can {
+            game.save_preset();
+        }
+    });
+    if !setup {
+        ui.label(RichText::new("Reset the battle to save its starting layout.").size(12.5).color(TEXT_DIM));
+    }
+    if game.presets.is_empty() {
+        ui.label(RichText::new("No saved presets yet.").size(12.5).color(TEXT_DIM));
+        return;
+    }
+    ui.add_space(2.0);
+    let names = game.presets.clone();
+    for name in names {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            let confirming = game.pending_delete.as_deref() == Some(name.as_str());
+            let del_w = if confirming { 70.0 } else { 28.0 };
+            let load = egui::Button::new(RichText::new(&name).size(14.5).color(TEXT)).fill(CARD_BG);
+            if ui
+                .add_sized([ui.available_width() - del_w - 4.0, 28.0], load)
+                .on_hover_text("Load this layout (replaces the current map)")
+                .clicked()
+            {
+                game.pending_delete = None;
+                game.load_preset(&name);
+            }
+            let resp = if confirming {
+                let del = egui::Button::new(RichText::new("Delete?").size(14.0).color(Color32::WHITE))
+                    .fill(Color32::from_rgb(170, 50, 40));
+                ui.add_sized([del_w, 28.0], del)
+            } else {
+                let (rect, resp) = ui.allocate_exact_size(Vec2::new(del_w, 28.0), Sense::click());
+                let p = ui.painter();
+                p.rect_filled(rect, 4.0, if resp.hovered() { CARD_HOVER } else { CARD_BG });
+                let c = rect.center();
+                let k = 4.5;
+                let col = if resp.hovered() { Color32::from_rgb(235, 100, 90) } else { TEXT_DIM };
+                let st = Stroke::new(1.6_f32, col);
+                p.line_segment([c + Vec2::new(-k, -k), c + Vec2::new(k, k)], st);
+                p.line_segment([c + Vec2::new(-k, k), c + Vec2::new(k, -k)], st);
+                resp
+            };
+            if resp.on_hover_text("Delete preset").clicked() {
+                if confirming {
+                    game.delete_preset(&name);
+                } else {
+                    game.pending_delete = Some(name.clone());
+                }
+            }
+        });
+    }
 }
 
 fn army_panel(ctx: &egui::Context, game: &mut Game) {
@@ -557,19 +709,19 @@ fn overlays(ctx: &egui::Context, game: &mut Game) {
                         let a = to_pt(game.cam.world_to_screen(d.start));
                         let r = Rect::from_two_pos(a, mp);
                         painter.rect_filled(r, 2.0, team_c.linear_multiply(0.12));
-                        painter.rect_stroke(r, 2.0, Stroke::new(1.5, team_c), egui::StrokeKind::Inside);
+                        painter.rect_stroke(r, 2.0, Stroke::new(1.5_f32, team_c), egui::StrokeKind::Inside);
                         let n = scenarios::rect_count(kind, d.start, mw, game.spacing);
                         let label = format!("{} {}", fmt_num(n), kind.name());
                         painter.text(r.center_top() - Vec2::new(0.0, 6.0), Align2::CENTER_BOTTOM, label, FontId::new(16.0, semi()), Color32::WHITE);
                     } else {
-                        painter.circle_stroke(mp, (kind.stats().radius * zoom_pt).max(3.0), Stroke::new(1.5, team_c));
+                        painter.circle_stroke(mp, (kind.stats().radius * zoom_pt).max(3.0), Stroke::new(1.5_f32, team_c));
                     }
                 }
                 PlaceMode::Brush => {
-                    painter.circle_stroke(mp, game.brush_radius * zoom_pt, Stroke::new(1.5, team_c));
+                    painter.circle_stroke(mp, game.brush_radius * zoom_pt, Stroke::new(1.5_f32, team_c));
                 }
                 PlaceMode::Single => {
-                    painter.circle_stroke(mp, (kind.stats().radius * zoom_pt).max(3.0), Stroke::new(1.5, team_c));
+                    painter.circle_stroke(mp, (kind.stats().radius * zoom_pt).max(3.0), Stroke::new(1.5_f32, team_c));
                 }
             },
             Tool::Defense(_) => {
@@ -581,11 +733,23 @@ fn overlays(ctx: &egui::Context, game: &mut Game) {
                     let len = d.start.distance(mw);
                     painter.text(mp + Vec2::new(12.0, -12.0), Align2::LEFT_BOTTOM, format!("{:.0} m", len), FontId::new(15.0, semi()), Color32::WHITE);
                 }
-                painter.circle_stroke(mp, r.max(3.0), Stroke::new(1.5, Color32::from_rgb(220, 220, 225)));
+                painter.circle_stroke(mp, r.max(3.0), Stroke::new(1.5_f32, Color32::from_rgb(220, 220, 225)));
             }
             Tool::Erase => {
-                painter.circle_stroke(mp, game.brush_radius * zoom_pt, Stroke::new(1.5, Color32::from_rgb(230, 90, 80)));
+                let red = Color32::from_rgb(235, 90, 80);
+                if let Some((a, _)) = game.erase_preview() {
+                    let a = to_pt(game.cam.world_to_screen(a));
+                    let r = Rect::from_two_pos(a, mp);
+                    painter.rect_filled(r, 2.0, red.linear_multiply(0.14));
+                    painter.rect_stroke(r, 2.0, Stroke::new(1.5_f32, red), egui::StrokeKind::Inside);
+                } else {
+                    // Crosshair cursor.
+                    let k = 7.0;
+                    painter.line_segment([mp - Vec2::new(k, 0.0), mp + Vec2::new(k, 0.0)], Stroke::new(1.5_f32, red));
+                    painter.line_segment([mp - Vec2::new(0.0, k), mp + Vec2::new(0.0, k)], Stroke::new(1.5_f32, red));
+                }
             }
+            Tool::None => {}
         }
     }
 
@@ -625,6 +789,8 @@ fn overlays(ctx: &egui::Context, game: &mut Game) {
                             ui.label(RichText::new("Pick a team color and a troop type on the left,").size(15.0).color(TEXT));
                             ui.label(RichText::new("then drag on the map to deploy a formation.").size(15.0).color(TEXT));
                             ui.label(RichText::new("Add walls & defenses, then hit START BATTLE.").size(15.0).color(TEXT));
+                            ui.add_space(4.0);
+                            ui.label(RichText::new("With nothing selected, drag to move the map.").size(13.5).color(TEXT_DIM));
                         });
                     });
             });
@@ -639,7 +805,7 @@ fn overlays(ctx: &egui::Context, game: &mut Game) {
                     .fill(Color32::from_rgba_unmultiplied(10, 11, 14, 225))
                     .corner_radius(CornerRadius::same(10))
                     .inner_margin(Margin::symmetric(36, 16))
-                    .stroke(Stroke::new(1.5, w.map(|t| team_color32(t as usize)).unwrap_or(TEXT_DIM)))
+                    .stroke(Stroke::new(1.5_f32, w.map(|t| team_color32(t as usize)).unwrap_or(TEXT_DIM)))
                     .show(ui, |ui| {
                         ui.vertical_centered(|ui| match w {
                             Some(t) => {

@@ -1,5 +1,7 @@
+mod audio;
 mod camera;
 mod game;
+mod presets;
 mod render;
 mod scenarios;
 mod sim;
@@ -31,6 +33,7 @@ struct App {
     egui_ctx: egui::Context,
     egui_state: Option<egui_winit::State>,
     game: Option<Game>,
+    audio: Option<audio::Audio>,
     last_frame: Instant,
 }
 
@@ -38,7 +41,7 @@ impl App {
     fn new() -> Self {
         let egui_ctx = egui::Context::default();
         ui::setup_style(&egui_ctx);
-        Self { window: None, gfx: None, egui_ctx, egui_state: None, game: None, last_frame: Instant::now() }
+        Self { window: None, gfx: None, egui_ctx, egui_state: None, game: None, audio: None, last_frame: Instant::now() }
     }
 
     fn init(&mut self, el: &ActiveEventLoop) {
@@ -94,6 +97,10 @@ impl App {
         );
 
         self.game = Some(Game::new(Vec2::new(size.width as f32, size.height as f32)));
+        self.audio = audio::Audio::new();
+        if self.audio.is_none() {
+            eprintln!("audio: no output device, running silent");
+        }
         self.egui_state = Some(egui_state);
         self.gfx = Some(Gfx { surface, device, queue, config, renderer, egui_renderer });
         self.window = Some(window);
@@ -122,6 +129,10 @@ impl App {
         self.last_frame = now;
 
         game.update(dt);
+        if let Some(a) = &mut self.audio {
+            a.update(&game.world.sounds, &game.cam, game.effective_volume(), dt);
+        }
+        game.world.sounds.clear();
 
         let raw = egui_state.take_egui_input(window);
         let out = self.egui_ctx.run(raw, |ctx| ui::draw(ctx, game));
@@ -152,7 +163,17 @@ impl App {
         let decals = std::mem::take(&mut game.world.fx.new_decals);
         let grid_alpha = if game.phase == Phase::Setup { 0.10 } else { 0.0 };
         gfx.renderer.render(
-            &gfx.device, &gfx.queue, &mut encoder, &view, size, &game.world, &decals, &game.cam, game.time, grid_alpha,
+            &gfx.device,
+            &gfx.queue,
+            &mut encoder,
+            &view,
+            size,
+            &game.world,
+            &decals,
+            game.formation_preview(),
+            &game.cam,
+            game.time,
+            grid_alpha,
         );
 
         for (id, delta) in &out.textures_delta.set {
@@ -201,6 +222,7 @@ impl App {
             KeyCode::KeyF => game.cam.fit(),
             KeyCode::KeyH => game.show_left = !game.show_left,
             KeyCode::KeyJ => game.show_right = !game.show_right,
+            KeyCode::KeyM => game.muted = !game.muted,
             KeyCode::Equal | KeyCode::NumpadAdd => {
                 let c = game.cam.free_center();
                 game.zoom_by(1.25, c);
@@ -210,15 +232,17 @@ impl App {
                 game.zoom_by(0.8, c);
             }
             KeyCode::Tab => game.team = (game.team + 1) % sim::MAX_TEAMS as u8,
-            KeyCode::Digit1 => game.tool = Tool::Troop(Kind::Infantry),
-            KeyCode::Digit2 => game.tool = Tool::Troop(Kind::Sniper),
-            KeyCode::Digit3 => game.tool = Tool::Troop(Kind::Swordsman),
-            KeyCode::Digit4 => game.tool = Tool::Troop(Kind::Heavy),
-            KeyCode::Digit5 => game.tool = Tool::Troop(Kind::Medic),
-            KeyCode::Digit6 => game.tool = Tool::Defense(Tile::Wall),
-            KeyCode::Digit7 => game.tool = Tool::Defense(Tile::Sandbag),
-            KeyCode::Digit8 => game.tool = Tool::Defense(Tile::Wire),
-            KeyCode::KeyX => game.tool = Tool::Erase,
+            KeyCode::Digit1 => game.select(Tool::Troop(Kind::Infantry)),
+            KeyCode::Digit2 => game.select(Tool::Troop(Kind::Sniper)),
+            KeyCode::Digit3 => game.select(Tool::Troop(Kind::Swordsman)),
+            KeyCode::Digit4 => game.select(Tool::Troop(Kind::Heavy)),
+            KeyCode::Digit5 => game.select(Tool::Troop(Kind::Medic)),
+            KeyCode::Digit6 => game.select(Tool::Troop(Kind::Tank)),
+            KeyCode::Digit7 => game.select(Tool::Defense(Tile::Wall)),
+            KeyCode::Digit8 => game.select(Tool::Defense(Tile::Sandbag)),
+            KeyCode::Digit9 => game.select(Tool::Defense(Tile::Wire)),
+            KeyCode::Digit0 | KeyCode::KeyX => game.select(Tool::Erase),
+            KeyCode::Escape => game.select(Tool::None),
             KeyCode::KeyQ => game.place_mode = PlaceMode::Formation,
             KeyCode::KeyE => game.place_mode = PlaceMode::Brush,
             KeyCode::BracketLeft => {
@@ -267,9 +291,7 @@ impl ApplicationHandler for App {
                                 g.left_released();
                             }
                         }
-                        MouseButton::Right | MouseButton::Middle => {
-                            g.panning = pressed && !over_ui;
-                        }
+                        MouseButton::Right | MouseButton::Middle => g.right_button(pressed, over_ui),
                         _ => {}
                     }
                 }
@@ -277,15 +299,16 @@ impl ApplicationHandler for App {
             WindowEvent::MouseWheel { delta, .. } => {
                 let over_ui = self.egui_ctx.is_pointer_over_area();
                 if let Some(g) = &mut self.game {
-                    let lines = match delta {
-                        MouseScrollDelta::LineDelta(_, y) => y,
-                        MouseScrollDelta::PixelDelta(p) => p.y as f32 / 25.0,
-                    };
                     if debug_input() {
                         eprintln!("wheel {delta:?} over_ui={over_ui} zoom={:.2}", g.cam.zoom);
                     }
                     if !over_ui {
-                        g.scroll(lines);
+                        match delta {
+                            // Mouse wheel: zoom toward the cursor.
+                            MouseScrollDelta::LineDelta(_, y) => g.scroll(y),
+                            // Trackpad two-finger swipe: move the map (pinch zooms).
+                            MouseScrollDelta::PixelDelta(p) => g.pan_by(Vec2::new(p.x as f32, p.y as f32)),
+                        }
                     }
                 }
             }
@@ -299,8 +322,15 @@ impl ApplicationHandler for App {
                     }
                 }
             }
+            WindowEvent::ModifiersChanged(m) => {
+                if let Some(g) = &mut self.game {
+                    g.keep_tool = m.state().shift_key();
+                }
+            }
             WindowEvent::KeyboardInput { event, .. } => {
-                if !egui_consumed || !self.egui_ctx.wants_keyboard_input() {
+                // Don't fire hotkeys while typing a preset name.
+                let _ = egui_consumed;
+                if !self.egui_ctx.wants_keyboard_input() {
                     if let PhysicalKey::Code(code) = event.physical_key {
                         let repeatable = matches!(
                             code,
@@ -351,6 +381,7 @@ fn bench(args: &[String]) {
     for i in 0..steps {
         world.step(1.0 / 60.0);
         world.fx.new_decals.clear();
+        world.sounds.clear();
         total += world.last_step_ms;
         worst = worst.max(world.last_step_ms);
         if (i + 1) % 300 == 0 {
@@ -405,10 +436,13 @@ fn screenshot(args: &[String]) {
         "empty" => {}
         "stress" => game.load_stress(25_000),
         "stress10" => game.load_stress(10_000),
+        "cover" => scenarios::cover_test(&mut game.world),
+        "tanks" => scenarios::tank_test(&mut game.world),
         _ => game.load_demo(),
     }
     game.toast = None;
     game.pointer_over_ui = arg_value(args, "--mouse").is_none();
+    game.start_fit_whole_map = arg_value(args, "--fit").is_some();
     if let Some(z) = arg_value(args, "--zoom").and_then(|v| v.parse().ok()) {
         game.cam.zoom = z;
         game.fit_frames = 0;
@@ -426,6 +460,7 @@ fn screenshot(args: &[String]) {
         for _ in 0..steps {
             game.world.step(1.0 / 60.0);
             decals.append(&mut game.world.fx.new_decals);
+            game.world.sounds.clear();
         }
         game.time = game.world.time;
         if arg_value(args, "--paused").is_some() {
@@ -470,7 +505,11 @@ fn screenshot(args: &[String]) {
     }
 
     let mut encoder = device.create_command_encoder(&Default::default());
-    renderer.render(&device, &queue, &mut encoder, &view, (w, h), &game.world, &decals, &game.cam, game.time, 0.0);
+    let preview = arg_value(args, "--preview").map(|v| {
+        let n: Vec<f32> = v.split(',').filter_map(|s| s.parse().ok()).collect();
+        scenarios::FormationPreview { kind: Kind::Infantry, team: 2, a: Vec2::new(n[0], n[1]), b: Vec2::new(n[2], n[3]), spacing: 1.3 }
+    });
+    renderer.render(&device, &queue, &mut encoder, &view, (w, h), &game.world, &decals, preview, &game.cam, game.time, 0.0);
     let sd = egui_wgpu::ScreenDescriptor { size_in_pixels: [w, h], pixels_per_point: ppp };
     let cmds = egui_renderer.update_buffers(&device, &queue, &mut encoder, &jobs, &sd);
     if arg_value(args, "--noui").is_none() {
@@ -519,10 +558,23 @@ fn screenshot(args: &[String]) {
     enc.set_depth(png::BitDepth::Eight);
     enc.write_header().unwrap().write_image_data(&pixels).unwrap();
     println!("wrote {path} ({} units)", game.world.units.len());
+    game.world.recount();
+    for t in 0..sim::MAX_TEAMS {
+        let n = game.world.team_total(t);
+        if n > 0 {
+            let c = game.world.centroids[t].unwrap_or_default();
+            println!("  team {t}: {n} left {:?}, center ({:.0}, {:.0}), kills {}", game.world.counts[t], c.x, c.y, game.world.kills[t]);
+        }
+    }
 }
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    if let Some(dir) = arg_value(&args, "--export-sounds") {
+        audio::export_bank(std::path::Path::new(&dir)).expect("export sounds");
+        println!("wrote sounds to {dir}");
+        return;
+    }
     if args.iter().any(|a| a == "--bench") {
         bench(&args);
         return;

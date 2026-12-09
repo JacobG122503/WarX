@@ -12,6 +12,8 @@ use wgpu::util::DeviceExt;
 const HDR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 const DECAL_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 const DECAL_RES: u32 = 4096;
+/// Instance flag (in the high byte of kind_flags): placement preview ghost.
+const GHOST_FLAG: u8 = 128;
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -587,6 +589,7 @@ impl Renderer {
         size: (u32, u32),
         world: &World,
         new_decals: &[Decal],
+        preview: Option<crate::scenarios::FormationPreview>,
         cam: &Camera,
         time: f32,
         grid_alpha: f32,
@@ -683,6 +686,37 @@ impl Renderer {
                 hit: u.hit,
             })
         }));
+        // Ghost outlines for a formation being dragged out.
+        if let Some(pv) = preview {
+            let radius = pv.kind.stats().radius;
+            let flags = (GHOST_FLAG as u32) << 8 | pv.kind as u32;
+            let scratch = &mut self.units_scratch;
+            crate::scenarios::formation_positions(pv.kind, pv.a, pv.b, pv.spacing, |p| {
+                if scratch.len() >= 600_000
+                    || p.x < view_min.x
+                    || p.y < view_min.y
+                    || p.x > view_max.x
+                    || p.y > view_max.y
+                    || p.x < radius
+                    || p.y < radius
+                    || p.x > MAP_SIZE - radius
+                    || p.y > MAP_SIZE - radius
+                    || crate::sim::walls::blocks_move(world.walls.at(p))
+                {
+                    return;
+                }
+                scratch.push(UnitInstance {
+                    pos: p.to_array(),
+                    dir: [1.0, 0.0],
+                    radius,
+                    hp: 1.0,
+                    team: pv.team as u32,
+                    kind_flags: flags,
+                    flash: 0.0,
+                    hit: 0.0,
+                });
+            });
+        }
         let n_units = self.units_scratch.len() as u32;
         self.unit_buf.write(device, queue, bytemuck::cast_slice(&self.units_scratch));
 

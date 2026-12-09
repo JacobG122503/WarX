@@ -16,6 +16,7 @@ rayon = "1.10"
 pollster = "0.4"
 fastrand = "2"
 png = "0.17"
+cpal = "0.15"
 
 [profile.dev]
 opt-level = 1

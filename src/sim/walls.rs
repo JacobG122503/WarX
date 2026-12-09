@@ -224,6 +224,22 @@ impl Walls {
         None
     }
 
+    /// Is there a sandbag line between `p` and the enemy direction `dir`
+    /// (directly ahead, within a few meters)?
+    pub fn sandbag_cover(&self, p: Vec2, dir: Vec2) -> bool {
+        let side = Vec2::new(-dir.y, dir.x);
+        for k in [0.9f32, 1.9, 2.9] {
+            for s in [0.0f32, -0.9, 0.9] {
+                let q = p + dir * k + side * s;
+                let (cx, cy) = Self::cell_of(q);
+                if Self::in_bounds(cx, cy) && self.tile[cy as usize * NAV_W + cx as usize] == 2 {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     /// Push a circle out of blocking cells. Returns the corrected position and
     /// the index of a cell it collided with (if any).
     pub fn collide(&self, mut p: Vec2, r: f32) -> (Vec2, Option<usize>) {

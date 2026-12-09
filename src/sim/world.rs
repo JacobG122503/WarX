@@ -3,7 +3,7 @@
 use super::flow::{FlowFields, UNREACHABLE};
 use super::fx::{Decal, Fx, PKind, Particle, Tracer, MAX_TRACERS};
 use super::grid::{CollisionGrid, TargetGrid};
-use super::kinds::Kind;
+use super::kinds::{Kind, KIND_COUNT};
 use super::walls::{blocks_move, Walls};
 use super::{CELL, MAX_TEAMS, MAX_UNITS, NAV_W, NONE, TEAM_COLORS};
 use glam::Vec2;
@@ -15,6 +15,12 @@ pub const F_BREACH: u8 = 2;
 pub const F_HEALING: u8 = 4;
 pub const F_ENGAGED: u8 = 8;
 pub const F_ERASED: u8 = 16;
+/// Ranged unit dug in behind sandbags: holds position instead of advancing.
+pub const F_HOLD: u8 = 32;
+
+/// A unit stops holding cover after this long without seeing an enemy, so two
+/// dug-in armies don't wait forever.
+const HOLD_PATIENCE: f32 = 25.0;
 
 #[derive(Clone, Copy, Default)]
 pub struct Unit {
@@ -35,6 +41,8 @@ pub struct Unit {
     pub burst_left: u8,
     pub flags: u8,
     pub seed: u16,
+    /// Seconds since this unit last had an enemy target.
+    pub idle: f32,
 }
 
 impl Unit {
@@ -52,8 +60,30 @@ pub fn muzzle_offset(kind: Kind) -> (f32, f32) {
         Kind::Swordsman => (1.8, 0.55),
         Kind::Heavy => (1.75, 0.25),
         Kind::Medic => (0.95, 0.28),
+        Kind::Tank => (1.95, 0.0),
     }
 }
+
+#[repr(u8)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SoundKind {
+    Rifle = 0,
+    Sniper = 1,
+    Lmg = 2,
+    Pistol = 3,
+    Clash = 4,
+    Cannon = 5,
+    Explosion = 6,
+}
+
+/// Something audible happened at `pos` (drained by the audio system each frame).
+#[derive(Clone, Copy)]
+pub struct SoundEvent {
+    pub pos: Vec2,
+    pub kind: SoundKind,
+}
+
+const MAX_SOUND_EVENTS: usize = 100_000;
 
 enum Ev {
     Fire { shooter: u32, target: u32 },
@@ -84,10 +114,11 @@ pub struct World {
     remap: Vec<u32>,
     pub kills: [u32; MAX_TEAMS],
     pub losses: [u32; MAX_TEAMS],
-    pub counts: [[u32; 5]; MAX_TEAMS],
+    pub counts: [[u32; KIND_COUNT]; MAX_TEAMS],
     pub present: u8,
     pub centroids: [Option<Vec2>; MAX_TEAMS],
     pub last_step_ms: f32,
+    pub sounds: Vec<SoundEvent>,
 }
 
 struct Ctx<'a> {
@@ -126,10 +157,11 @@ impl World {
             remap: Vec::new(),
             kills: [0; MAX_TEAMS],
             losses: [0; MAX_TEAMS],
-            counts: [[0; 5]; MAX_TEAMS],
+            counts: [[0; KIND_COUNT]; MAX_TEAMS],
             present: 0,
             centroids: [None; MAX_TEAMS],
             last_step_ms: 0.0,
+            sounds: Vec::new(),
         }
     }
 
@@ -163,28 +195,32 @@ impl World {
             burst_left: s.burst,
             flags: 0,
             seed: self.rng.u16(..),
+            idle: 0.0,
         });
         true
     }
 
-    /// Remove units and defenses inside a circle.
-    pub fn erase(&mut self, center: Vec2, radius: f32, units: bool, walls: bool) {
-        if walls {
-            self.walls.paint(center, radius, super::Tile::Empty);
+    /// Remove units and defenses inside an axis-aligned rectangle.
+    pub fn erase_rect(&mut self, a: Vec2, b: Vec2) {
+        let mn = a.min(b);
+        let mx = a.max(b);
+        let (x0, y0) = Walls::cell_of(mn);
+        let (x1, y1) = Walls::cell_of(mx);
+        for cy in y0.max(0)..=y1.min(NAV_W as i32 - 1) {
+            for cx in x0.max(0)..=x1.min(NAV_W as i32 - 1) {
+                self.walls.set_cell(cx, cy, super::Tile::Empty);
+            }
         }
-        if units {
-            let r2 = radius * radius;
-            let mut any = false;
-            for u in &mut self.units {
-                if u.pos.distance_squared(center) <= r2 {
-                    u.hp = 0.0;
-                    u.flags |= F_ERASED;
-                    any = true;
-                }
+        let mut any = false;
+        for u in &mut self.units {
+            if u.pos.x >= mn.x && u.pos.y >= mn.y && u.pos.x <= mx.x && u.pos.y <= mx.y {
+                u.hp = 0.0;
+                u.flags |= F_ERASED;
+                any = true;
             }
-            if any {
-                self.compact();
-            }
+        }
+        if any {
+            self.compact();
         }
     }
 
@@ -196,6 +232,7 @@ impl World {
 
     fn reset_battle_state(&mut self) {
         self.tracers.clear();
+        self.sounds.clear();
         self.fx.clear();
         self.kills = [0; MAX_TEAMS];
         self.losses = [0; MAX_TEAMS];
@@ -218,7 +255,7 @@ impl World {
     }
 
     pub fn recount(&mut self) {
-        self.counts = [[0; 5]; MAX_TEAMS];
+        self.counts = [[0; KIND_COUNT]; MAX_TEAMS];
         let mut sums = [Vec2::ZERO; MAX_TEAMS];
         for u in &self.units {
             self.counts[u.team as usize][u.kind as usize] += 1;
@@ -373,6 +410,18 @@ impl World {
         let d = delta.length().max(1e-3);
         let dir = delta / d;
 
+        if self.sounds.len() < MAX_SOUND_EVENTS {
+            let kind = match su.kind {
+                Kind::Sniper => SoundKind::Sniper,
+                Kind::Heavy => SoundKind::Lmg,
+                Kind::Medic => SoundKind::Pistol,
+                Kind::Swordsman => SoundKind::Clash,
+                Kind::Infantry => SoundKind::Rifle,
+                Kind::Tank => SoundKind::Cannon,
+            };
+            self.sounds.push(SoundEvent { pos: su.pos, kind });
+        }
+
         if st.melee {
             if self.rng.f32() < st.accuracy {
                 let dmg = st.damage * (1.0 - ts.armor * 0.5) * rr(&mut self.rng, 0.8, 1.2);
@@ -416,13 +465,21 @@ impl World {
             let center = Vec2::new((cx + 0.5) * CELL, (cy + 0.5) * CELL);
             let to = center + Vec2::new(rr(&mut self.rng, -0.6, 0.6), rr(&mut self.rng, -0.6, 0.6));
             (to, NONE, st.damage * 0.5, c as u32)
+        } else if st.splash > 0.0 {
+            // A shell that misses still lands close and explodes.
+            let side = Vec2::new(-dir.y, dir.x) * rr(&mut self.rng, -2.0, 2.0);
+            let over = dir * rr(&mut self.rng, -1.5, 4.0);
+            (tu.pos + side + over, NONE, 0.0, NONE)
         } else {
             let side = Vec2::new(-dir.y, dir.x) * rr(&mut self.rng, -2.5, 2.5);
             let over = dir * rr(&mut self.rng, 0.5, 9.0);
             (tu.pos + side + over, NONE, 0.0, NONE)
         };
+        // Shells deal their damage through the explosion, wherever they land.
+        let dmg = if st.splash > 0.0 { st.damage * rr(&mut self.rng, 0.9, 1.1) } else { dmg };
 
         let (width, color, len) = match su.kind {
+            Kind::Tank => (0.22, [5.0, 3.4, 1.6], 2.2),
             Kind::Sniper => (0.10, [4.2, 3.2, 1.9], 16.0),
             Kind::Heavy => (0.075, [2.8, 1.45, 0.5], 6.0),
             Kind::Medic => (0.05, [1.8, 1.5, 0.9], 4.0),
@@ -442,7 +499,35 @@ impl World {
                 width,
                 color,
                 len,
+                splash: st.splash,
             });
+        }
+        if su.kind == Kind::Tank {
+            self.fx.spawn(Particle {
+                pos: muzzle,
+                vel: Vec2::ZERO,
+                life: 0.12,
+                max_life: 0.12,
+                size: 2.6,
+                grow: 4.0,
+                drag: 0.0,
+                color: [7.0, 4.5, 2.0, 1.0],
+                kind: PKind::Glow,
+            });
+            for _ in 0..6 {
+                let v = su.dir * rr(&mut self.rng, 1.0, 4.0) + Vec2::new(rr(&mut self.rng, -1.2, 1.2), rr(&mut self.rng, -1.2, 1.2));
+                self.fx.spawn(Particle {
+                    pos: muzzle,
+                    vel: v,
+                    life: 1.6,
+                    max_life: 1.6,
+                    size: 0.8,
+                    grow: 1.6,
+                    drag: 1.4,
+                    color: [0.72, 0.70, 0.66, 0.4],
+                    kind: PKind::Smoke,
+                });
+            }
         }
         if su.kind == Kind::Sniper {
             self.fx.spawn(Particle {
@@ -526,7 +611,9 @@ impl World {
             if trs[i].t >= trs[i].dur {
                 let tr = trs.swap_remove(i);
                 let dir = (tr.to - tr.from).normalize_or_zero();
-                if tr.target != NONE {
+                if tr.splash > 0.0 {
+                    self.explode(tr.to, tr.splash, tr.dmg, tr.team);
+                } else if tr.target != NONE {
                     let t = tr.target as usize;
                     if t < self.units.len() && self.units[t].hp > 0.0 {
                         self.damage_unit(t, tr.dmg, tr.team, dir);
@@ -577,6 +664,139 @@ impl World {
         self.tracers = trs;
     }
 
+    /// Shell impact: damages enemy troops and defenses in a radius.
+    fn explode(&mut self, at: Vec2, radius: f32, dmg: f32, team: u8) {
+        if self.sounds.len() < MAX_SOUND_EVENTS {
+            self.sounds.push(SoundEvent { pos: at, kind: SoundKind::Explosion });
+        }
+        // Troops: the collision grid still indexes this tick's units.
+        let r2 = radius * radius;
+        let (cx, cy) = Walls::cell_of(at);
+        let reach = (radius / CELL).ceil() as i32 + 1;
+        let mut hits: Vec<(usize, f32, Vec2)> = Vec::new();
+        for yy in (cy - reach)..=(cy + reach) {
+            for xx in (cx - reach)..=(cx + reach) {
+                if !Walls::in_bounds(xx, yy) {
+                    continue;
+                }
+                for &j in self.cgrid.cell(yy as usize * NAV_W + xx as usize) {
+                    let j = j as usize;
+                    if j >= self.units.len() {
+                        continue;
+                    }
+                    let u = &self.units[j];
+                    if u.team == team || u.hp <= 0.0 {
+                        continue;
+                    }
+                    let d2 = u.pos.distance_squared(at);
+                    if d2 < r2 {
+                        let fall = 1.0 - d2 / r2;
+                        let armor = u.kind.stats().armor * 0.6;
+                        hits.push((j, dmg * fall * (1.0 - armor), (u.pos - at).normalize_or_zero()));
+                    }
+                }
+            }
+        }
+        for (j, d, dir) in hits {
+            self.damage_unit(j, d, team, dir);
+        }
+        // Defenses near the blast.
+        let wr = radius * 0.6;
+        let wreach = (wr / CELL).ceil() as i32;
+        for yy in (cy - wreach)..=(cy + wreach) {
+            for xx in (cx - wreach)..=(cx + wreach) {
+                if !Walls::in_bounds(xx, yy) {
+                    continue;
+                }
+                let idx = yy as usize * NAV_W + xx as usize;
+                if self.walls.tile[idx] == 0 {
+                    continue;
+                }
+                let center = Vec2::new((xx as f32 + 0.5) * CELL, (yy as f32 + 0.5) * CELL);
+                let d = center.distance(at);
+                if d < wr + CELL * 0.5 {
+                    let fall = (1.0 - d / (wr + CELL)).max(0.2);
+                    let destroyed = self.walls.damage(idx, dmg * 1.6 * fall);
+                    if destroyed {
+                        self.fx.decal(Decal {
+                            pos: center,
+                            size: CELL * 1.3,
+                            rot: self.rng.f32() * 6.28,
+                            color: [0.20, 0.19, 0.17, 0.6],
+                            kind: 2,
+                            seed: self.rng.f32(),
+                        });
+                    }
+                }
+            }
+        }
+        self.blast_fx(at, radius);
+    }
+
+    fn blast_fx(&mut self, at: Vec2, radius: f32) {
+        self.fx.spawn(Particle {
+            pos: at,
+            vel: Vec2::ZERO,
+            life: 0.22,
+            max_life: 0.22,
+            size: radius * 1.1,
+            grow: radius * 2.5,
+            drag: 0.0,
+            color: [6.0, 3.2, 1.2, 1.0],
+            kind: PKind::Glow,
+        });
+        self.fx.spawn(Particle {
+            pos: at,
+            vel: Vec2::ZERO,
+            life: 0.35,
+            max_life: 0.35,
+            size: radius * 0.5,
+            grow: radius * 7.0,
+            drag: 0.0,
+            color: [1.6, 1.2, 0.8, 0.8],
+            kind: PKind::Ring,
+        });
+        for _ in 0..14 {
+            let a = self.rng.f32() * std::f32::consts::TAU;
+            let sp = rr(&mut self.rng, 6.0, 22.0);
+            self.fx.spawn(Particle {
+                pos: at,
+                vel: Vec2::from_angle(a) * sp,
+                life: rr(&mut self.rng, 0.2, 0.45),
+                max_life: 0.45,
+                size: 0.14,
+                grow: 0.0,
+                drag: 3.5,
+                color: [4.0, 2.4, 0.9, 1.0],
+                kind: PKind::Spark,
+            });
+        }
+        for _ in 0..10 {
+            let a = self.rng.f32() * std::f32::consts::TAU;
+            let sp = rr(&mut self.rng, 0.5, 3.5);
+            let life = rr(&mut self.rng, 1.6, 3.0);
+            self.fx.spawn(Particle {
+                pos: at + Vec2::from_angle(a) * rr(&mut self.rng, 0.0, radius * 0.4),
+                vel: Vec2::from_angle(a) * sp,
+                life,
+                max_life: life,
+                size: radius * 0.35,
+                grow: radius * 0.45,
+                drag: 1.2,
+                color: [0.30, 0.28, 0.26, 0.55],
+                kind: PKind::Smoke,
+            });
+        }
+        self.fx.decal(Decal {
+            pos: at,
+            size: radius * 1.3,
+            rot: self.rng.f32() * 6.28,
+            color: [0.08, 0.07, 0.06, 0.7],
+            kind: 2,
+            seed: self.rng.f32(),
+        });
+    }
+
     fn process_deaths(&mut self) {
         if !self.units.iter().any(|u| u.hp <= 0.0) {
             return;
@@ -587,6 +807,21 @@ impl World {
                 continue;
             }
             self.losses[u.team as usize] += 1;
+            if u.kind == Kind::Tank {
+                self.blast_fx(u.pos, 3.5);
+                if self.sounds.len() < MAX_SOUND_EVENTS {
+                    self.sounds.push(SoundEvent { pos: u.pos, kind: SoundKind::Explosion });
+                }
+                self.fx.decal(Decal {
+                    pos: u.pos,
+                    size: 3.4,
+                    rot: u.dir.y.atan2(u.dir.x),
+                    color: [0.05, 0.05, 0.05, 0.9],
+                    kind: 2,
+                    seed: self.rng.f32(),
+                });
+                continue;
+            }
             let tc = TEAM_COLORS[u.team as usize];
             let s = u.kind.stats();
             self.fx.decal(Decal {
@@ -635,6 +870,23 @@ impl World {
             }
         }
     }
+}
+
+fn nearest_enemy_army(c: &Ctx, enemies: u8, p: Vec2) -> Option<Vec2> {
+    let mut best = None;
+    let mut bd = f32::MAX;
+    for t in 0..MAX_TEAMS {
+        if enemies & (1 << t) != 0 {
+            if let Some(cp) = c.centroids[t] {
+                let d = cp.distance_squared(p);
+                if d < bd {
+                    bd = d;
+                    best = Some(cp);
+                }
+            }
+        }
+    }
+    best
 }
 
 #[inline]
@@ -711,8 +963,36 @@ fn think(i: usize, c: &Ctx, ev: &mut Vec<Ev>) -> Unit {
             }
         }
         tgt = found;
+
+        // Ranged troops behind sandbags facing the enemy dig in and hold.
+        let holder = !s.melee && !is_medic && u.kind != Kind::Tank;
+        let mut hold = false;
+        if holder && enemies != 0 && n.idle < HOLD_PATIENCE {
+            let toward = if tgt != NONE && c.units[tgt as usize].team != u.team {
+                Some(c.units[tgt as usize].pos)
+            } else {
+                nearest_enemy_army(c, enemies, u.pos)
+            };
+            if let Some(tp) = toward {
+                if let Some(d) = (tp - u.pos).try_normalize() {
+                    hold = c.walls.sandbag_cover(u.pos, d);
+                }
+            }
+        }
+        if hold {
+            n.flags |= F_HOLD;
+        } else {
+            n.flags &= !F_HOLD;
+        }
     }
     n.target = tgt;
+    let has_enemy_target = tgt != NONE && c.units[tgt as usize].team != u.team;
+    if has_enemy_target {
+        n.idle = 0.0;
+    } else {
+        n.idle += dt;
+    }
+    let holding = n.flags & F_HOLD != 0;
 
     // ---- decide desired velocity
     let mut desired = Vec2::ZERO;
@@ -746,6 +1026,9 @@ fn think(i: usize, c: &Ctx, ev: &mut Vec<Ev>) -> Unit {
                     desired = dirv * 0.8;
                 }
                 fire_at = tgt;
+            } else if holding {
+                // Dug in: let the enemy come into range instead of leaving cover.
+                face = Some(dirv);
             } else if is_medic {
                 // Medics don't chase; hold behind the line.
                 if fd != UNREACHABLE && fd > 26 {
@@ -764,6 +1047,11 @@ fn think(i: usize, c: &Ctx, ev: &mut Vec<Ev>) -> Unit {
                     n.flags |= F_BREACH;
                 }
             }
+        }
+    } else if enemies != 0 && holding {
+        // Dug in with no target yet: stay put, watch the enemy's direction.
+        if let Some(cp) = nearest_enemy_army(c, enemies, u.pos) {
+            face = (cp - u.pos).try_normalize();
         }
     } else if enemies != 0 {
         if fd == UNREACHABLE {
@@ -793,7 +1081,8 @@ fn think(i: usize, c: &Ctx, ev: &mut Vec<Ev>) -> Unit {
     }
 
     // ---- integrate velocity
-    let mult = if c.walls.at(u.pos) == 3 { 0.35 } else { 1.0 };
+    let is_tank = u.kind == Kind::Tank;
+    let mult = if c.walls.at(u.pos) == 3 && !is_tank { 0.35 } else { 1.0 };
     let a = 1.0 - (-dt * 9.0).exp();
     n.vel = n.vel.lerp(desired * mult, a);
     let mut p = u.pos + n.vel * dt;
@@ -839,7 +1128,25 @@ fn think(i: usize, c: &Ctx, ev: &mut Vec<Ev>) -> Unit {
     // ---- walls
     let (p2, hit) = c.walls.collide(p, s.radius);
     p = p2;
-    if let Some(cell) = hit {
+    if is_tank && desired != Vec2::ZERO {
+        // Tanks grind through whatever they drive into and flatten wire.
+        let ahead = p + n.dir * s.radius;
+        for (q, mult) in [(p, 3.0), (ahead, 3.0)] {
+            let (wx, wy) = Walls::cell_of(q);
+            if Walls::in_bounds(wx, wy) {
+                let cell = wy as usize * NAV_W + wx as usize;
+                if c.walls.tile[cell] == 3 {
+                    ev.push(Ev::Wall { cell: cell as u32, dmg: s.wall_damage * mult * dt, pos: q });
+                }
+            }
+        }
+        if let Some(cell) = hit {
+            let cxw = (cell % NAV_W) as f32;
+            let cyw = (cell / NAV_W) as f32;
+            let center = Vec2::new((cxw + 0.5) * CELL, (cyw + 0.5) * CELL);
+            ev.push(Ev::Wall { cell: cell as u32, dmg: s.wall_damage * dt, pos: (center + p) * 0.5 });
+        }
+    } else if let Some(cell) = hit {
         if n.flags & F_BREACH != 0 && n.cooldown <= 0.0 {
             let cxw = (cell % NAV_W) as f32;
             let cyw = (cell / NAV_W) as f32;
