@@ -1,0 +1,500 @@
+mod camera;
+mod game;
+mod render;
+mod scenarios;
+mod sim;
+mod ui;
+
+use game::{Game, Phase, PlaceMode, Tool};
+use glam::Vec2;
+use sim::{Kind, Tile};
+use std::sync::Arc;
+use std::time::Instant;
+use winit::application::ApplicationHandler;
+use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
+use winit::keyboard::{KeyCode, PhysicalKey};
+use winit::window::{Window, WindowId};
+
+struct Gfx {
+    surface: wgpu::Surface<'static>,
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    config: wgpu::SurfaceConfiguration,
+    renderer: render::Renderer,
+    egui_renderer: egui_wgpu::Renderer,
+}
+
+struct App {
+    window: Option<Arc<Window>>,
+    gfx: Option<Gfx>,
+    egui_ctx: egui::Context,
+    egui_state: Option<egui_winit::State>,
+    game: Option<Game>,
+    last_frame: Instant,
+}
+
+impl App {
+    fn new() -> Self {
+        let egui_ctx = egui::Context::default();
+        ui::setup_style(&egui_ctx);
+        Self { window: None, gfx: None, egui_ctx, egui_state: None, game: None, last_frame: Instant::now() }
+    }
+
+    fn init(&mut self, el: &ActiveEventLoop) {
+        let attrs = Window::default_attributes()
+            .with_title("WarX — Battle Sandbox")
+            .with_inner_size(winit::dpi::LogicalSize::new(1600.0, 1000.0))
+            .with_min_inner_size(winit::dpi::LogicalSize::new(900.0, 600.0));
+        let window = Arc::new(el.create_window(attrs).expect("create window"));
+        let size = window.inner_size();
+
+        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
+        let surface = instance.create_surface(window.clone()).expect("create surface");
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            compatible_surface: Some(&surface),
+            force_fallback_adapter: false,
+        }))
+        .expect("no GPU adapter");
+        let (device, queue) = pollster::block_on(adapter.request_device(
+            &wgpu::DeviceDescriptor {
+                label: Some("warx"),
+                required_features: wgpu::Features::empty(),
+                required_limits: wgpu::Limits::default().using_resolution(adapter.limits()),
+                memory_hints: wgpu::MemoryHints::Performance,
+            },
+            None,
+        ))
+        .expect("request device");
+
+        let caps = surface.get_capabilities(&adapter);
+        let format = caps.formats.iter().copied().find(|f| f.is_srgb()).unwrap_or(caps.formats[0]);
+        let config = wgpu::SurfaceConfiguration {
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            format,
+            width: size.width.max(1),
+            height: size.height.max(1),
+            present_mode: wgpu::PresentMode::AutoVsync,
+            alpha_mode: caps.alpha_modes[0],
+            view_formats: vec![],
+            desired_maximum_frame_latency: 2,
+        };
+        surface.configure(&device, &config);
+
+        let renderer = render::Renderer::new(&device, &queue, format);
+        let egui_renderer = egui_wgpu::Renderer::new(&device, format, None, 1, false);
+        let egui_state = egui_winit::State::new(
+            self.egui_ctx.clone(),
+            egui::ViewportId::ROOT,
+            &window,
+            Some(window.scale_factor() as f32),
+            None,
+            Some(device.limits().max_texture_dimension_2d as usize),
+        );
+
+        self.game = Some(Game::new(Vec2::new(size.width as f32, size.height as f32)));
+        self.egui_state = Some(egui_state);
+        self.gfx = Some(Gfx { surface, device, queue, config, renderer, egui_renderer });
+        self.window = Some(window);
+        self.last_frame = Instant::now();
+    }
+
+    fn resize(&mut self, w: u32, h: u32) {
+        if let Some(gfx) = &mut self.gfx {
+            gfx.config.width = w.max(1);
+            gfx.config.height = h.max(1);
+            gfx.surface.configure(&gfx.device, &gfx.config);
+        }
+        if let Some(game) = &mut self.game {
+            game.cam.viewport = Vec2::new(w.max(1) as f32, h.max(1) as f32);
+        }
+    }
+
+    fn frame(&mut self) {
+        let (Some(window), Some(gfx), Some(game), Some(egui_state)) =
+            (&self.window, &mut self.gfx, &mut self.game, &mut self.egui_state)
+        else {
+            return;
+        };
+        let now = Instant::now();
+        let dt = (now - self.last_frame).as_secs_f32();
+        self.last_frame = now;
+
+        game.update(dt);
+
+        let raw = egui_state.take_egui_input(window);
+        let out = self.egui_ctx.run(raw, |ctx| ui::draw(ctx, game));
+        game.pointer_over_ui = self.egui_ctx.is_pointer_over_area();
+        egui_state.handle_platform_output(window, out.platform_output);
+        let ppp = out.pixels_per_point;
+        let jobs = self.egui_ctx.tessellate(out.shapes, ppp);
+
+        let frame = match gfx.surface.get_current_texture() {
+            Ok(f) => f,
+            Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
+                gfx.surface.configure(&gfx.device, &gfx.config);
+                return;
+            }
+            Err(e) => {
+                eprintln!("surface error: {e:?}");
+                return;
+            }
+        };
+        let view = frame.texture.create_view(&Default::default());
+        let size = (gfx.config.width, gfx.config.height);
+        let mut encoder = gfx.device.create_command_encoder(&Default::default());
+
+        if game.world.fx.clear_decals {
+            game.world.fx.clear_decals = false;
+            gfx.renderer.clear_decals();
+        }
+        let decals = std::mem::take(&mut game.world.fx.new_decals);
+        let grid_alpha = if game.phase == Phase::Setup { 0.10 } else { 0.0 };
+        gfx.renderer.render(
+            &gfx.device, &gfx.queue, &mut encoder, &view, size, &game.world, &decals, &game.cam, game.time, grid_alpha,
+        );
+
+        for (id, delta) in &out.textures_delta.set {
+            gfx.egui_renderer.update_texture(&gfx.device, &gfx.queue, *id, delta);
+        }
+        let sd = egui_wgpu::ScreenDescriptor { size_in_pixels: [size.0, size.1], pixels_per_point: ppp };
+        let cmds = gfx.egui_renderer.update_buffers(&gfx.device, &gfx.queue, &mut encoder, &jobs, &sd);
+        {
+            let pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("egui"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    resolve_target: None,
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            let mut pass = pass.forget_lifetime();
+            gfx.egui_renderer.render(&mut pass, &jobs, &sd);
+        }
+        gfx.queue.submit(cmds.into_iter().chain(std::iter::once(encoder.finish())));
+        window.pre_present_notify();
+        frame.present();
+        for id in &out.textures_delta.free {
+            gfx.egui_renderer.free_texture(id);
+        }
+    }
+
+    fn key(&mut self, code: KeyCode, pressed: bool) {
+        let Some(game) = &mut self.game else { return };
+        match code {
+            KeyCode::KeyW | KeyCode::ArrowUp => game.pan_keys.up = pressed,
+            KeyCode::KeyS | KeyCode::ArrowDown => game.pan_keys.down = pressed,
+            KeyCode::KeyA | KeyCode::ArrowLeft => game.pan_keys.left = pressed,
+            KeyCode::KeyD | KeyCode::ArrowRight => game.pan_keys.right = pressed,
+            _ => {}
+        }
+        if !pressed {
+            return;
+        }
+        match code {
+            KeyCode::Space => game.start_or_toggle(),
+            KeyCode::KeyR => game.reset(),
+            KeyCode::KeyF => game.cam.fit(),
+            KeyCode::Tab => game.team = (game.team + 1) % sim::MAX_TEAMS as u8,
+            KeyCode::Digit1 => game.tool = Tool::Troop(Kind::Infantry),
+            KeyCode::Digit2 => game.tool = Tool::Troop(Kind::Sniper),
+            KeyCode::Digit3 => game.tool = Tool::Troop(Kind::Swordsman),
+            KeyCode::Digit4 => game.tool = Tool::Troop(Kind::Heavy),
+            KeyCode::Digit5 => game.tool = Tool::Troop(Kind::Medic),
+            KeyCode::Digit6 => game.tool = Tool::Defense(Tile::Wall),
+            KeyCode::Digit7 => game.tool = Tool::Defense(Tile::Sandbag),
+            KeyCode::Digit8 => game.tool = Tool::Defense(Tile::Wire),
+            KeyCode::KeyX => game.tool = Tool::Erase,
+            KeyCode::KeyQ => game.place_mode = PlaceMode::Formation,
+            KeyCode::KeyE => game.place_mode = PlaceMode::Brush,
+            KeyCode::BracketLeft => {
+                game.brush_radius = (game.brush_radius / 1.25).max(1.0);
+                game.wall_radius = (game.wall_radius / 1.25).max(1.0);
+            }
+            KeyCode::BracketRight => {
+                game.brush_radius = (game.brush_radius * 1.25).min(60.0);
+                game.wall_radius = (game.wall_radius * 1.25).min(8.0);
+            }
+            _ => {}
+        }
+    }
+}
+
+impl ApplicationHandler for App {
+    fn resumed(&mut self, el: &ActiveEventLoop) {
+        if self.window.is_none() {
+            self.init(el);
+        }
+    }
+
+    fn window_event(&mut self, el: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
+        let egui_consumed = match (&mut self.egui_state, &self.window) {
+            (Some(s), Some(w)) => s.on_window_event(w, &event).consumed,
+            _ => false,
+        };
+        match event {
+            WindowEvent::CloseRequested => el.exit(),
+            WindowEvent::Resized(size) => self.resize(size.width, size.height),
+            WindowEvent::RedrawRequested => self.frame(),
+            WindowEvent::CursorMoved { position, .. } => {
+                if let Some(g) = &mut self.game {
+                    g.mouse_moved(Vec2::new(position.x as f32, position.y as f32));
+                }
+            }
+            WindowEvent::MouseInput { state, button, .. } => {
+                let over_ui = self.egui_ctx.is_pointer_over_area();
+                if let Some(g) = &mut self.game {
+                    let pressed = state == ElementState::Pressed;
+                    match button {
+                        MouseButton::Left => {
+                            if pressed && !over_ui {
+                                g.left_pressed();
+                            } else if !pressed {
+                                g.left_released();
+                            }
+                        }
+                        MouseButton::Right | MouseButton::Middle => {
+                            g.panning = pressed && !over_ui;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            WindowEvent::MouseWheel { delta, .. } => {
+                if !self.egui_ctx.is_pointer_over_area() {
+                    if let Some(g) = &mut self.game {
+                        let lines = match delta {
+                            MouseScrollDelta::LineDelta(_, y) => y,
+                            MouseScrollDelta::PixelDelta(p) => p.y as f32 / 40.0,
+                        };
+                        g.scroll(lines);
+                    }
+                }
+            }
+            WindowEvent::KeyboardInput { event, .. } => {
+                if !egui_consumed || !self.egui_ctx.wants_keyboard_input() {
+                    if let PhysicalKey::Code(code) = event.physical_key {
+                        if !event.repeat || matches!(code, KeyCode::BracketLeft | KeyCode::BracketRight) {
+                            self.key(code, event.state == ElementState::Pressed);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn about_to_wait(&mut self, _el: &ActiveEventLoop) {
+        if let Some(w) = &self.window {
+            w.request_redraw();
+        }
+    }
+}
+
+// ---------------------------------------------------------------------- headless tools
+
+fn arg_value(args: &[String], name: &str) -> Option<String> {
+    args.iter().position(|a| a == name).and_then(|i| args.get(i + 1).cloned())
+}
+
+/// `--bench [per_team]`: run the sim headless and report step timings.
+fn bench(args: &[String]) {
+    let per_team: usize = arg_value(args, "--bench").and_then(|v| v.parse().ok()).unwrap_or(25_000);
+    let mut world = sim::World::new();
+    scenarios::stress(&mut world, per_team);
+    println!("bench: {} units, {} threads", world.units.len(), rayon::current_num_threads());
+    let steps = arg_value(args, "--steps").and_then(|v| v.parse().ok()).unwrap_or(1800);
+    let mut total = 0.0;
+    let mut worst: f32 = 0.0;
+    for i in 0..steps {
+        world.step(1.0 / 60.0);
+        world.fx.new_decals.clear();
+        total += world.last_step_ms;
+        worst = worst.max(world.last_step_ms);
+        if (i + 1) % 300 == 0 {
+            let alive: Vec<String> = (0..4).map(|t| world.team_total(t).to_string()).collect();
+            println!(
+                "t={:>5.1}s  step avg {:>5.2} ms  worst {:>5.2} ms  alive [{}]  tracers {}  particles {}",
+                world.time,
+                total / (i + 1) as f32,
+                worst,
+                alive.join(", "),
+                world.tracers.len(),
+                world.fx.particles.len()
+            );
+        }
+    }
+}
+
+/// `--shot out.png`: render a frame offscreen (with UI) to a PNG.
+fn screenshot(args: &[String]) {
+    let path = arg_value(args, "--shot").unwrap();
+    let w: u32 = arg_value(args, "--w").and_then(|v| v.parse().ok()).unwrap_or(2400);
+    let h: u32 = arg_value(args, "--h").and_then(|v| v.parse().ok()).unwrap_or(1500);
+    let ppp: f32 = arg_value(args, "--ppp").and_then(|v| v.parse().ok()).unwrap_or(1.5);
+    let secs: f32 = arg_value(args, "--seconds").and_then(|v| v.parse().ok()).unwrap_or(0.0);
+    let scenario = arg_value(args, "--scenario").unwrap_or_else(|| "demo".into());
+
+    let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
+    let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+        power_preference: wgpu::PowerPreference::HighPerformance,
+        compatible_surface: None,
+        force_fallback_adapter: false,
+    }))
+    .expect("adapter");
+    let (device, queue) = pollster::block_on(adapter.request_device(
+        &wgpu::DeviceDescriptor {
+            label: None,
+            required_features: wgpu::Features::empty(),
+            required_limits: wgpu::Limits::default().using_resolution(adapter.limits()),
+            memory_hints: wgpu::MemoryHints::Performance,
+        },
+        None,
+    ))
+    .expect("device");
+    let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+    let mut renderer = render::Renderer::new(&device, &queue, format);
+    let mut egui_renderer = egui_wgpu::Renderer::new(&device, format, None, 1, false);
+    let ctx = egui::Context::default();
+    ui::setup_style(&ctx);
+
+    let mut game = Game::new(Vec2::new(w as f32, h as f32));
+    match scenario.as_str() {
+        "empty" => {}
+        "stress" => game.load_stress(25_000),
+        "stress10" => game.load_stress(10_000),
+        _ => game.load_demo(),
+    }
+    game.toast = None;
+    game.pointer_over_ui = arg_value(args, "--mouse").is_none();
+    if let Some(z) = arg_value(args, "--zoom").and_then(|v| v.parse().ok()) {
+        game.cam.zoom = z;
+        game.fitted = true;
+    }
+    if let Some(c) = arg_value(args, "--center") {
+        let v: Vec<f32> = c.split(',').filter_map(|s| s.parse().ok()).collect();
+        if v.len() == 2 {
+            game.cam.center = Vec2::new(v[0], v[1]);
+        }
+    }
+    let mut decals = Vec::new();
+    if secs > 0.0 {
+        game.start_or_toggle();
+        let steps = (secs * 60.0) as usize;
+        for _ in 0..steps {
+            game.world.step(1.0 / 60.0);
+            decals.append(&mut game.world.fx.new_decals);
+        }
+        game.time = game.world.time;
+        if arg_value(args, "--paused").is_some() {
+            game.phase = Phase::Paused;
+        }
+    }
+    game.world.recount();
+    if let Some(m) = arg_value(args, "--mouse") {
+        let v: Vec<f32> = m.split(',').filter_map(|s| s.parse().ok()).collect();
+        game.mouse_moved(Vec2::new(v[0], v[1]));
+    }
+
+    let target = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("shot"),
+        size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let view = target.create_view(&Default::default());
+
+    // Run egui a few frames so layout settles; apply every texture delta.
+    let mut textures = Vec::new();
+    let mut last = None;
+    for _ in 0..3 {
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(w as f32 / ppp, h as f32 / ppp))),
+            ..Default::default()
+        };
+        ctx.set_pixels_per_point(ppp);
+        let out = ctx.run(raw, |c| ui::draw(c, &mut game));
+        textures.extend(out.textures_delta.set.clone());
+        last = Some(out);
+    }
+    let out = last.unwrap();
+    let jobs = ctx.tessellate(out.shapes, ppp);
+    for (id, delta) in &textures {
+        egui_renderer.update_texture(&device, &queue, *id, delta);
+    }
+
+    let mut encoder = device.create_command_encoder(&Default::default());
+    renderer.render(&device, &queue, &mut encoder, &view, (w, h), &game.world, &decals, &game.cam, game.time, 0.0);
+    let sd = egui_wgpu::ScreenDescriptor { size_in_pixels: [w, h], pixels_per_point: ppp };
+    let cmds = egui_renderer.update_buffers(&device, &queue, &mut encoder, &jobs, &sd);
+    if arg_value(args, "--noui").is_none() {
+        let pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("egui"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &view,
+                resolve_target: None,
+                ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+        });
+        let mut pass = pass.forget_lifetime();
+        egui_renderer.render(&mut pass, &jobs, &sd);
+    }
+    let bpr = (w * 4).div_ceil(256) * 256;
+    let buf = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("readback"),
+        size: (bpr * h) as u64,
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    encoder.copy_texture_to_buffer(
+        wgpu::TexelCopyTextureInfo { texture: &target, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+        wgpu::TexelCopyBufferInfo {
+            buffer: &buf,
+            layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(bpr), rows_per_image: Some(h) },
+        },
+        wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+    );
+    queue.submit(cmds.into_iter().chain(std::iter::once(encoder.finish())));
+    let slice = buf.slice(..);
+    slice.map_async(wgpu::MapMode::Read, |_| {});
+    device.poll(wgpu::Maintain::Wait);
+    let data = slice.get_mapped_range();
+    let mut pixels = Vec::with_capacity((w * h * 4) as usize);
+    for row in 0..h {
+        let s = (row * bpr) as usize;
+        pixels.extend_from_slice(&data[s..s + (w * 4) as usize]);
+    }
+    let file = std::fs::File::create(&path).expect("create png");
+    let mut enc = png::Encoder::new(std::io::BufWriter::new(file), w, h);
+    enc.set_color(png::ColorType::Rgba);
+    enc.set_depth(png::BitDepth::Eight);
+    enc.write_header().unwrap().write_image_data(&pixels).unwrap();
+    println!("wrote {path} ({} units)", game.world.units.len());
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|a| a == "--bench") {
+        bench(&args);
+        return;
+    }
+    if args.iter().any(|a| a == "--shot") {
+        screenshot(&args);
+        return;
+    }
+    let event_loop = EventLoop::new().expect("event loop");
+    event_loop.set_control_flow(ControlFlow::Poll);
+    let mut app = App::new();
+    event_loop.run_app(&mut app).expect("run app");
+}

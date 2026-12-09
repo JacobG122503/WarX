@@ -1,0 +1,107 @@
+//! Purely visual effects owned by the sim so they pause / speed up with it.
+
+use glam::Vec2;
+
+pub const MAX_PARTICLES: usize = 120_000;
+pub const MAX_TRACERS: usize = 80_000;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(u32)]
+pub enum PKind {
+    Glow = 0,
+    Smoke = 2,
+    Blood = 3,
+    Ring = 4,
+    Spark = 5,
+}
+
+impl PKind {
+    pub fn additive(self) -> bool {
+        matches!(self, PKind::Glow | PKind::Ring | PKind::Spark)
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct Particle {
+    pub pos: Vec2,
+    pub vel: Vec2,
+    pub life: f32,
+    pub max_life: f32,
+    pub size: f32,
+    pub grow: f32,
+    pub drag: f32,
+    pub color: [f32; 4],
+    pub kind: PKind,
+}
+
+#[derive(Clone, Copy)]
+pub struct Decal {
+    pub pos: Vec2,
+    pub size: f32,
+    pub rot: f32,
+    pub color: [f32; 4],
+    /// 0 blood splat, 1 corpse, 2 scorch / dust
+    pub kind: u32,
+    pub seed: f32,
+}
+
+#[derive(Clone, Copy)]
+pub struct Tracer {
+    pub from: Vec2,
+    pub to: Vec2,
+    pub t: f32,
+    pub dur: f32,
+    /// Unit to damage on arrival (NONE for a miss).
+    pub target: u32,
+    pub dmg: f32,
+    pub team: u8,
+    /// Wall cell to damage on arrival (NONE if none).
+    pub wall: u32,
+    pub width: f32,
+    pub color: [f32; 3],
+    pub len: f32,
+}
+
+#[derive(Default)]
+pub struct Fx {
+    pub particles: Vec<Particle>,
+    /// Decals waiting to be stamped into the persistent decal texture.
+    pub new_decals: Vec<Decal>,
+    /// Set when the decal layer should be wiped (reset / clear).
+    pub clear_decals: bool,
+}
+
+impl Fx {
+    #[inline]
+    pub fn spawn(&mut self, p: Particle) {
+        if self.particles.len() < MAX_PARTICLES {
+            self.particles.push(p);
+        }
+    }
+
+    #[inline]
+    pub fn decal(&mut self, d: Decal) {
+        if self.new_decals.len() < 20_000 {
+            self.new_decals.push(d);
+        }
+    }
+
+    pub fn update(&mut self, dt: f32) {
+        self.particles.retain_mut(|p| {
+            p.life -= dt;
+            if p.life <= 0.0 {
+                return false;
+            }
+            p.pos += p.vel * dt;
+            p.vel *= (1.0 - p.drag * dt).max(0.0);
+            p.size += p.grow * dt;
+            true
+        });
+    }
+
+    pub fn clear(&mut self) {
+        self.particles.clear();
+        self.new_decals.clear();
+        self.clear_decals = true;
+    }
+}
