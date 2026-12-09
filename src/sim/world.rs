@@ -2020,8 +2020,13 @@ fn think(i: usize, c: &Ctx, ev: &mut Vec<Ev>) -> Unit {
                     }
                 }
             } else {
-                // Shardbearers don't path around walls; they cut straight through.
-                let dir = if n.flags & F_LOS != 0 || d < 4.0 || u.kind == Kind::Shardbearer {
+                // Walk straight at a visible target unless a wall or sandbags
+                // are right in the way (sandbags don't block sight, so without
+                // this whole armies pile into them); then follow the route
+                // around. Shardbearers don't path around walls; they cut through.
+                let ahead = u.pos + dirv * (s.radius + 1.2);
+                let blocked = blocks_move(c.walls.at(ahead)) && u.kind != Kind::Tank;
+                let dir = if ((n.flags & F_LOS != 0 || d < 4.0) && !blocked) || u.kind == Kind::Shardbearer {
                     dirv
                 } else {
                     c.flow.dir(team, u.pos, c.walls).unwrap_or(dirv)
@@ -2119,10 +2124,26 @@ fn think(i: usize, c: &Ctx, ev: &mut Vec<Ev>) -> Unit {
             }
         }
     }
-    p += push * 0.45;
+    // Blocked by the crowd ahead: slide sideways around it instead of shoving
+    // straight into the backs in front. Fronts widen into lines rather than
+    // the whole army funnelling into one long column.
+    if let Some(dd) = desired.try_normalize() {
+        let back = push.dot(dd);
+        if back < 0.0 {
+            let perp = Vec2::new(-dd.y, dd.x);
+            let lat = push.dot(perp);
+            let sign = if lat.abs() > 0.02 { lat.signum() } else if u.seed & 1 == 0 { 1.0 } else { -1.0 };
+            push += perp * sign * (-back) * 1.6;
+        }
+    }
+    // Cap the shove per step: a dense crowd summing dozens of overlaps could
+    // throw a unit a long way at once (jitter, columns, popping through cover).
+    let shove = push * 0.45;
+    let max_shove = s.radius * 0.35;
+    p += if shove.length_squared() > max_shove * max_shove { shove.normalize() * max_shove } else { shove };
 
     // ---- walls
-    let (p2, hit) = c.walls.collide(p, s.radius);
+    let (p2, hit) = c.walls.collide(u.pos, p, s.radius);
     p = p2;
     if is_tank && desired != Vec2::ZERO {
         // Tanks grind through whatever they drive into and flatten wire.
@@ -2292,6 +2313,42 @@ mod tests {
         let sb = w.units.iter().find(|u| u.kind == Kind::Shardbearer).unwrap();
         // Walking at 8.5 m/s he'd be ~4 m along; the lunge closes most of the gap.
         assert!(sb.pos.x > 208.0 || w.units.len() == 1, "shardbearer x {}", sb.pos.x);
+    }
+
+    #[test]
+    fn crowd_cannot_squeeze_through_sandbags() {
+        let mut w = World::new();
+        // A sandbag line, and a dense army pressed against it whose enemy is
+        // visible (sandbags don't block sight) just out of rifle range.
+        let wall_y = 300.0;
+        w.walls.paint_line(Vec2::new(150.0, wall_y), Vec2::new(450.0, wall_y), 1.0, crate::sim::Tile::Sandbag);
+        let mut n = 0;
+        for k in 0..3000 {
+            let p = Vec2::new(250.0 + (k % 100) as f32 * 1.0, wall_y - 2.5 - (k / 100) as f32 * 1.0);
+            if w.spawn(Kind::Infantry, 0, p, Vec2::Y) {
+                n += 1;
+            }
+        }
+        assert!(n > 2500);
+        // Enemies beyond the line; out of range at first, so the army presses in.
+        for k in 0..20 {
+            assert!(w.spawn(Kind::Tank, 1, Vec2::new(260.0 + k as f32 * 4.0, wall_y + 30.0), -Vec2::Y));
+        }
+        for u in w.units.iter_mut().filter(|u| u.team == 1) {
+            u.cooldown = 1e9;
+        }
+        let mut crossed = 0;
+        for _ in 0..(8.0 * 60.0) as usize {
+            for u in w.units.iter_mut().filter(|u| u.team == 1) {
+                u.cooldown = 1e9;
+                u.hp = 1e9;
+            }
+            w.step(1.0 / 60.0);
+            crossed = crossed.max(
+                w.units.iter().filter(|u| u.team == 0 && u.pos.y > wall_y + 1.0 && u.pos.x > 160.0 && u.pos.x < 440.0).count(),
+            );
+        }
+        assert_eq!(crossed, 0, "{crossed} troops were pushed through intact sandbags");
     }
 
     #[test]

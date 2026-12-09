@@ -263,7 +263,11 @@ impl Walls {
 
     /// Push a circle out of blocking cells. Returns the corrected position and
     /// the index of a cell it collided with (if any).
-    pub fn collide(&self, mut p: Vec2, r: f32) -> (Vec2, Option<usize>) {
+    /// Push a circle at `p` out of blocking tiles. `prev` is where it was
+    /// last step: a center that ends up inside a tile leaves through the side
+    /// it came in from, never the far side (which let crowds shove troops
+    /// straight through a sandbag line).
+    pub fn collide(&self, prev: Vec2, mut p: Vec2, r: f32) -> (Vec2, Option<usize>) {
         let mut hit = None;
         let (cx, cy) = Self::cell_of(p);
         for yy in (cy - 1)..=(cy + 1) {
@@ -286,11 +290,26 @@ impl Walls {
                         let l = d2.sqrt();
                         p = closest + d / l * r;
                     } else {
-                        // Center is inside the cell: exit through the nearest face.
-                        let left = p.x - mn.x;
-                        let right = mx.x - p.x;
-                        let top = p.y - mn.y;
-                        let bottom = mx.y - p.y;
+                        // Center is inside the cell: exit through the face on
+                        // the side we came from (nearest face if we were
+                        // already inside, e.g. a wall built on top of us).
+                        let mut left = p.x - mn.x;
+                        let mut right = mx.x - p.x;
+                        let mut top = p.y - mn.y;
+                        let mut bottom = mx.y - p.y;
+                        let out = Vec2::new((mn.x - prev.x).max(prev.x - mx.x), (mn.y - prev.y).max(prev.y - mx.y));
+                        if out.x > 0.0 || out.y > 0.0 {
+                            let big = f32::MAX;
+                            if out.x >= out.y {
+                                top = big;
+                                bottom = big;
+                                if prev.x < mn.x { right = big } else { left = big }
+                            } else {
+                                left = big;
+                                right = big;
+                                if prev.y < mn.y { bottom = big } else { top = big }
+                            }
+                        }
                         let m = left.min(right).min(top).min(bottom);
                         if m == left {
                             p.x = mn.x - r;
