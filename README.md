@@ -16,11 +16,12 @@ The first build takes a minute or two. After that it's fast.
 |---|---|
 | Left drag | Place a troop formation, or draw walls and defenses |
 | Right / middle drag, WASD, arrows | Pan |
-| Scroll | Zoom (toward the cursor) |
+| Scroll / trackpad pinch / + − | Zoom (scroll and pinch zoom toward the cursor) |
 | Space | Start / pause / resume |
 | R | Reset the battle to the moment you pressed Start |
 | F | Fit the whole map in view |
 | Tab | Next team color |
+| H / J | Hide or show the tools menu / armies bar |
 | 1–5 | Infantry, Sniper, Swordsman, Heavy, Medic |
 | 6 / 7 / 8 / X | Wall, Sandbags, Barbed Wire, Eraser |
 | Q / E | Formation / Brush placement |

@@ -62,13 +62,15 @@ pub struct Game {
     pub panning: bool,
     pub pan_keys: PanKeys,
     pub time: f32,
-    pub fps: f32,
     pub initial_teams: u32,
     pub winner: Option<Option<u8>>,
     pub toast: Option<(String, f32)>,
     pub show_help: bool,
-    /// Whether the camera has been fitted to the map with real UI insets yet.
-    pub fitted: bool,
+    /// Frames left during which the camera re-fits the map (panel sizes settle
+    /// over egui's first few frames).
+    pub fit_frames: u32,
+    pub show_left: bool,
+    pub show_right: bool,
     rng: fastrand::Rng,
 }
 
@@ -95,12 +97,13 @@ impl Game {
             panning: false,
             pan_keys: PanKeys::default(),
             time: 0.0,
-            fps: 60.0,
             initial_teams: 0,
             winner: None,
             toast: None,
             show_help: true,
-            fitted: false,
+            fit_frames: 4,
+            show_left: true,
+            show_right: true,
             rng: fastrand::Rng::new(),
         }
     }
@@ -209,8 +212,11 @@ impl Game {
     }
 
     pub fn scroll(&mut self, lines: f32) {
-        let factor = 1.15f32.powf(lines);
-        self.cam.zoom_at(self.mouse_px, factor);
+        self.zoom_by(1.2f32.powf(lines), self.mouse_px);
+    }
+
+    pub fn zoom_by(&mut self, factor: f32, at_px: Vec2) {
+        self.cam.zoom_at(at_px, factor);
         self.mouse_world = self.cam.screen_to_world(self.mouse_px);
     }
 
@@ -238,9 +244,6 @@ impl Game {
 
     pub fn update(&mut self, dt: f32) {
         self.time += dt;
-        if dt > 0.0 {
-            self.fps = self.fps * 0.95 + (1.0 / dt) * 0.05;
-        }
         if let Some((_, t)) = &mut self.toast {
             *t -= dt;
             if *t <= 0.0 {

@@ -7,8 +7,9 @@ pub struct Camera {
     pub center: Vec2,
     pub zoom: f32,
     pub viewport: Vec2,
-    /// Screen area covered by UI panels on the left / top (physical px).
-    pub inset: Vec2,
+    /// Screen rectangle not covered by UI panels (physical px).
+    pub free_min: Vec2,
+    pub free_max: Vec2,
 }
 
 pub const MIN_ZOOM: f32 = 0.35;
@@ -16,15 +17,15 @@ pub const MAX_ZOOM: f32 = 90.0;
 
 impl Camera {
     pub fn new(viewport: Vec2) -> Self {
-        let mut c = Self { center: Vec2::splat(MAP_SIZE * 0.5), zoom: 1.0, viewport, inset: Vec2::ZERO };
+        let mut c = Self { center: Vec2::splat(MAP_SIZE * 0.5), zoom: 1.0, viewport, free_min: Vec2::ZERO, free_max: viewport };
         c.fit();
         c
     }
 
     pub fn fit(&mut self) {
-        let usable = (self.viewport - self.inset).max(Vec2::splat(64.0));
+        let usable = (self.free_max - self.free_min).max(Vec2::splat(64.0));
         self.zoom = (usable.x.min(usable.y) / (MAP_SIZE * 1.04)).clamp(MIN_ZOOM, MAX_ZOOM);
-        let screen_mid = self.inset + usable * 0.5;
+        let screen_mid = self.free_min + usable * 0.5;
         self.center = Vec2::splat(MAP_SIZE * 0.5) - (screen_mid - self.viewport * 0.5) / self.zoom;
     }
 
@@ -43,6 +44,11 @@ impl Camera {
         let after = self.screen_to_world(px);
         self.center += before - after;
         self.clamp();
+    }
+
+    /// Center of the visible map area (between the panels), in physical px.
+    pub fn free_center(&self) -> Vec2 {
+        (self.free_min + self.free_max) * 0.5
     }
 
     pub fn pan_pixels(&mut self, delta_px: Vec2) {

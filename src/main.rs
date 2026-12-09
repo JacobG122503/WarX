@@ -199,6 +199,16 @@ impl App {
             KeyCode::Space => game.start_or_toggle(),
             KeyCode::KeyR => game.reset(),
             KeyCode::KeyF => game.cam.fit(),
+            KeyCode::KeyH => game.show_left = !game.show_left,
+            KeyCode::KeyJ => game.show_right = !game.show_right,
+            KeyCode::Equal | KeyCode::NumpadAdd => {
+                let c = game.cam.free_center();
+                game.zoom_by(1.25, c);
+            }
+            KeyCode::Minus | KeyCode::NumpadSubtract => {
+                let c = game.cam.free_center();
+                game.zoom_by(0.8, c);
+            }
             KeyCode::Tab => game.team = (game.team + 1) % sim::MAX_TEAMS as u8,
             KeyCode::Digit1 => game.tool = Tool::Troop(Kind::Infantry),
             KeyCode::Digit2 => game.tool = Tool::Troop(Kind::Sniper),
@@ -265,20 +275,43 @@ impl ApplicationHandler for App {
                 }
             }
             WindowEvent::MouseWheel { delta, .. } => {
-                if !self.egui_ctx.is_pointer_over_area() {
-                    if let Some(g) = &mut self.game {
-                        let lines = match delta {
-                            MouseScrollDelta::LineDelta(_, y) => y,
-                            MouseScrollDelta::PixelDelta(p) => p.y as f32 / 40.0,
-                        };
+                let over_ui = self.egui_ctx.is_pointer_over_area();
+                if let Some(g) = &mut self.game {
+                    let lines = match delta {
+                        MouseScrollDelta::LineDelta(_, y) => y,
+                        MouseScrollDelta::PixelDelta(p) => p.y as f32 / 25.0,
+                    };
+                    if debug_input() {
+                        eprintln!("wheel {delta:?} over_ui={over_ui} zoom={:.2}", g.cam.zoom);
+                    }
+                    if !over_ui {
                         g.scroll(lines);
+                    }
+                }
+            }
+            WindowEvent::PinchGesture { delta, .. } => {
+                // Trackpad pinch (macOS).
+                let over_ui = self.egui_ctx.is_pointer_over_area();
+                if let Some(g) = &mut self.game {
+                    if !over_ui {
+                        let px = g.mouse_px;
+                        g.zoom_by((1.0 + delta as f32).clamp(0.5, 2.0), px);
                     }
                 }
             }
             WindowEvent::KeyboardInput { event, .. } => {
                 if !egui_consumed || !self.egui_ctx.wants_keyboard_input() {
                     if let PhysicalKey::Code(code) = event.physical_key {
-                        if !event.repeat || matches!(code, KeyCode::BracketLeft | KeyCode::BracketRight) {
+                        let repeatable = matches!(
+                            code,
+                            KeyCode::BracketLeft
+                                | KeyCode::BracketRight
+                                | KeyCode::Equal
+                                | KeyCode::Minus
+                                | KeyCode::NumpadAdd
+                                | KeyCode::NumpadSubtract
+                        );
+                        if !event.repeat || repeatable {
                             self.key(code, event.state == ElementState::Pressed);
                         }
                     }
@@ -293,6 +326,11 @@ impl ApplicationHandler for App {
             w.request_redraw();
         }
     }
+}
+
+fn debug_input() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("WARX_DEBUG_INPUT").is_some())
 }
 
 // ---------------------------------------------------------------------- headless tools
@@ -373,7 +411,7 @@ fn screenshot(args: &[String]) {
     game.pointer_over_ui = arg_value(args, "--mouse").is_none();
     if let Some(z) = arg_value(args, "--zoom").and_then(|v| v.parse().ok()) {
         game.cam.zoom = z;
-        game.fitted = true;
+        game.fit_frames = 0;
     }
     if let Some(c) = arg_value(args, "--center") {
         let v: Vec<f32> = c.split(',').filter_map(|s| s.parse().ok()).collect();
