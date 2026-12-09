@@ -52,7 +52,7 @@ impl App {
 
     fn init(&mut self, el: &ActiveEventLoop) {
         let attrs = Window::default_attributes()
-            .with_title("WarX — Battle Sandbox")
+            .with_title("WarX")
             .with_inner_size(winit::dpi::LogicalSize::new(1600.0, 1000.0))
             .with_min_inner_size(winit::dpi::LogicalSize::new(900.0, 600.0));
         let window = Arc::new(el.create_window(attrs).expect("create window"));

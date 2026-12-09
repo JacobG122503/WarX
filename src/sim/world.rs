@@ -11,7 +11,6 @@ use rayon::prelude::*;
 use std::time::Instant;
 
 pub const F_LOS: u8 = 1;
-pub const F_BREACH: u8 = 2;
 pub const F_HEALING: u8 = 4;
 pub const F_ENGAGED: u8 = 8;
 pub const F_ERASED: u8 = 16;
@@ -1698,7 +1697,7 @@ fn think_flash(i: usize, c: &Ctx, ev: &mut Vec<Ev>) -> Unit {
     n.retarget -= dt;
     n.flash = (n.flash - dt * 7.0).max(0.0);
     n.hit = (n.hit - dt * 5.0).max(0.0);
-    n.flags &= !(F_ENGAGED | F_HEALING | F_BREACH | F_HOLD);
+    n.flags &= !(F_ENGAGED | F_HEALING | F_HOLD);
     n.vel = Vec2::ZERO;
     if n.hp > 0.0 {
         n.hp = (n.hp + s.regen * dt).min(s.hp);
@@ -1844,7 +1843,7 @@ fn think(i: usize, c: &Ctx, ev: &mut Vec<Ev>) -> Unit {
     n.retarget -= dt;
     n.flash = (n.flash - dt * 7.0).max(0.0);
     n.hit = (n.hit - dt * 5.0).max(0.0);
-    n.flags &= !(F_ENGAGED | F_HEALING | F_BREACH);
+    n.flags &= !(F_ENGAGED | F_HEALING);
 
     // ---- validate current target
     let mut tgt = n.target;
@@ -1872,7 +1871,7 @@ fn think(i: usize, c: &Ctx, ev: &mut Vec<Ev>) -> Unit {
         n.retarget = 0.22 + (u.seed % 64) as f32 * 0.0025;
         let mut found = NONE;
         if is_medic {
-            let (j, _) = c.tgrid.nearest(c.units, u.pos, 36.0, 1 << team, true, |j, _| {
+            let (j, _) = c.tgrid.nearest(c.units, u.pos, 90.0, 1 << team, true, |j, _| {
                 let o = &c.units[j as usize];
                 j as usize != i && o.hp < o.kind.stats().hp * 0.97 && !o.kind.is_machine() && o.kind != Kind::Flash
             });
@@ -2025,15 +2024,18 @@ fn think(i: usize, c: &Ctx, ev: &mut Vec<Ev>) -> Unit {
                 // this whole armies pile into them); then follow the route
                 // around. Shardbearers don't path around walls; they cut through.
                 let ahead = u.pos + dirv * (s.radius + 1.2);
-                let blocked = blocks_move(c.walls.at(ahead)) && u.kind != Kind::Tank;
+                let blocked = blocks_move(c.walls.at(ahead)) && !matches!(u.kind, Kind::Tank | Kind::Shardbearer);
                 let dir = if ((n.flags & F_LOS != 0 || d < 4.0) && !blocked) || u.kind == Kind::Shardbearer {
                     dirv
                 } else {
                     c.flow.dir(team, u.pos, c.walls).unwrap_or(dirv)
                 };
                 desired = dir * if lunging { LUNGE_SPEED } else { s.speed };
-                if fd == UNREACHABLE {
-                    n.flags |= F_BREACH;
+                if fd == UNREACHABLE && blocked {
+                    // Sealed in with no route out: wait at the wall, facing
+                    // the enemy (troops never hack their way out).
+                    desired = Vec2::ZERO;
+                    face = Some(dirv);
                 }
             }
         }
@@ -2046,7 +2048,8 @@ fn think(i: usize, c: &Ctx, ev: &mut Vec<Ev>) -> Unit {
         }
     } else if enemies != 0 {
         if fd == UNREACHABLE {
-            // No route at all: head for the closest enemy army and breach walls.
+            // No route at all: close up toward the nearest enemy army and wait
+            // at the wall in the way.
             let mut best: Option<Vec2> = None;
             let mut bd = f32::MAX;
             for t in 0..MAX_TEAMS {
@@ -2061,8 +2064,13 @@ fn think(i: usize, c: &Ctx, ev: &mut Vec<Ev>) -> Unit {
                 }
             }
             if let Some(cp) = best {
-                desired = (cp - u.pos).normalize_or_zero() * s.speed;
-                n.flags |= F_BREACH;
+                let dirv = (cp - u.pos).normalize_or_zero();
+                let ahead = u.pos + dirv * (s.radius + 1.2);
+                if blocks_move(c.walls.at(ahead)) {
+                    face = Some(dirv);
+                } else {
+                    desired = dirv * s.speed;
+                }
             }
         } else if !(is_support && fd <= 26) {
             if let Some(dir) = c.flow.dir(team, u.pos, c.walls) {
@@ -2166,7 +2174,7 @@ fn think(i: usize, c: &Ctx, ev: &mut Vec<Ev>) -> Unit {
     } else if let Some(cell) = hit {
         // Shardbearers just cut through whatever wall is in the way.
         let cutter = u.kind == Kind::Shardbearer && desired != Vec2::ZERO;
-        if (n.flags & F_BREACH != 0 || cutter) && n.cooldown <= 0.0 {
+        if cutter && n.cooldown <= 0.0 {
             let cxw = (cell % NAV_W) as f32;
             let cyw = (cell / NAV_W) as f32;
             let center = Vec2::new((cxw + 0.5) * CELL, (cyw + 0.5) * CELL);
@@ -2349,6 +2357,89 @@ mod tests {
             );
         }
         assert_eq!(crossed, 0, "{crossed} troops were pushed through intact sandbags");
+    }
+
+    #[test]
+    fn diagonal_sandbag_joints_hold() {
+        let mut w = World::new();
+        // A diamond of sandbags: every cell touches its neighbours only at a
+        // corner (what an angled line or a stepped join produces).
+        let (cx, cy, r) = (150i32, 150i32, 12i32);
+        let mut cells = Vec::new();
+        for dx in -r..=r {
+            let dy = r - dx.abs();
+            for y in [cy - dy, cy + dy] {
+                w.walls.set_cell(cx + dx, y, crate::sim::Tile::Sandbag);
+                cells.push(y as usize * NAV_W + (cx + dx) as usize);
+            }
+        }
+        // Unbreakable, so any escape is a collision leak.
+        for &c in &cells {
+            w.walls.hp[c] = 1e12;
+        }
+        let center = Vec2::new((cx as f32 + 0.5) * CELL, (cy as f32 + 0.5) * CELL);
+        for k in 0..300 {
+            let p = center + Vec2::new((k % 15) as f32 * 0.9 - 6.3, (k / 15) as f32 * 0.9 - 9.0);
+            w.spawn(Kind::Sniper, 0, p, Vec2::X);
+        }
+        for k in 0..10 {
+            assert!(w.spawn(Kind::Tank, 1, center + Vec2::new(70.0, k as f32 * 4.0 - 20.0), -Vec2::X));
+        }
+        let inside = |p: Vec2| {
+            let d = (p - center) / CELL;
+            d.x.abs() + d.y.abs() < r as f32 + 0.5
+        };
+        let mut escaped = 0;
+        for _ in 0..(15.0 * 60.0) as usize {
+            for u in w.units.iter_mut().filter(|u| u.team == 1) {
+                u.cooldown = 1e9;
+                u.hp = 1e9;
+            }
+            w.step(1.0 / 60.0);
+            escaped = escaped.max(w.units.iter().filter(|u| u.team == 0 && !inside(u.pos)).count());
+        }
+        assert_eq!(escaped, 0, "{escaped} snipers slipped through diagonal sandbag joints");
+    }
+
+    #[test]
+    fn shooters_hold_a_sealed_sandbag_fort() {
+        let mut w = World::new();
+        // A wide closed sandbag square with snipers and medics inside.
+        let (x0, y0, x1, y1) = (120i32, 140i32, 180i32, 156i32);
+        let mut cells = Vec::new();
+        for x in x0..=x1 {
+            for y in [y0, y1] {
+                w.walls.set_cell(x, y, crate::sim::Tile::Sandbag);
+                cells.push(y as usize * NAV_W + x as usize);
+            }
+        }
+        for y in y0..=y1 {
+            for x in [x0, x1] {
+                w.walls.set_cell(x, y, crate::sim::Tile::Sandbag);
+                cells.push(y as usize * NAV_W + x as usize);
+            }
+        }
+        let cell = |x: i32, y: i32| Vec2::new((x as f32 + 0.5) * CELL, (y as f32 + 0.5) * CELL);
+        // Snipers at the east end, medics at the far west end (~90 m apart).
+        for k in 0..120 {
+            w.spawn(Kind::Sniper, 0, cell(165, 145) + Vec2::new((k % 20) as f32 * 1.0, (k / 20) as f32 * 1.0), Vec2::X);
+        }
+        for k in 0..12 {
+            w.spawn(Kind::Medic, 0, cell(123, 146) + Vec2::new((k % 4) as f32 * 1.0, (k / 4) as f32 * 1.0), Vec2::X);
+        }
+        // Enemy out of sight range: the snipers have nobody to shoot yet.
+        for k in 0..5 {
+            assert!(w.spawn(Kind::Tank, 1, cell(180, 148) + Vec2::new(180.0, k as f32 * 5.0), -Vec2::X));
+        }
+        let wounded = w.units.iter().position(|u| u.kind == Kind::Sniper).unwrap();
+        w.units[wounded].hp = 20.0;
+        run(&mut w, 20.0);
+        let untouched = cells.iter().all(|&i| w.walls.tile[i] == 2 && w.walls.hp[i] >= 380.0);
+        assert!(untouched, "shooters should hold the fort, not hack at it");
+        // The medics have ~90 m to cover while the snipers settle at the wall.
+        run(&mut w, 20.0);
+        let low = w.units.iter().filter(|u| u.kind == Kind::Sniper).map(|u| u.hp).fold(f32::MAX, f32::min);
+        assert!(low > 60.0, "medics should cross the fort to heal (lowest sniper hp {low})");
     }
 
     #[test]

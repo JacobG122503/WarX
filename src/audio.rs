@@ -20,6 +20,9 @@ const KINDS: usize = 13;
 const DISTANT_BASE: usize = KINDS * VARIANTS;
 const DISTANT_VARIANTS: usize = 4;
 const MAX_VOICES: usize = 48;
+/// Most voices the big sounds (booms, cannons, rockets...) may hold at once,
+/// so their long tails can never crowd out gunfire.
+const MAX_HEAVY: usize = 20;
 /// Samples per block of the loudness envelope used for voice stealing.
 const ENV_BLOCK: usize = 256;
 /// Voices whose remaining peak level falls below this are retired early.
@@ -136,6 +139,23 @@ impl Mixer {
         }
         let a = (pan.clamp(-1.0, 1.0) + 1.0) * std::f32::consts::FRAC_PI_4;
         let voice = Voice { sample, pos: 0.0, rate, gl: a.cos() * gain, gr: a.sin() * gain, fade: 1.0, releasing: false };
+        if is_heavy_sample(sample) {
+            // Heavy sounds share their own capped pool: a new boom replaces
+            // the quietest one still ringing.
+            let tails = &self.tails;
+            let heavy = self.voices.iter().filter(|v| !v.releasing && is_heavy_sample(v.sample)).count();
+            if heavy >= MAX_HEAVY {
+                if let Some((_, v)) = self
+                    .voices
+                    .iter_mut()
+                    .filter(|v| !v.releasing && is_heavy_sample(v.sample))
+                    .map(|v| (Self::level(tails, v), v))
+                    .min_by(|a, b| a.0.total_cmp(&b.0))
+                {
+                    v.releasing = true;
+                }
+            }
+        }
         let active = self.voices.iter().filter(|v| !v.releasing).count();
         if active >= MAX_VOICES {
             // Steal whichever voice is quietest *from here on* (a fading echo
@@ -453,37 +473,72 @@ fn synth_zap(sr: f32, seed: u32) -> Vec<f32> {
     finish(out, sr)
 }
 
+/// A deep, heavy blast. Most speakers can't reproduce true sub-bass, so the
+/// weight comes from a pitched low boom (120 -> 45 Hz) gently saturated so its
+/// harmonics carry the bass, over a dark roar and a long rolling rumble.
 fn synth_explosion(sr: f32, seed: u32) -> Vec<f32> {
-    let n = (2.8 * sr) as usize;
+    let n = (3.6 * sr) as usize;
     let mut rng = Rng(seed.wrapping_mul(3266489917).max(1));
+    let var = 1.0 + rng.next() * 0.08;
     let mut out = vec![0.0f32; n];
-    let (mut s1, mut s2, mut deb) = (0.0f32, 0.0f32, 0.0f32);
+    let mut roar = [0.0f32; 4];
+    let mut rum = [0.0f32; 3];
+    let mut crack = 0.0f32;
     let mut phase = 0.0f32;
     let mut pop = 0.0f32;
-    let a_deb = lp_coef(2500.0, sr);
+    let mut deb = 0.0f32;
+    let a_crack = lp_coef(4500.0, sr);
+    let a_deb = lp_coef(1400.0, sr);
     for (i, o) in out.iter_mut().enumerate() {
         let t = i as f32 / sr;
         let nz = rng.next();
-        // Roar: noise through a low-pass whose cutoff falls as the blast fades.
-        let fc = 180.0 + 3200.0 * (-t / 0.12).exp();
-        let a = lp_coef(fc, sr);
-        s1 += a * (nz - s1);
-        s2 += a * (s1 - s2);
-        let roar = s2 * 4.0 * (-t / 0.55).exp();
-        // Sub thump.
-        let f = 34.0 * (1.0 + 2.0 * (-t / 0.02).exp());
-        phase += f / sr;
-        let sub = (phase * TAU).sin() * 1.3 * (-t / 0.3).exp();
-        // Falling debris: sparse crackles.
-        if t > 0.08 && t < 1.2 && (rng.next() * 0.5 + 0.5) < 60.0 / sr * (-t / 0.5).exp() {
-            pop = 0.4 + 0.6 * (rng.next() * 0.5 + 0.5);
+        // Initial blast front: a short, not-too-bright crack.
+        crack += a_crack * (nz - crack);
+        let front = crack * 1.6 * (-t / 0.006).exp();
+        // Roar: 4-pole low-pass noise, cutoff falling fast from 1.2 kHz to ~90 Hz.
+        let fc = 90.0 + 1100.0 * (-t / 0.09).exp();
+        let a = lp_coef(fc * var, sr);
+        roar[0] += a * (nz - roar[0]);
+        for k in 1..4 {
+            roar[k] += a * (roar[k - 1] - roar[k]);
         }
-        pop *= 0.996;
+        let roar_s = roar[3] * 9.0 * (-t / 0.7).exp();
+        // Boom: pitched low thump sweeping down, saturated for audible weight.
+        let f = (45.0 + 75.0 * (-t / 0.08).exp()) * var;
+        phase += f / sr;
+        let boom = ((phase * TAU).sin() * 2.2).tanh() * 1.1 * (-t / 0.45).exp();
+        // Rumble: very low noise that rolls on after the blast.
+        let ar = lp_coef(110.0 * var, sr);
+        rum[0] += ar * (nz - rum[0]);
+        rum[1] += ar * (rum[0] - rum[1]);
+        rum[2] += ar * (rum[1] - rum[2]);
+        let roll = 1.0 + 0.35 * (t * 5.5 * var).sin();
+        let rumble = rum[2] * 30.0 * (t / 0.05).min(1.0) * (-t / 1.3).exp() * roll;
+        // A little falling debris, kept dark.
+        if t > 0.15 && t < 1.6 && (rng.next() * 0.5 + 0.5) < 35.0 / sr * (-t / 0.6).exp() {
+            pop = 0.3 + 0.5 * (rng.next() * 0.5 + 0.5);
+        }
+        pop *= 0.997;
         deb += a_deb * (nz * pop - deb);
-        let atk = (t / 0.002).min(1.0);
-        *o = (roar + sub + deb * 0.35) * atk;
+        let atk = (t / 0.0015).min(1.0);
+        let x = (front + roar_s + boom + rumble + deb * 0.25) * atk;
+        // Soft saturation glues it together like a loud, slightly overdriven blast.
+        *o = (x * 1.3).tanh();
     }
-    add_echoes(&mut out, sr, &[(0.25, 0.4), (0.6, 0.25), (1.05, 0.12)]);
+    // Outdoor slap-back off the landscape, low and diffuse.
+    let mut wet = out.clone();
+    let a_wet = lp_coef(500.0, sr);
+    let mut lp = 0.0f32;
+    for x in wet.iter_mut() {
+        lp += a_wet * (*x - lp);
+        *x = lp;
+    }
+    for (d, g) in [(0.19, 0.35), (0.37, 0.28), (0.66, 0.2), (1.05, 0.12), (1.6, 0.07)] {
+        let off = (d * sr) as usize;
+        for i in off..n {
+            out[i] += wet[i - off] * g;
+        }
+    }
     finish(out, sr)
 }
 
@@ -765,6 +820,12 @@ impl Audio {
     }
 }
 
+/// Whether a bank sample is one of the big, rate-limited sounds.
+#[inline]
+fn is_heavy_sample(sample: usize) -> bool {
+    sample < DISTANT_BASE && heavy_rate(kind_of(sample / VARIANTS)).is_some()
+}
+
 fn kind_of(k: usize) -> SoundKind {
     match k {
         0 => SoundKind::Rifle,
@@ -832,28 +893,47 @@ mod tests {
         }
     }
 
-    /// A battle full of booms used to fill every voice with long, near-silent
-    /// echo tails that still "counted" at full volume, so new shots were dropped.
+    /// A battle full of booms used to fill every voice with long tails that
+    /// still counted as loud, so new gunshots were dropped.
     #[test]
-    fn decayed_tails_do_not_block_new_shots() {
+    fn booms_cannot_starve_gunfire() {
         let sr = 48_000.0;
         let (_tx, rx) = mpsc::channel();
         let mut m = Mixer::new(build_bank(sr), rx, 2, sr);
         m.master_target = 1.0;
         let boom = bank_index(SoundKind::Explosion, 0);
-        for _ in 0..MAX_VOICES {
+        for _ in 0..(MAX_VOICES + 12) {
             m.start(boom, 0.9, 0.0, 1.0);
         }
+        let heavy = m.voices.iter().filter(|v| !v.releasing).count();
+        assert!(heavy <= MAX_HEAVY, "{heavy} booms hold voices");
         let mut buf = vec![0.0f32; 2 * 1024];
-        // Let them ring for ~1.2 s.
-        for _ in 0..(1.2 * sr / 1024.0) as usize {
+        for _ in 0..(0.5 * sr / 1024.0) as usize {
             m.fill(&mut buf);
         }
-        // Still ringing (all slots taken), just quietly.
-        assert_eq!(m.voices.len(), MAX_VOICES, "tails should still be audible");
         let rifle = bank_index(SoundKind::Rifle, 0);
         m.start(rifle, 0.3, 0.0, 1.0);
         assert!(m.voices.iter().any(|v| v.sample == rifle && !v.releasing), "rifle shot was dropped");
+    }
 
+    /// Echo tails that have died down give their slot to a fresh shot.
+    #[test]
+    fn decayed_tails_make_room() {
+        let sr = 48_000.0;
+        let (_tx, rx) = mpsc::channel();
+        let mut m = Mixer::new(build_bank(sr), rx, 2, sr);
+        m.master_target = 1.0;
+        let rifle = bank_index(SoundKind::Rifle, 0);
+        for _ in 0..MAX_VOICES {
+            m.start(rifle, 0.9, 0.0, 1.0);
+        }
+        let mut buf = vec![0.0f32; 2 * 1024];
+        for _ in 0..(0.6 * sr / 1024.0) as usize {
+            m.fill(&mut buf);
+        }
+        let full = m.voices.len() == MAX_VOICES;
+        m.start(rifle, 0.3, 0.0, 1.0);
+        let fresh = m.voices.iter().any(|v| v.pos < 1.0 && !v.releasing);
+        assert!(!full || fresh, "a fresh shot should replace a faded tail");
     }
 }
