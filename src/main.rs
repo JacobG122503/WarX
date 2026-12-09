@@ -11,7 +11,10 @@ use game::{Game, Phase, PlaceMode, Tool};
 use glam::Vec2;
 use sim::{Kind, Tile};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
+
+/// Frame-rate cap (vsync also applies, so slower displays run at their own rate).
+const MAX_FPS: f64 = 120.0;
 use winit::application::ApplicationHandler;
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
@@ -129,6 +132,7 @@ impl App {
         let dt = (now - self.last_frame).as_secs_f32();
         self.last_frame = now;
 
+        game.note_frame(dt);
         game.update(dt);
         if let Some(a) = &mut self.audio {
             let time_scale = if game.phase == Phase::Running { game.speed } else { 1.0 };
@@ -371,9 +375,16 @@ impl ApplicationHandler for App {
         }
     }
 
-    fn about_to_wait(&mut self, _el: &ActiveEventLoop) {
-        if let Some(w) = &self.window {
-            w.request_redraw();
+    fn about_to_wait(&mut self, el: &ActiveEventLoop) {
+        let next = self.last_frame + Duration::from_secs_f64(1.0 / MAX_FPS);
+        if Instant::now() >= next {
+            el.set_control_flow(ControlFlow::Poll);
+            if let Some(w) = &self.window {
+                w.request_redraw();
+            }
+        } else {
+            // Sleep until the next frame is due instead of spinning.
+            el.set_control_flow(ControlFlow::WaitUntil(next));
         }
     }
 }

@@ -72,6 +72,9 @@ pub struct Game {
     pub time: f32,
     pub initial_teams: u32,
     pub winner: Option<Option<u8>>,
+    /// False after the win banner is dismissed by editing, until two teams are
+    /// on the field again (so it doesn't pop straight back up).
+    winner_armed: bool,
     pub toast: Option<(String, f32)>,
     /// Frames left during which the camera re-fits the map (panel sizes settle
     /// over egui's first few frames).
@@ -81,6 +84,8 @@ pub struct Game {
     /// Startup view: whole map (true) or zoomed in on the middle (false).
     pub start_fit_whole_map: bool,
     pub muted: bool,
+    /// Smoothed frames per second, for the top-bar counter.
+    pub fps: f32,
     /// Shift held: keep the tool selected after placing.
     pub keep_tool: bool,
     /// Panning with the left button (no tool selected).
@@ -129,12 +134,14 @@ impl Game {
             time: 0.0,
             initial_teams: 0,
             winner: None,
+            winner_armed: true,
             toast: None,
             fit_frames: 4,
             show_left: true,
             show_right: true,
             start_fit_whole_map: false,
             muted: false,
+            fps: 0.0,
             keep_tool: false,
             left_panning: false,
             preset_name: String::new(),
@@ -146,6 +153,14 @@ impl Game {
             edit_start: None,
             edit_rev: 0,
             rng: fastrand::Rng::new(),
+        }
+    }
+
+    /// Track the frame rate (exponential average over roughly half a second).
+    pub fn note_frame(&mut self, dt: f32) {
+        if dt > 0.0 && dt < 1.0 {
+            let inst = 1.0 / dt;
+            self.fps = if self.fps == 0.0 { inst } else { self.fps + (inst - self.fps) * (dt * 2.0).min(1.0) };
         }
     }
 
@@ -364,6 +379,11 @@ impl Game {
             return;
         }
         self.drag = Some(Drag { start: p, last: p });
+        if self.winner.is_some() {
+            // Editing after a win: put the banner away until the next result.
+            self.winner = None;
+            self.winner_armed = false;
+        }
         if self.phase == Phase::Setup {
             // Remember the layout; dropped again on release if nothing changed.
             self.push_undo(self.world.snapshot());
@@ -546,7 +566,10 @@ impl Game {
                     self.world.step(frame_dt);
                 }
             }
-            if self.winner.is_none() && self.initial_teams >= 2 && self.world.present.count_ones() <= 1 {
+            if self.world.present.count_ones() >= 2 {
+                self.winner_armed = true;
+            }
+            if self.winner.is_none() && self.winner_armed && self.initial_teams >= 2 && self.world.present.count_ones() <= 1 {
                 let w = if self.world.present == 0 { None } else { Some(self.world.present.trailing_zeros() as u8) };
                 self.winner = Some(w);
             }

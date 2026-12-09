@@ -557,7 +557,10 @@ fn top_bar(ctx: &egui::Context, game: &mut Game) {
                         game.show_right = !game.show_right;
                     }
                     ui.add_space(14.0);
-                    if speaker_button(ui, game.muted).on_hover_text("Mute / unmute (M)").clicked() {
+                    let speaker = speaker_button(ui, game.muted).on_hover_text("Mute / unmute (M)");
+                    ui.add_space(6.0);
+                    ui.label(RichText::new(format!("{} FPS", game.fps.round() as i32)).size(13.0).family(semi()).color(TEXT_DIM));
+                    if speaker.clicked() {
                         game.muted = !game.muted;
                     }
                 });
