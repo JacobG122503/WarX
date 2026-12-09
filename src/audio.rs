@@ -38,6 +38,8 @@ pub struct Audio {
     rng: fastrand::Rng,
     last_master: f32,
     shots_per_sec: f32,
+    /// Playback-rate multiplier from the game speed (set each update).
+    speed_rate: f32,
     light_tokens: f32,
     distant_tokens: f32,
     /// Rate-limit buckets for the big sounds, indexed by SoundKind.
@@ -547,6 +549,7 @@ impl Audio {
             rng: fastrand::Rng::new(),
             last_master: -1.0,
             shots_per_sec: 0.0,
+            speed_rate: 1.0,
             light_tokens: 0.0,
             distant_tokens: 0.0,
             heavy_tokens: [1.0; KINDS],
@@ -555,7 +558,14 @@ impl Audio {
     }
 
     /// Feed this frame's sim sound events. `volume` is 0 (muted) ..= 1.
-    pub fn update(&mut self, events: &[SoundEvent], cam: &Camera, volume: f32, dt: f32) {
+    /// `time_scale` is the battle speed (0.25 .. 4): sounds play faster and
+    /// higher when sped up, slower and deeper in slow motion, and more of them
+    /// get through. Scaled less than the true speed so 4x doesn't turn shrill.
+    pub fn update(&mut self, events: &[SoundEvent], cam: &Camera, volume: f32, dt: f32, time_scale: f32) {
+        let time_scale = time_scale.clamp(0.1, 8.0);
+        self.speed_rate = time_scale.powf(0.6);
+        // Density of individual shots follows the same curve.
+        let sdt = dt * self.speed_rate;
         if (volume - self.last_master).abs() > 1e-4 {
             self.last_master = volume;
             let _ = self.tx.send(Msg::Master(volume * 1.2));
@@ -574,10 +584,10 @@ impl Audio {
         for (k, t) in self.heavy_tokens.iter_mut().enumerate() {
             let kind = kind_of(k);
             if let Some(r) = heavy_rate(kind) {
-                *t = (*t + r * dt).min(2.0);
+                *t = (*t + r * sdt).min(2.0);
             }
         }
-        self.light_tokens = (self.light_tokens + LIGHT_RATE * dt).min(2.0);
+        self.light_tokens = (self.light_tokens + LIGHT_RATE * sdt).min(2.0);
 
         let mut count = 0usize;
         self.scratch.clear();
@@ -597,7 +607,8 @@ impl Audio {
             }
         }
         if dt > 0.0 {
-            let inst = count as f32 / dt;
+            // Shots per second of battle time, so speeding up doesn't read as a bigger battle.
+            let inst = count as f32 / (dt * time_scale);
             self.shots_per_sec += (inst - self.shots_per_sec) * (dt * 2.0).min(1.0);
         }
         let intensity = ((1.0 + self.shots_per_sec / 20.0).ln() / (1.0 + 5000.0 / 20.0f32).ln()).clamp(0.0, 1.0);
@@ -619,13 +630,13 @@ impl Audio {
 
         // Distant gunfire bed: the rest of the battle, muffled and spread out.
         if intensity > 0.0 {
-            self.distant_tokens = (self.distant_tokens + DISTANT_RATE * intensity * dt).min(2.0);
+            self.distant_tokens = (self.distant_tokens + DISTANT_RATE * intensity * sdt).min(2.0);
             while self.distant_tokens >= 1.0 {
                 self.distant_tokens -= 1.0;
                 let sample = DISTANT_BASE + self.rng.usize(..DISTANT_VARIANTS);
                 let gain = (0.10 + 0.12 * self.rng.f32()) * (0.4 + 0.6 * intensity);
                 let pan = self.rng.f32() * 1.6 - 0.8;
-                let rate = 0.85 + self.rng.f32() * 0.25;
+                let rate = (0.85 + self.rng.f32() * 0.25) * self.speed_rate;
                 let _ = self.tx.send(Msg::Play { sample, gain, pan, rate });
             }
         } else {
@@ -644,7 +655,7 @@ impl Audio {
         let za = if heavy_rate(e.kind).is_some() { zoom_att.sqrt() } else { zoom_att };
         let gain = base_gain(e.kind) * za * edge * dist_att;
         let variant = self.rng.usize(..VARIANTS);
-        let rate = 0.93 + self.rng.f32() * 0.14;
+        let rate = (0.93 + self.rng.f32() * 0.14) * self.speed_rate;
         let _ = self.tx.send(Msg::Play { sample: bank_index(e.kind, variant), gain, pan, rate });
     }
 }
