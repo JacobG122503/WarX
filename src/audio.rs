@@ -15,11 +15,15 @@ use std::f32::consts::{PI, TAU};
 use std::sync::mpsc;
 
 const VARIANTS: usize = 3;
-const KINDS: usize = 9;
+const KINDS: usize = 13;
 /// Bank slots after the per-kind sounds: muffled far-away rifle shots.
 const DISTANT_BASE: usize = KINDS * VARIANTS;
 const DISTANT_VARIANTS: usize = 4;
-const MAX_VOICES: usize = 36;
+const MAX_VOICES: usize = 48;
+/// Samples per block of the loudness envelope used for voice stealing.
+const ENV_BLOCK: usize = 256;
+/// Voices whose remaining peak level falls below this are retired early.
+const SILENT: f32 = 0.0008;
 
 /// Close-up light weapon shots (rifle, LMG, pistol, sword) started per second.
 const LIGHT_RATE: f32 = 14.0;
@@ -60,6 +64,8 @@ struct Voice {
 
 struct Mixer {
     bank: Vec<Vec<f32>>,
+    /// Per sample, per ENV_BLOCK: the loudest it will still get from here on.
+    tails: Vec<Vec<f32>>,
     voices: Vec<Voice>,
     rx: mpsc::Receiver<Msg>,
     channels: usize,
@@ -75,7 +81,47 @@ struct Mixer {
     sr: f32,
 }
 
+/// For each block, the peak level of everything from that block to the end
+/// (non-increasing). Tells how loud a voice still is, not how loud it started.
+fn tail_envelope(s: &[f32]) -> Vec<f32> {
+    let mut env: Vec<f32> = s.chunks(ENV_BLOCK).map(|c| c.iter().fold(0.0f32, |m, x| m.max(x.abs()))).collect();
+    for i in (0..env.len().saturating_sub(1)).rev() {
+        env[i] = env[i].max(env[i + 1]);
+    }
+    env
+}
+
 impl Mixer {
+    fn new(bank: Vec<Vec<f32>>, rx: mpsc::Receiver<Msg>, channels: usize, sr: f32) -> Self {
+        let tails = bank.iter().map(|s| tail_envelope(s)).collect();
+        Mixer {
+            bank,
+            tails,
+            voices: Vec::with_capacity(MAX_VOICES + 16),
+            rx,
+            channels,
+            master: 0.0,
+            master_target: 0.0,
+            amb: 0.0,
+            amb_target: 0.0,
+            rumble: 0.0,
+            rumble_lp: 0.0,
+            lim_env: 0.0,
+            // Short release: loud hits duck the mix only briefly instead of pumping.
+            lim_release: (-1.0 / (0.08 * sr)).exp(),
+            rng: 0x9E3779B9,
+            sr,
+        }
+    }
+
+    /// How loud a voice is from now on (peak, both channels).
+    #[inline]
+    fn level(tails: &[Vec<f32>], v: &Voice) -> f32 {
+        let t = &tails[v.sample];
+        let b = (v.pos as usize / ENV_BLOCK).min(t.len().saturating_sub(1));
+        t.get(b).copied().unwrap_or(0.0) * (v.gl + v.gr) * v.fade
+    }
+
     #[inline]
     fn rand(&mut self) -> f32 {
         self.rng ^= self.rng << 13;
@@ -88,22 +134,27 @@ impl Mixer {
         if sample >= self.bank.len() || !gain.is_finite() || !pan.is_finite() || !(rate > 0.0 && rate.is_finite()) {
             return;
         }
+        let a = (pan.clamp(-1.0, 1.0) + 1.0) * std::f32::consts::FRAC_PI_4;
+        let voice = Voice { sample, pos: 0.0, rate, gl: a.cos() * gain, gr: a.sin() * gain, fade: 1.0, releasing: false };
         let active = self.voices.iter().filter(|v| !v.releasing).count();
         if active >= MAX_VOICES {
-            // Steal the quietest voice if the new one is louder, with a short
-            // fade so the cut doesn't click.
+            // Steal whichever voice is quietest *from here on* (a fading echo
+            // tail, not a fresh shot), if the new sound is louder. A short
+            // fade keeps the cut from clicking.
+            let tails = &self.tails;
+            let new_level = Self::level(tails, &voice);
             let quietest = self
                 .voices
                 .iter_mut()
                 .filter(|v| !v.releasing)
-                .min_by(|a, b| (a.gl + a.gr).total_cmp(&(b.gl + b.gr)));
+                .map(|v| (Self::level(tails, v), v))
+                .min_by(|a, b| a.0.total_cmp(&b.0));
             match quietest {
-                Some(v) if v.gl + v.gr < gain * 1.4 => v.releasing = true,
+                Some((l, v)) if l < new_level => v.releasing = true,
                 _ => return,
             }
         }
-        let a = (pan.clamp(-1.0, 1.0) + 1.0) * std::f32::consts::FRAC_PI_4;
-        self.voices.push(Voice { sample, pos: 0.0, rate, gl: a.cos() * gain, gr: a.sin() * gain, fade: 1.0, releasing: false });
+        self.voices.push(voice);
     }
 
     fn fill(&mut self, out: &mut [f32]) {
@@ -180,7 +231,10 @@ impl Mixer {
             }
         }
         let bank = &self.bank;
-        self.voices.retain(|v| (v.pos as usize) + 1 < bank[v.sample].len() && v.fade > 0.0);
+        let tails = &self.tails;
+        // Drop finished voices and ones whose remaining tail is inaudible, so
+        // near-silent echoes don't hold slots that real shots need.
+        self.voices.retain(|v| (v.pos as usize) + 1 < bank[v.sample].len() && v.fade > 0.0 && Self::level(tails, v) > SILENT);
     }
 }
 
@@ -297,11 +351,12 @@ fn muffle(src: &[f32], sr: f32, cutoff: f32, extra: f32) -> Vec<f32> {
 
 /// Sword: a fast whoosh, then a heavy, dull impact (blade on armor/shield)
 /// with a short damped metallic edge rather than a ringing bell tone.
-fn synth_sword(sr: f32, seed: u32) -> Vec<f32> {
-    let n = (0.42 * sr) as usize;
+/// `size` 1 = a sword; bigger = a heavier blade: deeper, slower swing, longer ring.
+fn synth_sword(sr: f32, seed: u32, size: f32) -> Vec<f32> {
+    let n = (0.42 * size * sr) as usize;
     let mut rng = Rng(seed.wrapping_mul(2246822519).max(1));
-    let pitch = 1.0 + rng.next() * 0.12;
-    let swing = 0.11 + rng.next().abs() * 0.03;
+    let pitch = (1.0 + rng.next() * 0.12) / size;
+    let swing = (0.11 + rng.next().abs() * 0.03) * size.sqrt();
     let mut out = vec![0.0f32; n];
     // State-variable band-pass for the whoosh.
     let (mut lo, mut bp) = (0.0f32, 0.0f32);
@@ -341,6 +396,59 @@ fn synth_sword(sr: f32, seed: u32) -> Vec<f32> {
             s += hit * (ti / 0.0006).min(1.0);
         }
         *o = s;
+    }
+    finish(out, sr)
+}
+
+/// Super-speed punch: a tiny sonic crack, a slap, and a meaty low thump.
+/// `size` 1 = a punch; bigger = a heavier body hitting the ground.
+fn synth_punch(sr: f32, seed: u32, size: f32) -> Vec<f32> {
+    let n = (0.3 * size * sr) as usize;
+    let mut rng = Rng(seed.wrapping_mul(2654435761).max(1));
+    let pitch = (1.0 + rng.next() * 0.15) / size;
+    let a = lp_coef(1800.0 * pitch, sr);
+    let (mut lp, mut ph) = (0.0f32, 0.0f32);
+    let mut out = vec![0.0f32; n];
+    for (i, o) in out.iter_mut().enumerate() {
+        let t = i as f32 / sr;
+        let nz = rng.next();
+        let crack = nz * (-t / 0.0025).exp() * 0.9;
+        lp += a * (nz - lp);
+        let slap = lp * 2.0 * (-t / (0.02 * size)).exp();
+        let f = 95.0 * pitch * (1.0 + 1.5 * (-t / 0.01).exp());
+        ph += f / sr;
+        let thump = (ph * TAU).sin() * (-t / (0.06 * size)).exp() * 1.1;
+        *o = crack + slap + thump;
+    }
+    finish(out, sr)
+}
+
+/// Thrown lightning: a sharp crack, an electric crackle, and rolling thunder.
+fn synth_zap(sr: f32, seed: u32) -> Vec<f32> {
+    let n = (1.6 * sr) as usize;
+    let mut rng = Rng(seed.wrapping_mul(2246822519).max(1));
+    let pitch = 1.0 + rng.next() * 0.1;
+    let (a_th, a_th2) = (lp_coef(200.0 * pitch, sr), lp_coef(110.0 * pitch, sr));
+    let a_hp = lp_coef(2500.0, sr);
+    let (mut th, mut th2, mut hp_lp, mut gate) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+    let mut out = vec![0.0f32; n];
+    for (i, o) in out.iter_mut().enumerate() {
+        let t = i as f32 / sr;
+        let nz = rng.next();
+        let crack = nz * (-t / 0.006).exp() * 1.3;
+        // Crackle: high-passed noise chopped by random sparks.
+        if rng.next() > 0.995 {
+            gate = 1.0;
+        }
+        gate *= 0.9985;
+        hp_lp += a_hp * (nz - hp_lp);
+        let buzz_env = (-t / 0.25).exp();
+        let buzz = ((t * 110.0 * pitch * TAU).sin().signum() * 0.15 + (nz - hp_lp) * gate) * buzz_env * 0.8;
+        th += a_th * (nz - th);
+        th2 += a_th2 * (th - th2);
+        let roll = 1.0 + 0.5 * (t * 7.0 * pitch).sin();
+        let thunder = th2 * 9.0 * (t / 0.04).min(1.0) * (-t / 0.5).exp() * roll;
+        *o = crack + buzz + thunder;
     }
     finish(out, sr)
 }
@@ -425,6 +533,10 @@ fn base_gain(kind: SoundKind) -> f32 {
         SoundKind::Explosion => 0.9,
         SoundKind::Rocket => 0.7,
         SoundKind::Mortar => 0.75,
+        SoundKind::Punch => 0.34,
+        SoundKind::Zap => 0.8,
+        SoundKind::Cleave => 0.5,
+        SoundKind::Slam => 0.75,
     }
 }
 
@@ -436,6 +548,8 @@ fn heavy_rate(kind: SoundKind) -> Option<f32> {
         SoundKind::Explosion => Some(5.0),
         SoundKind::Rocket => Some(4.0),
         SoundKind::Mortar => Some(4.0),
+        SoundKind::Zap => Some(3.0),
+        SoundKind::Slam => Some(4.0),
         _ => None,
     }
 }
@@ -444,6 +558,8 @@ fn heavy_rate(kind: SoundKind) -> Option<f32> {
 fn weight(kind: SoundKind) -> f32 {
     match kind {
         SoundKind::Clash => 1.4,
+        SoundKind::Punch => 1.4,
+        SoundKind::Cleave => 1.4,
         SoundKind::Pistol => 0.5,
         _ => 1.0,
     }
@@ -487,11 +603,15 @@ fn build_bank(sr: f32) -> Vec<Vec<f32>> {
                 1 => synth_gun(sr, seed, &sniper),
                 2 => synth_gun(sr, seed, &lmg),
                 3 => synth_gun(sr, seed, &pistol),
-                4 => synth_sword(sr, seed),
+                4 => synth_sword(sr, seed, 1.0),
                 5 => synth_gun(sr, seed, &cannon),
                 6 => synth_explosion(sr, seed),
                 7 => synth_rocket(sr, seed),
-                _ => synth_gun(sr, seed, &mortar),
+                8 => synth_gun(sr, seed, &mortar),
+                9 => synth_punch(sr, seed, 1.0),
+                10 => synth_zap(sr, seed),
+                11 => synth_sword(sr, seed, 1.7),
+                _ => synth_punch(sr, seed, 2.6),
             });
         }
     }
@@ -518,22 +638,7 @@ impl Audio {
         let config: cpal::StreamConfig = supported.into();
         let sr = config.sample_rate.0 as f32;
         let (tx, rx) = mpsc::channel();
-        let mut mixer = Mixer {
-            bank: build_bank(sr),
-            voices: Vec::with_capacity(MAX_VOICES + 16),
-            rx,
-            channels: config.channels as usize,
-            master: 0.0,
-            master_target: 0.0,
-            amb: 0.0,
-            amb_target: 0.0,
-            rumble: 0.0,
-            rumble_lp: 0.0,
-            lim_env: 0.0,
-            lim_release: (-1.0 / (0.25 * sr)).exp(),
-            rng: 0x9E3779B9,
-            sr,
-        };
+        let mut mixer = Mixer::new(build_bank(sr), rx, config.channels as usize, sr);
         let stream = device
             .build_output_stream(
                 &config,
@@ -670,7 +775,11 @@ fn kind_of(k: usize) -> SoundKind {
         5 => SoundKind::Cannon,
         6 => SoundKind::Explosion,
         7 => SoundKind::Rocket,
-        _ => SoundKind::Mortar,
+        8 => SoundKind::Mortar,
+        9 => SoundKind::Punch,
+        10 => SoundKind::Zap,
+        11 => SoundKind::Cleave,
+        _ => SoundKind::Slam,
     }
 }
 
@@ -678,7 +787,7 @@ fn kind_of(k: usize) -> SoundKind {
 pub fn export_bank(dir: &std::path::Path) -> std::io::Result<()> {
     let sr = 48_000.0;
     let bank = build_bank(sr);
-    let names = ["rifle", "sniper", "lmg", "pistol", "sword", "cannon", "explosion", "rocket", "mortar"];
+    let names = ["rifle", "sniper", "lmg", "pistol", "sword", "cannon", "explosion", "rocket", "mortar", "punch", "zap", "cleave", "slam"];
     std::fs::create_dir_all(dir)?;
     for (i, s) in bank.iter().enumerate() {
         let name = if i < DISTANT_BASE {
@@ -721,5 +830,30 @@ mod tests {
                 assert!(bad.is_none(), "sr {sr}: sample {i} has a non-finite value at {:?}", bad);
             }
         }
+    }
+
+    /// A battle full of booms used to fill every voice with long, near-silent
+    /// echo tails that still "counted" at full volume, so new shots were dropped.
+    #[test]
+    fn decayed_tails_do_not_block_new_shots() {
+        let sr = 48_000.0;
+        let (_tx, rx) = mpsc::channel();
+        let mut m = Mixer::new(build_bank(sr), rx, 2, sr);
+        m.master_target = 1.0;
+        let boom = bank_index(SoundKind::Explosion, 0);
+        for _ in 0..MAX_VOICES {
+            m.start(boom, 0.9, 0.0, 1.0);
+        }
+        let mut buf = vec![0.0f32; 2 * 1024];
+        // Let them ring for ~1.2 s.
+        for _ in 0..(1.2 * sr / 1024.0) as usize {
+            m.fill(&mut buf);
+        }
+        // Still ringing (all slots taken), just quietly.
+        assert_eq!(m.voices.len(), MAX_VOICES, "tails should still be audible");
+        let rifle = bank_index(SoundKind::Rifle, 0);
+        m.start(rifle, 0.3, 0.0, 1.0);
+        assert!(m.voices.iter().any(|v| v.sample == rifle && !v.releasing), "rifle shot was dropped");
+
     }
 }

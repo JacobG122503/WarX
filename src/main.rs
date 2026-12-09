@@ -35,13 +35,14 @@ struct App {
     game: Option<Game>,
     audio: Option<audio::Audio>,
     last_frame: Instant,
+    mods: winit::keyboard::ModifiersState,
 }
 
 impl App {
     fn new() -> Self {
         let egui_ctx = egui::Context::default();
         ui::setup_style(&egui_ctx);
-        Self { window: None, gfx: None, egui_ctx, egui_state: None, game: None, audio: None, last_frame: Instant::now() }
+        Self { window: None, gfx: None, egui_ctx, egui_state: None, game: None, audio: None, last_frame: Instant::now(), mods: Default::default() }
     }
 
     fn init(&mut self, el: &ActiveEventLoop) {
@@ -206,7 +207,19 @@ impl App {
     }
 
     fn key(&mut self, code: KeyCode, pressed: bool) {
+        let mods = self.mods;
         let Some(game) = &mut self.game else { return };
+        // Cmd/Ctrl+Z undo, Shift+Cmd/Ctrl+Z or Ctrl+Y redo.
+        let cmd = mods.super_key() || mods.control_key();
+        if cmd && pressed {
+            match code {
+                KeyCode::KeyZ if mods.shift_key() => game.redo(),
+                KeyCode::KeyZ => game.undo(),
+                KeyCode::KeyY => game.redo(),
+                _ => {}
+            }
+            return;
+        }
         match code {
             KeyCode::KeyW | KeyCode::ArrowUp => game.pan_keys.up = pressed,
             KeyCode::KeyS | KeyCode::ArrowDown => game.pan_keys.down = pressed,
@@ -247,6 +260,7 @@ impl App {
             KeyCode::KeyC => game.select(Tool::Defense(Tile::Sandbag)),
             KeyCode::KeyV => game.select(Tool::Defense(Tile::Wire)),
             KeyCode::KeyX => game.select(Tool::Erase),
+            KeyCode::KeyT => game.select(Tool::Convert),
             KeyCode::Escape => game.select(Tool::None),
             KeyCode::KeyQ => game.place_mode = PlaceMode::Formation,
             KeyCode::KeyE => game.place_mode = PlaceMode::Brush,
@@ -328,6 +342,7 @@ impl ApplicationHandler for App {
                 }
             }
             WindowEvent::ModifiersChanged(m) => {
+                self.mods = m.state();
                 if let Some(g) = &mut self.game {
                     g.keep_tool = m.state().shift_key();
                 }
@@ -445,6 +460,8 @@ fn screenshot(args: &[String]) {
         "tanks" => scenarios::tank_test(&mut game.world),
         "newtroops" => scenarios::new_troops_test(&mut game.world),
         "antitank" => scenarios::antitank_test(&mut game.world),
+        "flash" => scenarios::flash_test(&mut game.world),
+        "heroes" => scenarios::heroes_test(&mut game.world),
         _ => game.load_demo(),
     }
     game.toast = None;

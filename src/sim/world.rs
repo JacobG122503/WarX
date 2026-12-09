@@ -17,6 +17,8 @@ pub const F_ENGAGED: u8 = 8;
 pub const F_ERASED: u8 = 16;
 /// Ranged unit dug in behind sandbags: holds position instead of advancing.
 pub const F_HOLD: u8 = 32;
+/// Airborne (Reaper grav-boot leap); also drawn by the renderer.
+pub const F_AIR: u8 = 64;
 
 /// A unit stops holding cover after this long without seeing an enemy, so two
 /// dug-in armies don't wait forever.
@@ -46,6 +48,8 @@ pub struct Unit {
     /// Engineer job (TASK_*), and the wall cell it concerns.
     pub task: u8,
     pub task_cell: u32,
+    /// Special-move cooldown (Flash: lightning / infinite mass punch).
+    pub special: f32,
 }
 
 pub const TASK_NONE: u8 = 0;
@@ -53,6 +57,8 @@ pub const TASK_REPAIR_UNIT: u8 = 1;
 pub const TASK_REPAIR_CELL: u8 = 2;
 pub const TASK_BUILD_SANDBAG: u8 = 3;
 pub const TASK_BUILD_WALL: u8 = 4;
+/// Reaper mid-leap toward `target`.
+pub const TASK_LEAP: u8 = 5;
 
 impl Unit {
     #[inline]
@@ -74,6 +80,9 @@ pub fn muzzle_offset(kind: Kind) -> (f32, f32) {
         Kind::Engineer => (1.1, 0.28),
         Kind::MgNest => (1.3, 0.0),
         Kind::MortarNest => (0.6, 0.0),
+        Kind::Flash => (0.9, 0.3),
+        Kind::Reaper => (2.0, 0.6),
+        Kind::Shardbearer => (2.0, 0.5),
     }
 }
 
@@ -89,6 +98,14 @@ pub enum SoundKind {
     Explosion = 6,
     Rocket = 7,
     Mortar = 8,
+    /// Super-speed punch.
+    Punch = 9,
+    /// Thrown lightning.
+    Zap = 10,
+    /// Greatsword swing.
+    Cleave = 11,
+    /// Heavy landing.
+    Slam = 12,
 }
 
 /// Something audible happened at `pos` (drained by the audio system each frame).
@@ -108,12 +125,74 @@ enum Ev {
     Repair { target: u32, amount: f32 },
     RepairCell { cell: u32, amount: f32 },
     Build { cell: u32, tile: u8 },
+    /// Flash strike; `mass` = infinite mass punch.
+    Punch { shooter: u32, target: u32, mass: bool },
+    Lightning { shooter: u32, target: u32 },
+    /// Speedster lightning trail from a step of movement.
+    Streak { from: Vec2, to: Vec2, team: u8 },
+    /// Reaper landing from a leap.
+    Slam { pos: Vec2, team: u8 },
+}
+
+/// Reaper grav-boot leap tuning.
+const LEAP_MIN: f32 = 10.0;
+const LEAP_MAX: f32 = 70.0;
+const LEAP_SPEED: f32 = 55.0;
+const LEAP_COOLDOWN: f32 = 6.0;
+const SLAM_RADIUS: f32 = 3.0;
+const SLAM_DMG: f32 = 90.0;
+
+/// What kind of blow a hit is; decides what can evade it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Hit {
+    /// Bullets, shells, shrapnel.
+    Ranged,
+    /// Blades and fists.
+    Melee,
+    /// A speedster's attack: nothing outruns it.
+    Speedster,
+}
+
+/// Reaper's pulse shield turns most bullets and shrapnel, but not blades.
+const PULSE_SHIELD: f32 = 0.7;
+
+/// Flash tuning (see think_flash).
+/// He sees bullets in slow motion; by the time one arrives he is somewhere else.
+const FLASH_DODGE: f32 = 0.995;
+const LIGHTNING_MIN: f32 = 25.0;
+const LIGHTNING_RANGE: f32 = 120.0;
+const LIGHTNING_DMG: f32 = 260.0;
+const LIGHTNING_SPLASH: f32 = 4.0;
+const LIGHTNING_COOLDOWN: f32 = 6.0;
+const IMP_DMG: f32 = 3000.0;
+const IMP_COOLDOWN: f32 = 8.0;
+/// Extra enemies within FLURRY_REACH m hit by each punch.
+const FLURRY_EXTRA: usize = 2;
+const FLURRY_REACH: f32 = 2.2;
+
+/// A team's color, darkened, for blood.
+fn blood(team: u8, k: f32, a: f32) -> [f32; 4] {
+    let c = TEAM_COLORS[team as usize];
+    [c[0] * k, c[1] * k, c[2] * k, a]
+}
+
+/// A team's color pushed bright for HDR lightning (speedsters each have their own).
+fn team_lightning(team: u8) -> [f32; 3] {
+    let c = TEAM_COLORS[team as usize];
+    [c[0] * 4.0 + 0.6, c[1] * 4.0 + 0.6, c[2] * 4.0 + 0.6]
 }
 
 #[derive(Clone)]
 pub struct Snapshot {
     units: Vec<Unit>,
     walls: Walls,
+}
+
+impl Snapshot {
+    /// Rough memory footprint (for capping undo history).
+    pub fn approx_bytes(&self) -> usize {
+        self.units.len() * std::mem::size_of::<Unit>() + self.walls.tile.len() * 5
+    }
 }
 
 pub struct World {
@@ -218,6 +297,7 @@ impl World {
             idle: 0.0,
             task: TASK_NONE,
             task_cell: 0,
+            special: 0.0,
         });
         true
     }
@@ -244,6 +324,28 @@ impl World {
         if any {
             self.compact();
         }
+    }
+
+    /// Move every unit inside the box to `team`. Returns how many changed.
+    pub fn convert_rect(&mut self, a: Vec2, b: Vec2, team: u8) -> usize {
+        let mn = a.min(b);
+        let mx = a.max(b);
+        let mut n = 0;
+        for u in &mut self.units {
+            if u.team != team && u.pos.x >= mn.x && u.pos.y >= mn.y && u.pos.x <= mx.x && u.pos.y <= mx.y {
+                u.team = team;
+                // Old target may now be a friend; old jobs may be for the old side.
+                u.target = NONE;
+                u.retarget = 0.0;
+                u.task = TASK_NONE;
+                u.flags &= !(F_HOLD | F_AIR);
+                n += 1;
+            }
+        }
+        if n > 0 {
+            self.recount();
+        }
+        n
     }
 
     pub fn clear_all(&mut self) {
@@ -364,6 +466,34 @@ impl World {
     fn apply(&mut self, e: Ev) {
         match e {
             Ev::Fire { shooter, target } => self.fire(shooter as usize, target as usize),
+            Ev::Punch { shooter, target, mass } => self.punch(shooter as usize, target as usize, mass),
+            Ev::Lightning { shooter, target } => self.lightning(shooter as usize, target as usize),
+            Ev::Slam { pos, team } => {
+                if self.sounds.len() < MAX_SOUND_EVENTS {
+                    self.sounds.push(SoundEvent { pos, kind: SoundKind::Slam });
+                }
+                self.blast(pos, SLAM_RADIUS, SLAM_DMG, team, 0.2, NONE, Hit::Ranged);
+            }
+            Ev::Streak { from, to, team } => {
+                if self.tracers.len() < MAX_TRACERS {
+                    self.tracers.push(Tracer {
+                        from,
+                        to,
+                        t: 0.0,
+                        dur: 0.14,
+                        target: NONE,
+                        dmg: 0.0,
+                        team,
+                        wall: NONE,
+                        width: 0.16,
+                        color: team_lightning(team),
+                        len: 0.0,
+                        splash: 0.0,
+                        pierce: 0.0,
+                        style: 3,
+                    });
+                }
+            }
             Ev::Heal { target, amount } => {
                 let r = self.rng.f32();
                 let u = &mut self.units[target as usize];
@@ -509,14 +639,21 @@ impl World {
                 Kind::MortarNest => SoundKind::Mortar,
                 Kind::MgNest => SoundKind::Lmg,
                 Kind::Engineer => SoundKind::Pistol,
+                Kind::Flash => SoundKind::Punch,
+                Kind::Reaper => SoundKind::Clash,
+                Kind::Shardbearer => SoundKind::Cleave,
             };
             self.sounds.push(SoundEvent { pos: su.pos, kind });
         }
 
+        if st.melee && su.kind.cleave() > 1 {
+            self.cleave(s, t, dir);
+            return;
+        }
         if st.melee {
             if self.rng.f32() < st.accuracy {
                 let dmg = st.damage * (1.0 - ts.armor * 0.5) * rr(&mut self.rng, 0.8, 1.2);
-                self.damage_unit(t, dmg, su.team, dir);
+                self.damage_unit(t, dmg, su.team, dir, Hit::Melee);
             }
             let contact = su.pos + dir * (st.radius + 0.25);
             for _ in 0..3 {
@@ -695,14 +832,229 @@ impl World {
         }
     }
 
-    fn damage_unit(&mut self, t: usize, dmg: f32, from_team: u8, dir: Vec2) {
+    /// A wide melee swing: the target plus the nearest other enemies in a
+    /// frontal arc within reach, up to the weapon's cleave count.
+    fn cleave(&mut self, s: usize, t: usize, fwd: Vec2) {
+        let su = self.units[s];
+        let st = su.kind.stats();
+        let reach = st.range + st.radius;
+        let mut hits: Vec<(usize, f32)> = vec![(t, 0.0)];
+        let (cx, cy) = Walls::cell_of(su.pos);
+        let r = (reach / CELL).ceil() as i32 + 1;
+        for yy in (cy - r)..=(cy + r) {
+            for xx in (cx - r)..=(cx + r) {
+                if !Walls::in_bounds(xx, yy) {
+                    continue;
+                }
+                for &j in self.cgrid.cell(yy as usize * NAV_W + xx as usize) {
+                    let j = j as usize;
+                    if j == t || j >= self.units.len() {
+                        continue;
+                    }
+                    let o = &self.units[j];
+                    if o.team == su.team || o.hp <= 0.0 {
+                        continue;
+                    }
+                    let dv = o.pos - su.pos;
+                    let d = dv.length();
+                    if d <= reach + o.kind.stats().radius && dv.dot(fwd) > d * 0.2 {
+                        hits.push((j, d));
+                    }
+                }
+            }
+        }
+        hits[1..].sort_by(|a, b| a.1.total_cmp(&b.1));
+        hits.truncate(su.kind.cleave());
+        let side = Vec2::new(-fwd.y, fwd.x);
+        for (j, _) in hits {
+            if self.rng.f32() >= st.accuracy {
+                continue;
+            }
+            let o = self.units[j];
+            let armor = o.kind.stats().armor * 0.5 * (1.0 - st.pierce);
+            let dmg = st.damage * (1.0 - armor) * rr(&mut self.rng, 0.85, 1.15);
+            let dir = (o.pos - su.pos).normalize_or_zero();
+            self.damage_unit(j, dmg, su.team, dir, Hit::Melee);
+            for _ in 0..2 {
+                self.fx.spawn(Particle {
+                    pos: o.pos - dir * o.kind.stats().radius,
+                    vel: side * rr(&mut self.rng, -3.0, 3.0) + dir * rr(&mut self.rng, 0.5, 2.0),
+                    life: 0.14,
+                    max_life: 0.14,
+                    size: 0.12,
+                    grow: 0.0,
+                    drag: 6.0,
+                    color: if su.kind == Kind::Shardbearer { [2.2, 2.8, 3.6, 1.0] } else { [2.6, 2.4, 2.2, 1.0] },
+                    kind: PKind::Spark,
+                });
+            }
+        }
+    }
+
+    /// A speedster's strike (applied after think so damage stays serial).
+    fn punch(&mut self, s: usize, t: usize, mass: bool) {
+        let su = self.units[s];
+        let tu = self.units[t];
+        if tu.hp <= 0.0 || su.hp <= 0.0 {
+            return;
+        }
+        let dir = (tu.pos - su.pos).normalize_or_zero();
+        if mass {
+            // Infinite mass punch: struck at near light speed, armor is irrelevant.
+            self.damage_unit(t, IMP_DMG, su.team, dir, Hit::Speedster);
+            self.blast_fx(tu.pos, 2.5);
+            if self.sounds.len() < MAX_SOUND_EVENTS {
+                self.sounds.push(SoundEvent { pos: tu.pos, kind: SoundKind::Explosion });
+            }
+        } else {
+            // A super-speed flurry: the target, plus whoever else is within
+            // arm's reach gets hit in the same instant.
+            let st = su.kind.stats();
+            let mut victims = vec![t];
+            let (cx, cy) = Walls::cell_of(su.pos);
+            'search: for yy in (cy - 1)..=(cy + 1) {
+                for xx in (cx - 1)..=(cx + 1) {
+                    if !Walls::in_bounds(xx, yy) {
+                        continue;
+                    }
+                    for &j in self.cgrid.cell(yy as usize * NAV_W + xx as usize) {
+                        let j = j as usize;
+                        let ok = j != t
+                            && j < self.units.len()
+                            && self.units[j].team != su.team
+                            && self.units[j].hp > 0.0
+                            && self.units[j].pos.distance_squared(su.pos) < FLURRY_REACH * FLURRY_REACH;
+                        if ok {
+                            victims.push(j);
+                            if victims.len() > FLURRY_EXTRA {
+                                break 'search;
+                            }
+                        }
+                    }
+                }
+            }
+            for j in victims {
+                let o = self.units[j];
+                let dmg = st.damage * (1.0 - o.kind.stats().armor) * rr(&mut self.rng, 0.85, 1.15);
+                self.damage_unit(j, dmg, su.team, (o.pos - su.pos).normalize_or_zero(), Hit::Speedster);
+            }
+        }
+        if self.sounds.len() < MAX_SOUND_EVENTS {
+            self.sounds.push(SoundEvent { pos: su.pos, kind: SoundKind::Punch });
+        }
+        let c = team_lightning(su.team);
+        let contact = su.pos + dir * (su.kind.stats().radius + 0.3);
+        for _ in 0..3 {
+            let side = Vec2::new(-dir.y, dir.x) * rr(&mut self.rng, -4.0, 4.0);
+            self.fx.spawn(Particle {
+                pos: contact,
+                vel: side + dir * rr(&mut self.rng, 1.0, 4.0),
+                life: 0.12,
+                max_life: 0.12,
+                size: 0.1,
+                grow: 0.0,
+                drag: 6.0,
+                color: [c[0], c[1], c[2], 1.0],
+                kind: PKind::Spark,
+            });
+        }
+    }
+
+    /// Speedster throws lightning: an instant bolt that blasts a small area.
+    fn lightning(&mut self, s: usize, t: usize) {
+        let su = self.units[s];
+        let tu = self.units[t];
+        if tu.hp <= 0.0 || su.hp <= 0.0 {
+            return;
+        }
+        let c = team_lightning(su.team);
+        if self.tracers.len() < MAX_TRACERS {
+            self.tracers.push(Tracer {
+                from: su.pos,
+                to: tu.pos,
+                t: 0.0,
+                dur: 0.25,
+                target: NONE,
+                dmg: 0.0,
+                team: su.team,
+                wall: NONE,
+                width: 0.32,
+                color: [c[0] * 1.3, c[1] * 1.3, c[2] * 1.3],
+                len: 0.0,
+                splash: 0.0,
+                pierce: 0.0,
+                style: 3,
+            });
+        }
+        if self.sounds.len() < MAX_SOUND_EVENTS {
+            self.sounds.push(SoundEvent { pos: tu.pos, kind: SoundKind::Zap });
+        }
+        self.fx.spawn(Particle {
+            pos: tu.pos,
+            vel: Vec2::ZERO,
+            life: 0.16,
+            max_life: 0.16,
+            size: 1.8,
+            grow: 1.5,
+            drag: 0.0,
+            color: [c[0], c[1], c[2], 1.0],
+            kind: PKind::Glow,
+        });
+        self.blast(tu.pos, LIGHTNING_SPLASH, LIGHTNING_DMG, su.team, 0.5, t as u32, Hit::Speedster);
+    }
+
+    fn damage_unit(&mut self, t: usize, dmg: f32, from_team: u8, dir: Vec2, hit: Hit) {
         let pos;
         let killed;
+        let team;
+        let victim = self.units[t].kind;
+        let evade = match (victim, hit) {
+            (Kind::Flash, Hit::Ranged | Hit::Melee) => FLASH_DODGE,
+            (Kind::Reaper, Hit::Ranged) => PULSE_SHIELD,
+            _ => 0.0,
+        };
+        if evade > 0.0 && self.rng.f32() < evade {
+            // Avoided. Now and then show it (every time would bury the unit in
+            // glow under heavy fire): a flicker where the speedster was, or a
+            // ripple across the pulse shield.
+            if self.rng.f32() > 0.04 {
+                return;
+            }
+            let u = &self.units[t];
+            if victim == Kind::Reaper {
+                self.fx.spawn(Particle {
+                    pos: u.pos,
+                    vel: Vec2::ZERO,
+                    life: 0.18,
+                    max_life: 0.18,
+                    size: 0.9,
+                    grow: 1.2,
+                    drag: 0.0,
+                    color: [0.5, 1.0, 2.2, 0.8],
+                    kind: PKind::Ring,
+                });
+                return;
+            }
+            let c = team_lightning(u.team);
+            self.fx.spawn(Particle {
+                pos: u.pos,
+                vel: Vec2::ZERO,
+                life: 0.06,
+                max_life: 0.06,
+                size: 0.5,
+                grow: 0.5,
+                drag: 0.0,
+                color: [c[0] * 0.25, c[1] * 0.25, c[2] * 0.25, 1.0],
+                kind: PKind::Glow,
+            });
+            return;
+        }
         {
             let u = &mut self.units[t];
             if u.hp <= 0.0 {
                 return;
             }
+            team = u.team;
             u.hp -= dmg;
             u.hit = 1.0;
             pos = u.pos;
@@ -722,7 +1074,7 @@ impl World {
                 size: rr(&mut self.rng, 0.1, 0.2),
                 grow: 0.0,
                 drag: 5.0,
-                color: [0.42, 0.02, 0.02, 0.9],
+                color: blood(team, 0.55, 0.9),
                 kind: PKind::Blood,
             });
         }
@@ -732,7 +1084,7 @@ impl World {
                 pos: pos + off,
                 size: rr(&mut self.rng, 0.4, 0.9),
                 rot: self.rng.f32() * 6.28,
-                color: [0.30, 0.015, 0.015, 0.75],
+                color: blood(team, 0.40, 0.75),
                 kind: 0,
                 seed: self.rng.f32(),
             });
@@ -762,12 +1114,14 @@ impl World {
             if trs[i].t >= trs[i].dur {
                 let tr = trs.swap_remove(i);
                 let dir = (tr.to - tr.from).normalize_or_zero();
-                if tr.splash > 0.0 {
+                if tr.style == 3 {
+                    // Lightning (speedster trail / thrown bolt): purely visual.
+                } else if tr.splash > 0.0 {
                     self.explode(tr.to, tr.splash, tr.dmg, tr.team, tr.pierce, tr.target);
                 } else if tr.target != NONE {
                     let t = tr.target as usize;
                     if t < self.units.len() && self.units[t].hp > 0.0 {
-                        self.damage_unit(t, tr.dmg, tr.team, dir);
+                        self.damage_unit(t, tr.dmg, tr.team, dir, Hit::Ranged);
                     }
                 } else if tr.wall != NONE {
                     self.apply(Ev::Wall { cell: tr.wall, dmg: tr.dmg, pos: tr.to });
@@ -821,6 +1175,12 @@ impl World {
         if self.sounds.len() < MAX_SOUND_EVENTS {
             self.sounds.push(SoundEvent { pos: at, kind: SoundKind::Explosion });
         }
+        self.blast(at, radius, dmg, team, pierce, direct, Hit::Ranged);
+    }
+
+    /// An explosion's damage and visuals without its sound.
+    #[allow(clippy::too_many_arguments)]
+    fn blast(&mut self, at: Vec2, radius: f32, dmg: f32, team: u8, pierce: f32, direct: u32, hit: Hit) {
         // Troops: the collision grid still indexes this tick's units.
         let r2 = radius * radius;
         let (cx, cy) = Walls::cell_of(at);
@@ -856,7 +1216,7 @@ impl World {
             }
         }
         for (j, d, dir) in hits {
-            self.damage_unit(j, d, team, dir);
+            self.damage_unit(j, d, team, dir, hit);
         }
         // Defenses near the blast.
         let wr = radius * 0.6;
@@ -986,7 +1346,7 @@ impl World {
                 pos: u.pos,
                 size: rr(&mut self.rng, 1.4, 2.4),
                 rot: self.rng.f32() * 6.28,
-                color: [0.28, 0.015, 0.015, 0.8],
+                color: blood(u.team, 0.38, 0.8),
                 kind: 0,
                 seed: self.rng.f32(),
             });
@@ -1020,6 +1380,10 @@ impl World {
         self.units.par_iter_mut().for_each(|u| {
             if u.target != NONE {
                 u.target = remap.get(u.target as usize).copied().unwrap_or(NONE);
+            }
+            // Medics keep the unit they shadow in task_cell (see medic_follow).
+            if u.kind == Kind::Medic && u.task_cell != NONE {
+                u.task_cell = remap.get(u.task_cell as usize).copied().unwrap_or(NONE);
             }
         });
         for tr in &mut self.tracers {
@@ -1213,6 +1577,170 @@ fn cell_center(c: usize) -> Vec2 {
     Vec2::new(((c % NAV_W) as f32 + 0.5) * CELL, ((c / NAV_W) as f32 + 0.5) * CELL)
 }
 
+/// Reaper grav-boot leap. Starts one when a target is 10-70 m out and the boots
+/// are charged; while airborne flies straight at the target over walls and
+/// troops, then lands with a shockwave. Returns true while it owns movement.
+fn reaper_leap(i: usize, c: &Ctx, n: &mut Unit, ev: &mut Vec<Ev>) -> bool {
+    let u = &c.units[i];
+    let s = u.kind.stats();
+    n.special -= c.dt;
+    let tgt = n.target;
+    let enemy = c.units.get(tgt as usize).filter(|t| tgt != NONE && t.team != u.team && t.hp > 0.0);
+    if n.task != TASK_LEAP {
+        let Some(tu) = enemy else { return false };
+        let d = tu.pos.distance(u.pos);
+        if n.special > 0.0 || !(LEAP_MIN..=LEAP_MAX).contains(&d) {
+            return false;
+        }
+        n.task = TASK_LEAP;
+        n.special = LEAP_COOLDOWN;
+        n.flags |= F_AIR;
+    }
+    // Airborne. Land on the target, or where we are if it died mid-flight.
+    let land = |n: &mut Unit, ev: &mut Vec<Ev>| {
+        n.task = TASK_NONE;
+        n.flags &= !F_AIR;
+        n.vel *= 0.2;
+        ev.push(Ev::Slam { pos: n.pos, team: u.team });
+    };
+    let Some(tu) = enemy else {
+        land(n, ev);
+        return true;
+    };
+    let delta = tu.pos - u.pos;
+    let d = delta.length().max(1e-4);
+    let dirv = delta / d;
+    n.dir = dirv;
+    let stop = s.range * 0.6 + s.radius + tu.kind.stats().radius;
+    let step = (LEAP_SPEED * c.dt).min((d - stop).max(0.0));
+    let lim = s.radius;
+    n.pos = (u.pos + dirv * step).clamp(Vec2::splat(lim), Vec2::splat(super::MAP_SIZE - lim));
+    n.vel = dirv * LEAP_SPEED;
+    if d - step <= stop + 0.05 {
+        land(n, ev);
+        n.cooldown = 0.0;
+    }
+    true
+}
+
+/// The speedster. Too fast for flow fields, collisions or walls: he runs
+/// straight at the nearest enemy (vibrating through walls), punches, and moves
+/// on the moment it drops. With a charge ready he throws lightning at targets
+/// 25-120 m out, or lands an infinite mass punch on a vehicle / emplacement.
+fn think_flash(i: usize, c: &Ctx, ev: &mut Vec<Ev>) -> Unit {
+    let u = &c.units[i];
+    let mut n = *u;
+    let s = u.kind.stats();
+    let dt = c.dt;
+    let enemies = c.present & !(1u8 << u.team);
+    n.cooldown -= dt;
+    n.special -= dt;
+    n.retarget -= dt;
+    n.flash = (n.flash - dt * 7.0).max(0.0);
+    n.hit = (n.hit - dt * 5.0).max(0.0);
+    n.flags &= !(F_ENGAGED | F_HEALING | F_BREACH | F_HOLD);
+    n.vel = Vec2::ZERO;
+    if n.hp > 0.0 {
+        n.hp = (n.hp + s.regen * dt).min(s.hp);
+    }
+
+    let mut tgt = n.target;
+    if tgt != NONE {
+        let ok = c.units.get(tgt as usize).is_some_and(|t| t.hp > 0.0 && t.team != u.team);
+        if !ok {
+            tgt = NONE;
+        }
+    }
+    // Next target the instant the last one drops; re-check for a closer one now and then.
+    if (tgt == NONE || n.retarget <= 0.0) && enemies != 0 {
+        n.retarget = 0.5;
+        let (j, _) = c.tgrid.nearest(c.units, u.pos, s.acquire, enemies, false, |_, _| true);
+        if j != NONE {
+            tgt = j;
+        }
+    }
+    n.target = tgt;
+
+    let lim = s.radius;
+    let clamp = |p: Vec2| p.clamp(Vec2::splat(lim), Vec2::splat(super::MAP_SIZE - lim));
+    let mut run = |n: &mut Unit, dirv: Vec2, dist: f32| {
+        let step = (s.speed * dt).min(dist);
+        if step > 0.0 {
+            let to = clamp(u.pos + dirv * step);
+            n.pos = to;
+            n.vel = dirv * (step / dt);
+            if step > 0.6 {
+                ev.push(Ev::Streak { from: u.pos, to, team: u.team });
+            }
+        }
+        step
+    };
+
+    if tgt == NONE {
+        // Nobody within reach: head for the nearest enemy army.
+        if let Some(cp) = nearest_enemy_army(c, enemies, u.pos) {
+            let delta = cp - u.pos;
+            let d = delta.length();
+            if d > 8.0 {
+                n.dir = delta / d;
+                run(&mut n, delta / d, d - 8.0);
+            }
+        }
+        return n;
+    }
+
+    let tu = &c.units[tgt as usize];
+    let delta = tu.pos - u.pos;
+    let d = delta.length().max(1e-4);
+    let dirv = delta / d;
+    n.dir = dirv;
+    if !tu.kind.is_machine() && n.special <= 0.0 && (LIGHTNING_MIN..=LIGHTNING_RANGE).contains(&d) {
+        ev.push(Ev::Lightning { shooter: i as u32, target: tgt });
+        n.special = LIGHTNING_COOLDOWN;
+        n.flash = 1.0;
+        return n;
+    }
+    let reach = s.range + s.radius + tu.kind.stats().radius;
+    let step = run(&mut n, dirv, (d - reach * 0.7).max(0.0));
+    if d - step <= reach && n.cooldown <= 0.0 {
+        let mass = tu.kind.is_machine() && n.special <= 0.0;
+        ev.push(Ev::Punch { shooter: i as u32, target: tgt, mass });
+        n.cooldown = s.cooldown;
+        if mass {
+            n.special = IMP_COOLDOWN;
+        }
+        n.flash = 1.0;
+        n.flags |= F_ENGAGED;
+    }
+    n
+}
+
+/// A medic with nobody to heal shadows a friendly fighter (`n.task_cell`) from
+/// a few metres behind it, instead of walking into the fight on its own and
+/// dying before anyone needs it. None if it has nobody to follow.
+fn medic_follow(c: &Ctx, u: &Unit, n: &Unit, enemies: u8) -> Option<Vec2> {
+    let a = n.task_cell;
+    let au = c.units.get(a as usize)?;
+    if a == NONE || au.team != u.team || au.hp <= 0.0 {
+        return None;
+    }
+    let team = u.team as usize;
+    let fwd = c
+        .flow
+        .dir(team, au.pos, c.walls)
+        .or_else(|| nearest_enemy_army(c, enemies, au.pos).and_then(|p| (p - au.pos).try_normalize()))
+        .unwrap_or(Vec2::ZERO);
+    let spot = au.pos - fwd * 6.0;
+    let to = spot - u.pos;
+    let d = to.length();
+    if d < 1.0 {
+        return Some(Vec2::ZERO);
+    }
+    // Ease in near the spot so medics don't jitter around it.
+    let speed = u.kind.stats().speed * (d / 4.0).min(1.0);
+    Some(to / d * speed)
+}
+
 fn nearest_enemy_army(c: &Ctx, enemies: u8, p: Vec2) -> Option<Vec2> {
     let mut best = None;
     let mut bd = f32::MAX;
@@ -1238,6 +1766,9 @@ fn rr(rng: &mut fastrand::Rng, a: f32, b: f32) -> f32 {
 /// One unit's decision + movement for this tick. Pure function of the
 /// previous world state.
 fn think(i: usize, c: &Ctx, ev: &mut Vec<Ev>) -> Unit {
+    if c.units[i].kind == Kind::Flash {
+        return think_flash(i, c, ev);
+    }
     let u = &c.units[i];
     let mut n = *u;
     let s = u.kind.stats();
@@ -1262,7 +1793,7 @@ fn think(i: usize, c: &Ctx, ev: &mut Vec<Ev>) -> Unit {
             let tu = &c.units[tgt as usize];
             tu.hp > 0.0
                 && if tu.team == u.team {
-                    (is_medic && tgt as usize != i && tu.hp < tu.kind.stats().hp && !tu.kind.is_machine())
+                    (is_medic && tgt as usize != i && tu.hp < tu.kind.stats().hp && !tu.kind.is_machine() && tu.kind != Kind::Flash)
                         || (is_engineer && n.task == TASK_REPAIR_UNIT && tu.kind.is_machine() && tu.hp < tu.kind.stats().hp)
                 } else {
                     true
@@ -1281,11 +1812,20 @@ fn think(i: usize, c: &Ctx, ev: &mut Vec<Ev>) -> Unit {
         n.retarget = 0.22 + (u.seed % 64) as f32 * 0.0025;
         let mut found = NONE;
         if is_medic {
-            let (j, _) = c.tgrid.nearest(c.units, u.pos, 24.0, 1 << team, true, |j, _| {
+            let (j, _) = c.tgrid.nearest(c.units, u.pos, 36.0, 1 << team, true, |j, _| {
                 let o = &c.units[j as usize];
-                j as usize != i && o.hp < o.kind.stats().hp * 0.97 && !o.kind.is_machine()
+                j as usize != i && o.hp < o.kind.stats().hp * 0.97 && !o.kind.is_machine() && o.kind != Kind::Flash
             });
             found = j;
+            // Nobody to patch up: pick a friendly fighter to stay behind.
+            n.task_cell = NONE;
+            if j == NONE {
+                let (a, _) = c.tgrid.nearest(c.units, u.pos, 60.0, 1 << team, false, |j, _| {
+                    let o = &c.units[j as usize];
+                    j as usize != i && !matches!(o.kind, Kind::Medic | Kind::Engineer | Kind::Flash) && !o.kind.is_static()
+                });
+                n.task_cell = a;
+            }
         }
         if found == NONE && enemies != 0 {
             let need_los = !s.melee && !s.indirect;
@@ -1354,6 +1894,9 @@ fn think(i: usize, c: &Ctx, ev: &mut Vec<Ev>) -> Unit {
         }
     }
     n.target = tgt;
+    if u.kind == Kind::Reaper && reaper_leap(i, c, &mut n, ev) {
+        return n;
+    }
     let has_enemy_target = tgt != NONE && c.units[tgt as usize].team != u.team;
     if has_enemy_target {
         n.idle = 0.0;
@@ -1394,10 +1937,16 @@ fn think(i: usize, c: &Ctx, ev: &mut Vec<Ev>) -> Unit {
                 n.flags |= F_ENGAGED;
                 if s.melee {
                     desired = dirv * 0.8;
+                } else if is_medic && d < s.range * 0.6 {
+                    // Medics defend themselves while backing off, not by charging.
+                    desired = -dirv * s.speed * 0.7;
                 }
                 fire_at = tgt;
             } else if holding {
                 // Dug in: let the enemy come into range instead of leaving cover.
+                face = Some(dirv);
+            } else if let Some(v) = if is_medic { medic_follow(c, u, &n, enemies) } else { None } {
+                desired = v;
                 face = Some(dirv);
             } else if is_support {
                 // Medics and engineers don't chase; hold behind the line.
@@ -1407,7 +1956,8 @@ fn think(i: usize, c: &Ctx, ev: &mut Vec<Ev>) -> Unit {
                     }
                 }
             } else {
-                let dir = if n.flags & F_LOS != 0 || d < 4.0 {
+                // Shardbearers don't path around walls; they cut straight through.
+                let dir = if n.flags & F_LOS != 0 || d < 4.0 || u.kind == Kind::Shardbearer {
                     dirv
                 } else {
                     c.flow.dir(team, u.pos, c.walls).unwrap_or(dirv)
@@ -1418,6 +1968,8 @@ fn think(i: usize, c: &Ctx, ev: &mut Vec<Ev>) -> Unit {
                 }
             }
         }
+    } else if let Some(v) = if is_medic && enemies != 0 { medic_follow(c, u, &n, enemies) } else { None } {
+        desired = v;
     } else if enemies != 0 && holding {
         // Dug in with no target yet: stay put, watch the enemy's direction.
         if let Some(cp) = nearest_enemy_army(c, enemies, u.pos) {
@@ -1520,7 +2072,9 @@ fn think(i: usize, c: &Ctx, ev: &mut Vec<Ev>) -> Unit {
             ev.push(Ev::Wall { cell: cell as u32, dmg: s.wall_damage * dt, pos: (center + p) * 0.5 });
         }
     } else if let Some(cell) = hit {
-        if n.flags & F_BREACH != 0 && n.cooldown <= 0.0 {
+        // Shardbearers just cut through whatever wall is in the way.
+        let cutter = u.kind == Kind::Shardbearer && desired != Vec2::ZERO;
+        if (n.flags & F_BREACH != 0 || cutter) && n.cooldown <= 0.0 {
             let cxw = (cell % NAV_W) as f32;
             let cyw = (cell / NAV_W) as f32;
             let center = Vec2::new((cxw + 0.5) * CELL, (cyw + 0.5) * CELL);
@@ -1582,6 +2136,88 @@ mod tests {
         for _ in 0..(secs / dt) as usize {
             w.step(dt);
         }
+    }
+
+    #[test]
+    fn flash_clears_a_squad_through_a_wall() {
+        let mut w = World::new();
+        assert!(w.spawn(Kind::Flash, 0, Vec2::new(200.0, 300.0), Vec2::X));
+        w.walls.paint_line(Vec2::new(260.0, 270.0), Vec2::new(260.0, 330.0), 1.0, crate::sim::Tile::Wall);
+        for k in 0..30 {
+            let p = Vec2::new(275.0 + (k % 5) as f32 * 2.0, 290.0 + (k / 5) as f32 * 2.0);
+            assert!(w.spawn(Kind::Infantry, 1, p, -Vec2::X));
+        }
+        run(&mut w, 10.0);
+        let infantry = w.units.iter().filter(|u| u.team == 1).count();
+        assert_eq!(infantry, 0, "Flash should clear the squad");
+        assert!(w.units.iter().any(|u| u.kind == Kind::Flash), "Flash should survive rifle fire");
+    }
+
+    #[test]
+    fn flash_infinite_mass_punch_kills_a_tank() {
+        let mut w = World::new();
+        assert!(w.spawn(Kind::Flash, 0, Vec2::new(200.0, 300.0), Vec2::X));
+        assert!(w.spawn(Kind::Tank, 1, Vec2::new(400.0, 300.0), -Vec2::X));
+        run(&mut w, 1.0);
+        assert!(!w.units.iter().any(|u| u.kind == Kind::Tank), "tank should be destroyed in one strike");
+    }
+
+    #[test]
+    fn reaper_leaps_onto_distant_target() {
+        let mut w = World::new();
+        assert!(w.spawn(Kind::Reaper, 0, Vec2::new(200.0, 300.0), Vec2::X));
+        assert!(w.spawn(Kind::Heavy, 1, Vec2::new(250.0, 300.0), -Vec2::X));
+        run(&mut w, 1.2);
+        let r = w.units.iter().find(|u| u.kind == Kind::Reaper).unwrap();
+        // Walking at 8 m/s he'd cover under 10 m; the leap covers ~45 m.
+        assert!(r.pos.x > 240.0, "reaper x {}", r.pos.x);
+    }
+
+    #[test]
+    fn shardbearer_cleaves_and_cuts_walls() {
+        let mut w = World::new();
+        assert!(w.spawn(Kind::Shardbearer, 0, Vec2::new(200.0, 300.0), Vec2::X));
+        // Enemies sealed inside a stone box: the only way in is to cut.
+        let (a, b) = (Vec2::new(214.0, 290.0), Vec2::new(230.0, 310.0));
+        for (p, q) in [(a, Vec2::new(b.x, a.y)), (Vec2::new(b.x, a.y), b), (b, Vec2::new(a.x, b.y)), (Vec2::new(a.x, b.y), a)] {
+            w.walls.paint_line(p, q, 1.0, crate::sim::Tile::Wall);
+        }
+        for k in 0..8 {
+            assert!(w.spawn(Kind::Infantry, 1, Vec2::new(220.0 + (k % 4) as f32 * 1.2, 299.0 + (k / 4) as f32 * 1.2), -Vec2::X));
+        }
+        run(&mut w, 20.0);
+        assert_eq!(w.units.iter().filter(|u| u.team == 1).count(), 0, "squad behind stone should be cut down");
+        assert!(w.units.iter().any(|u| u.kind == Kind::Shardbearer));
+    }
+
+    #[test]
+    fn idle_medic_stays_behind_its_army() {
+        let mut w = World::new();
+        // Slow heavies advancing, a faster medic among them, enemy far east.
+        for k in 0..4 {
+            assert!(w.spawn(Kind::Heavy, 0, Vec2::new(300.0, 296.0 + k as f32 * 3.0), Vec2::X));
+        }
+        assert!(w.spawn(Kind::Medic, 0, Vec2::new(302.0, 300.0), Vec2::X));
+        assert!(w.spawn(Kind::Infantry, 1, Vec2::new(520.0, 300.0), -Vec2::X));
+        run(&mut w, 8.0);
+        let medic = w.units.iter().find(|u| u.kind == Kind::Medic).unwrap();
+        let front = w.units.iter().filter(|u| u.kind == Kind::Heavy).map(|u| u.pos.x).fold(f32::MIN, f32::max);
+        assert!(medic.pos.x < front - 2.0, "medic x {} should trail the heavies (front {})", medic.pos.x, front);
+    }
+
+    #[test]
+    fn convert_rect_switches_team_inside_box_only() {
+        let mut w = World::new();
+        assert!(w.spawn(Kind::Infantry, 1, Vec2::new(100.0, 100.0), Vec2::X));
+        assert!(w.spawn(Kind::Tank, 2, Vec2::new(105.0, 102.0), Vec2::X));
+        assert!(w.spawn(Kind::Infantry, 1, Vec2::new(200.0, 200.0), Vec2::X));
+        let n = w.convert_rect(Vec2::new(90.0, 90.0), Vec2::new(110.0, 110.0), 4);
+        assert_eq!(n, 2);
+        assert_eq!(w.units[0].team, 4);
+        assert_eq!(w.units[1].team, 4);
+        assert_eq!(w.units[2].team, 1);
+        assert_eq!(w.counts[4][Kind::Tank as usize], 1);
+        assert_eq!(w.present, (1 << 1) | (1 << 4));
     }
 
     #[test]

@@ -23,6 +23,8 @@ The first build takes a minute or two. After that it's fast.
 | 1–7 | Infantry, Sniper, Swordsman, Heavy, Medic, Rocket Soldier, Engineer |
 | 8 / 9 / 0 | Tank, MG Nest, Mortar Nest |
 | Z / C / V / X | Wall, Sandbags, Barbed Wire, Eraser |
+| T | Convert Team: drag a box over troops to switch them to the selected team |
+| ⌘Z / Shift+⌘Z (Ctrl+Z / Ctrl+Y) | Undo / redo edits made before the battle |
 | Q / E | Formation / Brush placement |
 | Space | Start / pause / resume |
 | R | Reset the battle to the moment you pressed Start |
@@ -48,7 +50,8 @@ Presets are stored in `~/Library/Application Support/WarX/presets/`.
 - **Sniper**: 120 m range and heavy hits. Slow to reload and fragile.
 - **Swordsman**: armored, fast melee charger.
 - **Heavy**: LMG gunner that fires 8-round bursts. Slow and armored.
-- **Medic**: heals wounded allies nearby, hangs back, carries a weak pistol.
+- **Medic**: heals wounded allies nearby. With no one to heal, it stays a few metres behind the
+  nearest friendly fighter instead of walking into the fight. Carries a weak pistol.
 - **Rocket Soldier**: anti-armor rockets that wreck tanks and nests, but are poor against infantry.
   Picks armored targets first.
 - **Engineer**: builds and repairs. It constantly weighs what's most useful: repairing a damaged
@@ -58,6 +61,26 @@ Presets are stored in `~/Library/Application Support/WarX/presets/`.
   Drives over barbed wire and grinds through sandbags and walls.
 - **MG Nest**: fixed, fortified machine gun that fires long bursts.
 - **Mortar Nest**: fixed. Lobs shells over walls at long range, but can't hit anything closer than 28 m.
+
+### Special
+
+- **Flash**: a speedster based on the TV Barry Allen. Runs at Mach 2 (686 m/s) and throws
+  super-speed punch flurries. Throws lightning at targets 25–120 m away, and uses the infinite
+  mass punch to one-shot a tank or nest. Vibrates through walls, dodges 99.5% of incoming
+  fire, and heals 20 HP/s. Only another speedster can't be dodged. His lightning is his team's
+  color. Every punch also hits up to two more enemies within reach. A few hundred riflemen
+  can't bring him down, but a big enough army can.
+- **Reaper**: an augmented duelist in heavy armor, inspired by Red Rising. His whip-blade sweeps
+  up to 3 enemies per strike. Grav boots launch him over walls and troops onto targets 10–70 m
+  away, and he lands with a shockwave. His pulse shield turns 70% of bullets and shrapnel, but
+  not blades, so swordsmen are his weakness.
+- **Shardbearer**: a knight in powered plate, inspired by the Stormlight Archive. The plate
+  shrugs off almost all small-arms fire and regrows (40 HP/s), and glowing cracks spread across
+  it as it takes damage. The greatsword ignores armor, cleaves up to 4 enemies per swing, and
+  cuts straight through stone walls instead of walking around them. Rockets and tank shells
+  crack the plate.
+
+All specials are click-only, with no hotkey.
 
 Ranged troops placed right behind sandbags dig in and hold that position, letting the enemy come to them.
 If no enemy shows up for 25 seconds, they leave cover and advance.

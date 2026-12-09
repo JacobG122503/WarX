@@ -45,8 +45,11 @@ fn fs_shadow(in: UOut) -> @location(0) vec4<f32> {
         return vec4<f32>(0.0);
     }
     let rpx = in.misc.w;
-    let d = length(in.q - vec2<f32>(0.32, 0.45));
-    let a = (1.0 - smoothstep(0.5, 1.4, d)) * 0.42 * smoothstep(2.5, 5.0, rpx);
+    // Airborne units cast a smaller, fainter shadow further away.
+    let air = ((in.kind_flags >> 8u) & 64u) != 0u;
+    let off = select(vec2<f32>(0.32, 0.45), vec2<f32>(0.9, 1.25), air);
+    let d = length(in.q - off) * select(1.0, 1.25, air);
+    let a = (1.0 - smoothstep(0.5, 1.4, d)) * select(0.42, 0.25, air) * smoothstep(2.5, 5.0, rpx);
     return vec4<f32>(0.0, 0.0, 0.0, a);
 }
 
@@ -72,7 +75,8 @@ fn fs_unit(in: UOut) -> @location(0) vec4<f32> {
     let kind = in.kind_flags & 255u;
     let flags = in.kind_flags >> 8u;
     let aa = 1.4 / rpx;
-    let q = in.q;
+    // Airborne units are drawn larger (closer to the camera).
+    let q = in.q / select(1.0, 1.25, (flags & 64u) != 0u);
     let team = g.team[in.team].rgb;
     let body_d = length(q) - 1.0;
 
@@ -117,6 +121,12 @@ fn fs_unit(in: UOut) -> @location(0) vec4<f32> {
     if (kind == 3u) {
         let pack = sd_box(f - vec2<f32>(-0.72, 0.0), vec2<f32>(0.3, 0.55)) - 0.08;
         col = over(col, vec3<f32>(0.06, 0.06, 0.04), cov(pack, aa));
+    } else if (kind == 11u) {
+        // Reaper's cape trailing behind, rippling.
+        let ff = f - vec2<f32>(-0.2, 0.0);
+        let ripple = 0.07 * sin(ff.x * 9.0 + ff.y * 4.0 + g.time * 6.0);
+        let cape = max(length((ff - vec2<f32>(-0.35, ripple)) / vec2<f32>(0.85, 1.0)) - 0.9, ff.x - 0.05) * 0.85;
+        col = over(col, team * 0.45, cov(cape, aa));
     } else if (kind == 9u) {
         // Engineer's toolbox backpack.
         let pack = sd_box(f - vec2<f32>(-0.75, 0.0), vec2<f32>(0.26, 0.5)) - 0.06;
@@ -126,6 +136,12 @@ fn fs_unit(in: UOut) -> @location(0) vec4<f32> {
     // Body.
     let shade = 0.85 + 0.3 * clamp(dot(q, L), -1.0, 1.0);
     var bc = team * shade;
+    if (kind == 12u) {
+        // Polished plate rather than a team-colored uniform.
+        bc = vec3<f32>(0.50, 0.53, 0.58) * shade;
+    } else if (kind == 11u) {
+        bc = mix(team, vec3<f32>(0.10, 0.10, 0.12), 0.55) * shade;
+    }
     if (kind == 1u) {
         // Ghillie texture on snipers.
         let n = vnoise(q * 3.0 + vec2<f32>(f32(in.team) * 7.0, 1.0));
@@ -221,6 +237,107 @@ fn fs_unit(in: UOut) -> @location(0) vec4<f32> {
             let d = f - vec2<f32>(1.0, -0.1);
             let gl = exp(-dot(d, d) * 25.0) * fl;
             col = vec4<f32>(col.rgb + vec3<f32>(3.0, 2.6, 1.6) * gl, max(col.a, min(gl, 1.0)));
+        }
+    } else if (kind == 10u) {
+        // Flash: sleek suit, cowl with little wing ears, crackling with his
+        // team-colored lightning; fists glow mid-flurry.
+        let bolt_col = team * 4.0 + vec3<f32>(0.6);
+        let ang = atan2(q.y, q.x);
+        let sector = floor(ang * 2.2 + g.time * 31.0 + f32(in.team) * 5.0);
+        let on = step(0.55, hash21(vec2<f32>(sector, floor(g.time * 23.0))));
+        let wob = 0.18 * sin(ang * 9.0 + g.time * 57.0) + 0.08 * sin(ang * 23.0 - g.time * 83.0);
+        let arc = abs(length(q) - 1.32 - wob);
+        let gl = exp(-arc * arc * 260.0) * on;
+        col = vec4<f32>(col.rgb + bolt_col * gl * 0.6, max(col.a, min(gl, 1.0) * 0.8));
+        let punching = clamp((flash - 0.3) * 2.0, 0.0, 1.0);
+        for (var s = -1.0; s <= 1.0; s += 2.0) {
+            let fist = f - vec2<f32>(0.85 + 0.25 * punching, 0.38 * s);
+            let fd = length(fist) - 0.17;
+            col = over(col, team * 0.8, cov(fd, aa));
+            let fg = exp(-dot(fist, fist) * 30.0) * punching;
+            col = vec4<f32>(col.rgb + bolt_col * fg * 0.5, max(col.a, min(fg, 1.0)));
+        }
+        let hp_ = f - vec2<f32>(-0.02, 0.0);
+        let hd = length(hp_) - 0.46;
+        let hl = clamp(dot(hp_ / 0.46, L), -1.0, 1.0);
+        col = over(col, team * (0.75 + 0.4 * hl), cov(hd, aa));
+        col = over(col, team * 0.35, cov(abs(hd + 0.02) - 0.025, aa));
+        // Wraparound amber speed visor and a swept back-fin on the cowl.
+        let visor = max(abs(length(hp_) - 0.36) - 0.07, -(hp_.x - 0.05));
+        col = over(col, vec3<f32>(1.6, 1.05, 0.25), cov(visor, aa));
+        let fin = sd_seg(f, vec2<f32>(-0.1, 0.0), vec2<f32>(-0.55, 0.0)) - 0.06;
+        col = over(col, team * 0.5, cov(fin, aa));
+    } else if (kind == 11u) {
+        // Reaper: whip-blade that coils at rest and lashes out mid-strike;
+        // angular dark helm with a team-colored slit; boot glow when airborne.
+        if ((flags & 64u) != 0u) {
+            let bd = f - vec2<f32>(-0.6, 0.0);
+            let gl = exp(-dot(bd, bd) * 6.0) * (0.7 + 0.3 * sin(g.time * 40.0));
+            col = vec4<f32>(col.rgb + vec3<f32>(0.6, 1.2, 2.4) * gl, max(col.a, min(gl, 1.0) * 0.7));
+        }
+        let lash = clamp(flash * 1.3, 0.0, 1.0);
+        let hand = vec2<f32>(0.35, 0.6);
+        let len = mix(0.9, 2.4, lash);
+        let curl = mix(2.6, -0.5, lash);
+        let base_a = mix(-0.3, -1.4, lash);
+        var prev = hand;
+        var wd = 1e3;
+        for (var k = 1; k <= 7; k++) {
+            let t = f32(k) / 7.0;
+            let p = hand + rot2(vec2<f32>(len * t, 0.0), base_a + curl * t * t);
+            wd = min(wd, sd_seg(f, prev, p) - mix(0.07, 0.03, t));
+            prev = p;
+        }
+        let steel = vec3<f32>(0.78, 0.80, 0.86) + vec3<f32>(1.4, 1.4, 1.6) * lash * 0.5;
+        col = over(col, steel, cov(wd, aa));
+        for (var s = -1.0; s <= 1.0; s += 2.0) {
+            let pad = length((f - vec2<f32>(0.0, 0.62 * s)) / vec2<f32>(1.3, 1.0)) - 0.3;
+            col = over(col, vec3<f32>(0.12, 0.12, 0.14) * (0.85 + 0.4 * clamp(dot(q, L), -1.0, 1.0)), cov(pad, aa));
+        }
+        let hp_ = f - vec2<f32>(-0.05, 0.0);
+        let helm = max(length(hp_) - 0.5, dot(hp_, vec2<f32>(0.8, 0.6)) - 0.38) ;
+        let helm2 = max(helm, dot(hp_, vec2<f32>(0.8, -0.6)) - 0.38);
+        let hl = clamp(dot(hp_ / 0.5, L), -1.0, 1.0);
+        col = over(col, vec3<f32>(0.09, 0.09, 0.11) * (0.8 + 0.6 * hl), cov(helm2, aa));
+        let slit = sd_box(hp_ - vec2<f32>(0.25, 0.0), vec2<f32>(0.06, 0.24));
+        col = over(col, team * 1.6 + vec3<f32>(0.1), cov(slit, aa));
+    } else if (kind == 12u) {
+        // Shardbearer: broad pauldrons, team tabard, huge greatsword with a cold
+        // edge-glow, visor light; glowing cracks spread across damaged plate.
+        let swing = mix(0.75, -1.35, flash);
+        let hand = vec2<f32>(0.25, 0.55);
+        let dirb = rot2(vec2<f32>(1.0, 0.0), swing);
+        let nrm = vec2<f32>(-dirb.y, dirb.x);
+        let bl = f - hand;
+        let along = dot(bl, dirb);
+        let across = dot(bl, nrm);
+        let taper = mix(0.2, 0.05, clamp((along - 0.3) / 1.9, 0.0, 1.0));
+        let blade = max(max(abs(across) - taper, -(along - 0.3)), along - 2.25);
+        let edge = exp(-max(blade + 0.03, 0.0) * 40.0) * 0.35;
+        col = over(col, vec3<f32>(0.80, 0.85, 0.92) + vec3<f32>(0.9, 1.3, 2.0) * (edge + flash * 0.4), cov(blade, aa));
+        let guard = sd_seg(f, hand + nrm * 0.35 + dirb * 0.28, hand - nrm * 0.35 + dirb * 0.28) - 0.07;
+        col = over(col, vec3<f32>(0.25, 0.26, 0.3), cov(guard, aa));
+        for (var s = -1.0; s <= 1.0; s += 2.0) {
+            let pc = f - vec2<f32>(-0.05, 0.72 * s);
+            let pd = length(pc / vec2<f32>(1.25, 1.0)) - 0.42;
+            let pl = clamp(dot(pc / 0.42, L), -1.0, 1.0);
+            col = over(col, vec3<f32>(0.56, 0.59, 0.65) * (0.75 + 0.45 * pl), cov(pd, aa));
+            col = over(col, team * 0.85, cov(abs(pd + 0.05) - 0.035, aa));
+        }
+        let tabard = sd_box(f - vec2<f32>(-0.15, 0.0), vec2<f32>(0.75, 0.2));
+        col = over(col, team * 0.9, cov(tabard, aa));
+        let hp_ = f - vec2<f32>(0.0, 0.0);
+        let hd = length(hp_) - 0.48;
+        let hl = clamp(dot(hp_ / 0.48, L), -1.0, 1.0);
+        col = over(col, vec3<f32>(0.62, 0.65, 0.71) * (0.75 + 0.5 * hl), cov(hd, aa));
+        let visor = sd_box(hp_ - vec2<f32>(0.3, 0.0), vec2<f32>(0.05, 0.26));
+        col = over(col, vec3<f32>(1.4, 2.0, 2.8), cov(visor, aa));
+        if (hp < 0.6) {
+            let n = vnoise(q * 4.5 + vec2<f32>(f32(in.team) * 3.1, 7.0));
+            let crack = abs(n - 0.5) - 0.025 * (0.6 - hp) * 2.5;
+            let inside = cov(body_d + 0.05, aa) * step(crack, 0.0);
+            let pulse = 0.7 + 0.3 * sin(g.time * 5.0);
+            col = vec4<f32>(col.rgb + vec3<f32>(0.9, 1.6, 2.6) * inside * pulse * (0.6 - hp) * 2.0, col.a);
         }
     } else {
         // Medic: pistol, white helmet with red cross, green aura while healing.

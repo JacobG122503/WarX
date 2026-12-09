@@ -3,7 +3,7 @@
 
 use crate::camera::Camera;
 use crate::sim::fx::{Decal, PKind};
-use crate::sim::world::F_HEALING;
+use crate::sim::world::{F_AIR, F_HEALING};
 use crate::sim::{World, CELL, MAP_SIZE, NAV_W, TEAM_COLORS};
 use bytemuck::{Pod, Zeroable};
 use rayon::prelude::*;
@@ -690,7 +690,7 @@ impl Renderer {
                 radius: s.radius,
                 hp: (u.hp / s.hp).clamp(0.0, 1.0),
                 team: u.team as u32,
-                kind_flags: u.kind as u32 | (((u.flags & F_HEALING) as u32) << 8),
+                kind_flags: u.kind as u32 | (((u.flags & (F_HEALING | F_AIR)) as u32) << 8),
                 flash: u.flash,
                 hit: u.hit,
             })
@@ -739,6 +739,10 @@ impl Renderer {
             self.fx_scratch.push(particle_instance(p));
         }
         for tr in &world.tracers {
+            if tr.style == 3 {
+                push_lightning(&mut self.fx_scratch, tr);
+                continue;
+            }
             let k = (tr.t / tr.dur).min(1.0);
             let dir = (tr.to - tr.from).normalize_or_zero();
             let mut head = tr.from.lerp(tr.to, k);
@@ -876,5 +880,38 @@ fn particle_instance(p: &crate::sim::fx::Particle) -> FxInstance {
         kind,
         fade,
         seed: (p.max_life * 13.37 + p.size * 7.1).fract(),
+    }
+}
+
+/// A jagged, fading lightning bolt along a tracer (speedster trail or thrown bolt).
+fn push_lightning(out: &mut Vec<FxInstance>, tr: &crate::sim::fx::Tracer) {
+    let fade = 1.0 - (tr.t / tr.dur).min(1.0);
+    let d = tr.to - tr.from;
+    let len = d.length();
+    if len < 1e-3 {
+        return;
+    }
+    let side = glam::Vec2::new(-d.y, d.x) / len;
+    let segs = ((len / 2.5).ceil() as usize).clamp(2, 14);
+    let amp = (len * 0.07).clamp(0.25, 3.5);
+    // Stable per bolt, so it doesn't crawl while it fades.
+    let seed = (tr.from.x * 12.9898 + tr.from.y * 78.233).sin() * 43758.547;
+    let jit = |k: usize| ((seed + k as f32 * 17.13).sin() * 9631.7).fract() * 2.0 - 1.0;
+    let mut prev = tr.from;
+    for k in 1..=segs {
+        let mut p = tr.from + d * (k as f32 / segs as f32);
+        if k < segs {
+            p += side * jit(k) * amp;
+        }
+        out.push(FxInstance {
+            a: prev.to_array(),
+            b: p.to_array(),
+            color: [tr.color[0], tr.color[1], tr.color[2], 1.0],
+            width: tr.width,
+            kind: 1,
+            fade,
+            seed: 0.0,
+        });
+        prev = p;
     }
 }

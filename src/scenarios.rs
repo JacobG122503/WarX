@@ -174,6 +174,30 @@ pub fn antitank_test(world: &mut World) {
     world.recount();
 }
 
+/// One Flash against an entrenched mixed army (with a tank and a wall line).
+pub fn flash_test(world: &mut World) {
+    world.clear_all();
+    let m = MAP_SIZE * 0.5;
+    world.spawn(Kind::Flash, 0, Vec2::new(m - 80.0, m), Vec2::X);
+    world.walls.paint_line(Vec2::new(m + 20.0, m - 30.0), Vec2::new(m + 20.0, m + 30.0), 1.0, crate::sim::Tile::Wall);
+    fill_rect(world, Kind::Infantry, 1, Vec2::new(m + 30.0, m - 25.0), Vec2::new(m + 45.0, m + 25.0), 1.6, -Vec2::X);
+    fill_rect(world, Kind::Swordsman, 1, Vec2::new(m + 47.0, m - 15.0), Vec2::new(m + 52.0, m + 15.0), 1.6, -Vec2::X);
+    world.spawn(Kind::Tank, 1, Vec2::new(m + 60.0, m), -Vec2::X);
+    world.recount();
+}
+
+/// A Reaper and a Shardbearer against a dug-in mixed army behind a wall.
+pub fn heroes_test(world: &mut World) {
+    world.clear_all();
+    let m = MAP_SIZE * 0.5;
+    world.spawn(Kind::Reaper, 0, Vec2::new(m - 60.0, m - 8.0), Vec2::X);
+    world.spawn(Kind::Shardbearer, 0, Vec2::new(m - 30.0, m + 8.0), Vec2::X);
+    world.walls.paint_line(Vec2::new(m - 10.0, m - 30.0), Vec2::new(m - 10.0, m + 30.0), 1.0, crate::sim::Tile::Wall);
+    fill_rect(world, Kind::Infantry, 1, Vec2::new(m, m - 20.0), Vec2::new(m + 12.0, m + 20.0), 1.6, -Vec2::X);
+    fill_rect(world, Kind::Swordsman, 1, Vec2::new(m + 14.0, m - 10.0), Vec2::new(m + 18.0, m + 10.0), 1.6, -Vec2::X);
+    world.recount();
+}
+
 /// Four big armies in the corners. `per_team` troops each (approx).
 pub fn stress(world: &mut World, per_team: usize) {
     world.clear_all();

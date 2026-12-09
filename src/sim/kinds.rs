@@ -14,6 +14,9 @@ pub enum Kind {
     MortarNest = 7,
     MgNest = 8,
     Engineer = 9,
+    Flash = 10,
+    Reaper = 11,
+    Shardbearer = 12,
 }
 
 pub struct Stats {
@@ -56,9 +59,11 @@ pub struct Stats {
     pub indirect: bool,
     /// Repair / build rate, HP per second (engineers only).
     pub repair: f32,
+    /// Self-healing, HP per second.
+    pub regen: f32,
 }
 
-pub const KIND_COUNT: usize = 10;
+pub const KIND_COUNT: usize = 13;
 
 pub static STATS: [Stats; KIND_COUNT] = [
     Stats {
@@ -84,6 +89,7 @@ pub static STATS: [Stats; KIND_COUNT] = [
         min_range: 0.0,
         indirect: false,
         repair: 0.0,
+        regen: 0.0,
     },
     Stats {
         name: "Sniper",
@@ -108,6 +114,7 @@ pub static STATS: [Stats; KIND_COUNT] = [
         min_range: 0.0,
         indirect: false,
         repair: 0.0,
+        regen: 0.0,
     },
     Stats {
         name: "Swordsman",
@@ -132,6 +139,7 @@ pub static STATS: [Stats; KIND_COUNT] = [
         min_range: 0.0,
         indirect: false,
         repair: 0.0,
+        regen: 0.0,
     },
     Stats {
         name: "Heavy",
@@ -156,6 +164,7 @@ pub static STATS: [Stats; KIND_COUNT] = [
         min_range: 0.0,
         indirect: false,
         repair: 0.0,
+        regen: 0.0,
     },
     Stats {
         name: "Medic",
@@ -180,6 +189,7 @@ pub static STATS: [Stats; KIND_COUNT] = [
         min_range: 0.0,
         indirect: false,
         repair: 0.0,
+        regen: 0.0,
     },
     Stats {
         name: "Tank",
@@ -204,6 +214,7 @@ pub static STATS: [Stats; KIND_COUNT] = [
         min_range: 0.0,
         indirect: false,
         repair: 0.0,
+        regen: 0.0,
     },
     Stats {
         name: "Rocket Soldier",
@@ -228,6 +239,7 @@ pub static STATS: [Stats; KIND_COUNT] = [
         min_range: 0.0,
         indirect: false,
         repair: 0.0,
+        regen: 0.0,
     },
     Stats {
         name: "Mortar Nest",
@@ -252,6 +264,7 @@ pub static STATS: [Stats; KIND_COUNT] = [
         min_range: 28.0,
         indirect: true,
         repair: 0.0,
+        regen: 0.0,
     },
     Stats {
         name: "MG Nest",
@@ -276,6 +289,7 @@ pub static STATS: [Stats; KIND_COUNT] = [
         min_range: 0.0,
         indirect: false,
         repair: 0.0,
+        regen: 0.0,
     },
     Stats {
         name: "Engineer",
@@ -300,6 +314,92 @@ pub static STATS: [Stats; KIND_COUNT] = [
         min_range: 0.0,
         indirect: false,
         repair: 70.0,
+        regen: 0.0,
+    },
+    // Based on the TV Barry Allen: Mach 2 by the end of season one (~686 m/s),
+    // super-speed punch flurries, thrown lightning, the "infinite mass punch",
+    // phasing through solid walls, dodging bullets and an accelerated healing
+    // factor. The special moves live in think_flash() (sim/world.rs).
+    Stats {
+        name: "Flash",
+        blurb: "Speedster. Mach 2, punch flurries, thrown lightning, phases through walls, dodges bullets, heals fast.",
+        hp: 300.0,
+        speed: 686.0,
+        radius: 0.42,
+        range: 0.6,
+        acquire: 400.0,
+        damage: 110.0,
+        cooldown: 0.05,
+        burst: 1,
+        burst_interval: 0.0,
+        accuracy: 1.0,
+        armor: 0.0,
+        bullet_speed: 0.0,
+        melee: true,
+        heal: 0.0,
+        wall_damage: 0.0,
+        splash: 0.0,
+        pierce: 0.0,
+        min_range: 0.0,
+        indirect: false,
+        repair: 0.0,
+        regen: 20.0,
+    },
+    // Inspired by Red Rising's carved super-soldiers: huge, fast and
+    // durable, fighting with a whip-blade that sweeps several foes at once,
+    // armored, and leaping across the field on gravity boots (think_reaper).
+    Stats {
+        name: "Reaper",
+        blurb: "Augmented duelist in heavy armor. Whip-blade sweeps several foes, grav-boot leaps into the enemy line.",
+        hp: 1400.0,
+        speed: 8.0,
+        radius: 0.55,
+        range: 2.4,
+        acquire: 70.0,
+        damage: 75.0,
+        cooldown: 0.45,
+        burst: 1,
+        burst_interval: 0.0,
+        accuracy: 0.9,
+        armor: 0.85,
+        bullet_speed: 0.0,
+        melee: true,
+        heal: 0.0,
+        wall_damage: 40.0,
+        splash: 0.0,
+        pierce: 0.3,
+        min_range: 0.0,
+        indirect: false,
+        repair: 0.0,
+        regen: 6.0,
+    },
+    // Inspired by the Stormlight Archive's living plate armor and its blade:
+    // near-impervious plate that regrows (regen), a greatsword that cuts
+    // through stone and armor alike (pierce 1, huge wall damage), wide swings.
+    Stats {
+        name: "Shardbearer",
+        blurb: "Powered plate that shrugs off bullets and regrows. Greatsword cleaves armor, troops and stone. Rockets crack it.",
+        hp: 2600.0,
+        speed: 5.0,
+        radius: 0.7,
+        range: 1.6,
+        acquire: 50.0,
+        damage: 220.0,
+        cooldown: 1.0,
+        burst: 1,
+        burst_interval: 0.0,
+        accuracy: 0.9,
+        armor: 0.95,
+        bullet_speed: 0.0,
+        melee: true,
+        heal: 0.0,
+        wall_damage: 5000.0,
+        splash: 0.0,
+        pierce: 1.0,
+        min_range: 0.0,
+        indirect: false,
+        repair: 0.0,
+        regen: 40.0,
     },
 ];
 
@@ -316,6 +416,9 @@ impl Kind {
         Kind::Tank,
         Kind::MgNest,
         Kind::MortarNest,
+        Kind::Flash,
+        Kind::Reaper,
+        Kind::Shardbearer,
     ];
 
     pub fn from_u8(v: u8) -> Option<Kind> {
@@ -332,6 +435,22 @@ impl Kind {
     #[inline]
     pub fn is_machine(self) -> bool {
         matches!(self, Kind::Tank | Kind::MgNest | Kind::MortarNest)
+    }
+
+    /// Super-powered one-offs, listed under SPECIAL.
+    #[inline]
+    pub fn is_special(self) -> bool {
+        matches!(self, Kind::Flash | Kind::Reaper | Kind::Shardbearer)
+    }
+
+    /// Enemies a melee swing can hit at once (wide-arc weapons).
+    #[inline]
+    pub fn cleave(self) -> usize {
+        match self {
+            Kind::Reaper => 3,
+            Kind::Shardbearer => 4,
+            _ => 1,
+        }
     }
 
     #[inline]

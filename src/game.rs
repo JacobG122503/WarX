@@ -13,6 +13,8 @@ pub enum Tool {
     Troop(Kind),
     Defense(Tile),
     Erase,
+    /// Drag a box: troops inside switch to the selected team.
+    Convert,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -42,6 +44,10 @@ pub struct PanKeys {
     pub left: bool,
     pub right: bool,
 }
+
+/// Undo history depth, and a rough memory ceiling for it.
+const MAX_HISTORY: usize = 60;
+const MAX_HISTORY_BYTES: usize = 600 << 20;
 
 pub struct Game {
     pub world: World,
@@ -87,6 +93,14 @@ pub struct Game {
     pub pending_delete: Option<String>,
     /// egui id of the preset name text box (allowed to keep keyboard focus).
     pub text_focus_id: Option<egui::Id>,
+    /// Setup-phase edit history: layouts before each edit / after each undo.
+    undo_stack: Vec<Snapshot>,
+    redo_stack: Vec<Snapshot>,
+    /// (troop count, walls version) when the current mouse edit began, to
+    /// drop history entries for clicks that changed nothing.
+    edit_start: Option<(usize, u64, u64)>,
+    /// Bumped by edits that change neither unit count nor walls (team conversion).
+    edit_rev: u64,
     rng: fastrand::Rng,
 }
 
@@ -127,6 +141,10 @@ impl Game {
             presets: crate::presets::list(),
             pending_delete: None,
             text_focus_id: None,
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
+            edit_start: None,
+            edit_rev: 0,
             rng: fastrand::Rng::new(),
         }
     }
@@ -142,6 +160,7 @@ impl Game {
     /// Pick a tool; picking the one already selected puts it away.
     pub fn select(&mut self, tool: Tool) {
         self.tool = if self.tool == tool { Tool::None } else { tool };
+        self.finish_edit();
         self.drag = None;
     }
 
@@ -155,7 +174,7 @@ impl Game {
     /// The eraser box being dragged right now, if any.
     pub fn erase_preview(&self) -> Option<(Vec2, Vec2)> {
         let d = self.drag?;
-        (self.tool == Tool::Erase).then_some((d.start, self.mouse_world))
+        matches!(self.tool, Tool::Erase | Tool::Convert).then_some((d.start, self.mouse_world))
     }
 
     pub fn toast(&mut self, msg: impl Into<String>) {
@@ -183,6 +202,56 @@ impl Game {
         }
     }
 
+    // ------------------------------------------------------------------ undo / redo
+
+    pub fn can_undo(&self) -> bool {
+        self.phase == Phase::Setup && !self.undo_stack.is_empty()
+    }
+
+    pub fn can_redo(&self) -> bool {
+        self.phase == Phase::Setup && !self.redo_stack.is_empty()
+    }
+
+    pub fn undo(&mut self) {
+        self.finish_edit();
+        if !self.can_undo() {
+            return;
+        }
+        let prev = self.undo_stack.pop().unwrap();
+        self.redo_stack.push(self.world.snapshot());
+        self.world.restore(&prev);
+        self.drag = None;
+    }
+
+    pub fn redo(&mut self) {
+        self.finish_edit();
+        if !self.can_redo() {
+            return;
+        }
+        let next = self.redo_stack.pop().unwrap();
+        self.undo_stack.push(self.world.snapshot());
+        self.world.restore(&next);
+        self.drag = None;
+    }
+
+    fn push_undo(&mut self, s: Snapshot) {
+        self.undo_stack.push(s);
+        let mut bytes: usize = self.undo_stack.iter().map(|s| s.approx_bytes()).sum();
+        while self.undo_stack.len() > 1 && (self.undo_stack.len() > MAX_HISTORY || bytes > MAX_HISTORY_BYTES) {
+            bytes -= self.undo_stack.remove(0).approx_bytes();
+        }
+    }
+
+    /// Before replacing the whole layout (clear, load preset): remember the
+    /// setup layout (during a battle, the one the battle started from).
+    fn checkpoint_layout(&mut self) {
+        let s = if self.phase == Phase::Setup { Some(self.world.snapshot()) } else { self.snapshot.clone() };
+        if let Some(s) = s {
+            self.push_undo(s);
+            self.redo_stack.clear();
+        }
+    }
+
     /// Back to the moment "Start Battle" was pressed.
     pub fn reset(&mut self) {
         if let Some(s) = &self.snapshot {
@@ -193,6 +262,9 @@ impl Game {
     }
 
     pub fn clear(&mut self) {
+        if !self.world.units.is_empty() || self.world.walls.tile.iter().any(|&t| t != 0) || self.phase != Phase::Setup {
+            self.checkpoint_layout();
+        }
         self.world.clear_all();
         self.snapshot = None;
         self.phase = Phase::Setup;
@@ -227,6 +299,7 @@ impl Game {
     }
 
     pub fn load_preset(&mut self, name: &str) {
+        self.checkpoint_layout();
         self.snapshot = None;
         self.phase = Phase::Setup;
         self.winner = None;
@@ -291,6 +364,11 @@ impl Game {
             return;
         }
         self.drag = Some(Drag { start: p, last: p });
+        if self.phase == Phase::Setup {
+            // Remember the layout; dropped again on release if nothing changed.
+            self.push_undo(self.world.snapshot());
+            self.edit_start = Some((self.world.units.len(), self.world.walls.version, self.edit_rev));
+        }
         match self.tool {
             Tool::Troop(kind) if self.place_mode == PlaceMode::Single => {
                 let f = self.default_facing(p);
@@ -332,9 +410,33 @@ impl Game {
                 };
                 self.world.erase_rect(a, b);
             }
+            Tool::Convert => {
+                let (a, b) = if d.start.distance(end) < 0.5 {
+                    (end - Vec2::splat(1.5), end + Vec2::splat(1.5))
+                } else {
+                    (d.start, end)
+                };
+                let n = self.world.convert_rect(a, b, self.team);
+                if n > 0 {
+                    self.edit_rev += 1;
+                    self.toast(format!("{} → {}", fmt_num(n), crate::sim::TEAM_NAMES[self.team as usize]));
+                }
+            }
             _ => {}
         }
+        self.finish_edit();
         self.placed();
+    }
+
+    /// Close the history entry opened when the current mouse edit began.
+    fn finish_edit(&mut self) {
+        if let Some(start) = self.edit_start.take() {
+            if start == (self.world.units.len(), self.world.walls.version, self.edit_rev) {
+                self.undo_stack.pop();
+            } else {
+                self.redo_stack.clear();
+            }
+        }
     }
 
     /// Right / middle button drag pans (works with any tool selected).
