@@ -1,6 +1,8 @@
 //! wgpu renderer: HDR scene (terrain, defenses, decals, troops, effects),
 //! bloom, and tonemapped composite onto the output target.
 
+mod lightning;
+
 use crate::camera::Camera;
 use crate::sim::fx::{Decal, PKind, Tracer};
 use crate::sim::world::{F_AIR, F_HEALING};
@@ -826,10 +828,15 @@ impl Renderer {
         for p in world.fx.particles.iter().filter(|p| p.kind.additive()) {
             self.fx_scratch.push(particle_instance(&p.back(ago)));
         }
+        let bolts = world.tracers.iter().filter(|tr| tr.style == 4).count();
         for tr in &world.tracers {
             let tr = &Tracer { t: (tr.t - ago).max(0.0), ..*tr };
             if tr.style == 3 {
                 push_lightning(&mut self.fx_scratch, tr);
+                continue;
+            }
+            if tr.style == 4 {
+                lightning::push(&mut self.fx_scratch, tr, bolts);
                 continue;
             }
             let k = (tr.t / tr.dur).min(1.0);
@@ -972,7 +979,8 @@ fn particle_instance(p: &crate::sim::fx::Particle) -> FxInstance {
     }
 }
 
-/// A jagged, fading lightning bolt along a tracer (speedster trail or thrown bolt).
+/// A jagged, fading lightning bolt along a tracer (a speedster's trail or
+/// thrown bolt; Zeus's are in lightning.rs).
 fn push_lightning(out: &mut Vec<FxInstance>, tr: &crate::sim::fx::Tracer) {
     let fade = 1.0 - (tr.t / tr.dur).min(1.0);
     let d = tr.to - tr.from;

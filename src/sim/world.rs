@@ -2157,7 +2157,7 @@ impl World {
             if trs[i].t >= trs[i].dur {
                 let tr = trs.swap_remove(i);
                 let dir = (tr.to - tr.from).normalize_or_zero();
-                if tr.style == 3 {
+                if tr.style >= 3 {
                     // Lightning (speedster trail / thrown bolt): purely visual.
                 } else if tr.splash > 0.0 {
                     self.explode(tr.to, tr.splash, tr.dmg, tr.team, tr.pierce, tr.target);

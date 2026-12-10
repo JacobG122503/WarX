@@ -41,6 +41,19 @@ fn vs_fx(@builtin(vertex_index) vi: u32, inst: FIn) -> FOut {
         o.extra = vec2<f32>(inst.fade, pad / len);
         // Energy conservation when widened to stay visible at far zoom.
         o.color.a = inst.color.a * clamp(inst.width / w, 0.15, 1.0);
+    } else if (inst.kind == 6u) {
+        // A piece of a lightning bolt. It overlaps the next one a little, and
+        // the two fade into each other there (see fs_fx).
+        let w = max(inst.width, 0.8 / g.zoom);
+        let ab = inst.b - inst.a;
+        let len = max(length(ab), 1e-4);
+        let d = ab / len;
+        let pad = min(w, len * 0.5);
+        let s = mix(-pad, len + pad, c.x * 0.5 + 0.5);
+        o.clip = world_to_clip(inst.a + d * s + vec2<f32>(-d.y, d.x) * c.y * w * 3.0);
+        o.uv = vec2<f32>(s / pad, c.y * 3.0);
+        o.extra = vec2<f32>(len / pad, 0.0);
+        o.color.a = inst.color.a * clamp(inst.width / w, 0.2, 1.0);
     } else {
         let r = max(inst.width, 0.8 / g.zoom);
         o.clip = world_to_clip(inst.a + c * r);
@@ -66,6 +79,10 @@ fn fs_fx(in: FOut) -> @location(0) vec4<f32> {
             along = 1.0 - smoothstep(1.0, 1.0 + in.extra.y, t);
         }
         let i = (core + halo) * along * col.a;
+        return vec4<f32>(col.rgb * i, 0.0);
+    } else if (in.kind == 6u) {
+        let along = clamp(uv.x * 0.5 + 0.5, 0.0, 1.0) * clamp((in.extra.x - uv.x) * 0.5 + 0.5, 0.0, 1.0);
+        let i = exp(-uv.y * uv.y * 1.3) * along * col.a;
         return vec4<f32>(col.rgb * i, 0.0);
     } else if (in.kind == 2u) {
         // Smoke / dust puff.

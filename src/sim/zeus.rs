@@ -192,7 +192,7 @@ impl World {
                 len: 0.0,
                 splash: 0.0,
                 pierce: 0.0,
-                style: 3,
+                style: 4,
             });
         }
     }
@@ -241,9 +241,7 @@ impl World {
         }
         let dir = (tu.pos - su.pos).normalize_or(su.dir);
         let hand = su.pos + dir * st.radius * 1.2 + Vec2::new(-dir.y, dir.x) * st.radius * 0.7;
-        self.arc(hand, tu.pos, su.team, 0.2, 0.3);
-        // A thinner one twisting around it.
-        self.arc(hand + dir * 0.3, tu.pos - dir * 0.4, su.team, 0.08, 0.36);
+        self.arc(hand, tu.pos, su.team, 0.24, 0.42);
         self.rumble(tu.pos, SoundKind::Thunder);
         self.blast(tu.pos, st.splash, st.damage, su.team, st.pierce, t as u32, Hit::Bolt);
 
@@ -259,7 +257,7 @@ impl World {
             struck.push(j);
             let o = self.units[j as usize];
             let armor = o.kind.stats().armor * (1.0 - st.pierce);
-            self.arc(from, o.pos, su.team, 0.11, 0.3);
+            self.arc(from, o.pos, su.team, 0.14, 0.36);
             self.damage_unit(j as usize, CHAIN_DMG * (1.0 - armor), su.team, (o.pos - from).normalize_or_zero(), Hit::Bolt);
             from = o.pos;
         }
@@ -291,7 +289,7 @@ impl World {
                 let (j, _) = self.tgrid.nearest(&self.units, spot, 7.0, foes, false, |j, _| self.units[j as usize].hp > 0.0);
                 let at = if j == NONE { spot } else { self.units[j as usize].pos };
                 let sky = at + Vec2::new(rr(&mut self.rng, -5.0, 5.0), -26.0);
-                self.arc(sky, at, storm.team, 0.2, 0.28);
+                self.arc(sky, at, storm.team, 0.24, 0.42);
                 self.rumble(at, SoundKind::Thunder);
                 self.blast(at, STRIKE_RADIUS, STRIKE_DMG, storm.team, 0.5, NONE, Hit::Bolt);
             }
@@ -336,7 +334,7 @@ impl World {
     /// Up in one bolt and down in another.
     pub(super) fn ride(&mut self, from: Vec2, to: Vec2, team: u8) {
         for p in [from, to] {
-            self.arc(p + Vec2::new(3.0, -28.0), p, team, 0.3, 0.35);
+            self.arc(p + Vec2::new(3.0, -28.0), p, team, 0.34, 0.5);
             self.bolt_fx(p, 4.0, team);
         }
         self.rumble(to, SoundKind::Thunder);
