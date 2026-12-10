@@ -19,6 +19,7 @@ pub enum Kind {
     Shardbearer = 12,
     Barracks = 13,
     Bomber = 14,
+    Scout = 15,
 }
 
 pub struct Stats {
@@ -65,7 +66,7 @@ pub struct Stats {
     pub regen: f32,
 }
 
-pub const KIND_COUNT: usize = 15;
+pub const KIND_COUNT: usize = 16;
 
 pub static STATS: [Stats; KIND_COUNT] = [
     Stats {
@@ -460,6 +461,33 @@ pub static STATS: [Stats; KIND_COUNT] = [
         repair: 0.0,
         regen: 0.0,
     },
+    // Finds the enemy and runs back to tell its army; see scout_look() and
+    // scout_move() in sim/world.rs. `acquire` is how far the binoculars see.
+    Stats {
+        name: "Scout",
+        blurb: "Roams the map with binoculars, then runs back to tell its army where the enemy is. Weak pistol.",
+        hp: 80.0,
+        speed: 12.0,
+        radius: 0.45,
+        range: 20.0,
+        acquire: 220.0,
+        damage: 9.0,
+        cooldown: 1.2,
+        burst: 1,
+        burst_interval: 0.0,
+        accuracy: 0.4,
+        armor: 0.0,
+        bullet_speed: 240.0,
+        melee: false,
+        heal: 0.0,
+        wall_damage: 6.0,
+        splash: 0.0,
+        pierce: 0.0,
+        min_range: 0.0,
+        indirect: false,
+        repair: 0.0,
+        regen: 0.0,
+    },
 ];
 
 impl Kind {
@@ -481,6 +509,7 @@ impl Kind {
     pub fn hotkey(self) -> String {
         match self {
             Kind::Bomber => "K".into(),
+            Kind::Scout => "N".into(),
             Kind::Barracks => "B".into(),
             _ => Self::DIGITS.iter().position(|k| *k == self).map(|i| ((i + 1) % 10).to_string()).unwrap_or_default(),
         }
@@ -493,6 +522,7 @@ impl Kind {
         Kind::Swordsman,
         Kind::Heavy,
         Kind::Medic,
+        Kind::Scout,
         Kind::Rocket,
         Kind::Engineer,
         Kind::Bomber,
@@ -537,6 +567,12 @@ impl Kind {
     #[inline]
     pub fn is_special(self) -> bool {
         matches!(self, Kind::Flash | Kind::Reaper | Kind::Shardbearer)
+    }
+
+    /// Troops that fight on the front line, for support troops to stay behind.
+    #[inline]
+    pub fn is_fighter(self) -> bool {
+        !self.is_static() && !matches!(self, Kind::Medic | Kind::Engineer | Kind::Flash | Kind::Bomber | Kind::Scout)
     }
 
     /// Armor against blades and fists. Most armor only half-stops a blade;

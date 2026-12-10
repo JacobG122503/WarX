@@ -2,19 +2,28 @@
 //!
 //! Format (little endian):
 //!   b"WARX", version u32, nav_w u32, unit_count u32,
-//!   unit_count × { pos f32×2, dir f32×2, team u8, kind u8, garrison u8 },
-//!   nav_w² tile bytes
-//! (Version 1 files have no garrison byte; they still load.)
+//!   unit_count × { pos f32×2, dir f32×2, team u8, kind u8, garrison u8,
+//!                  intel u8, squad u32, slot f32×2 },
+//!   nav_w² tile bytes,
+//!   squad_count u32,
+//!   squad_count × { group u32, pos f32×2, facing f32×2, station f32×2,
+//!                   half f32×2, spacing f32, kind u8, team u8 }
+//! Older files still load: version 1 units end after `kind`, version 2 units
+//! after `garrison`, and neither has squads.
 
 use crate::sim::world::EMPTY_GARRISON;
-use crate::sim::{Kind, Tile, World, NAV_W};
+use crate::sim::squads::Squad;
+use crate::sim::{Kind, Tile, World, MAX_TEAMS, NAV_W, NONE};
 use glam::Vec2;
 use std::fs;
 use std::io;
 use std::path::PathBuf;
 
 const MAGIC: &[u8; 4] = b"WARX";
-const VERSION: u32 = 2;
+const VERSION: u32 = 3;
+/// Bytes per unit, by version.
+const UNIT_SIZE: [usize; 3] = [18, 19, 32];
+const SQUAD_SIZE: usize = 42;
 const EXT: &str = "warx";
 
 pub fn dir() -> PathBuf {
@@ -69,7 +78,7 @@ pub fn exists(name: &str) -> bool {
 }
 
 pub fn save(name: &str, world: &World) -> io::Result<()> {
-    let mut buf = Vec::with_capacity(16 + world.units.len() * 18 + NAV_W * NAV_W);
+    let mut buf = Vec::with_capacity(16 + world.units.len() * UNIT_SIZE[2] + NAV_W * NAV_W);
     buf.extend_from_slice(MAGIC);
     buf.extend_from_slice(&VERSION.to_le_bytes());
     buf.extend_from_slice(&(NAV_W as u32).to_le_bytes());
@@ -81,8 +90,23 @@ pub fn save(name: &str, world: &World) -> io::Result<()> {
         buf.push(u.team);
         buf.push(u.kind as u8);
         buf.push(u.garrison);
+        buf.push(u.omni as u8);
+        buf.extend_from_slice(&u.squad.to_le_bytes());
+        buf.extend_from_slice(&u.slot.x.to_le_bytes());
+        buf.extend_from_slice(&u.slot.y.to_le_bytes());
     }
     buf.extend_from_slice(&world.walls.tile);
+    buf.extend_from_slice(&(world.squads.len() as u32).to_le_bytes());
+    for q in &world.squads {
+        buf.extend_from_slice(&q.group.to_le_bytes());
+        for v in [q.pos, q.facing, q.station, q.half] {
+            buf.extend_from_slice(&v.x.to_le_bytes());
+            buf.extend_from_slice(&v.y.to_le_bytes());
+        }
+        buf.extend_from_slice(&q.spacing.to_le_bytes());
+        buf.push(q.kind as u8);
+        buf.push(q.team);
+    }
     fs::create_dir_all(dir())?;
     // Write to a temp file then rename, so a crash never leaves half a preset.
     let path = path_for(name);
@@ -111,10 +135,11 @@ pub fn load(name: &str, world: &mut World) -> io::Result<usize> {
         return Err(bad("not a WarX preset"));
     }
     let version = u32_of(take(4)?);
-    if version != 1 && version != VERSION {
+    if !(1..=VERSION).contains(&version) {
         return Err(bad("preset was saved by a different version"));
     }
-    let rec = if version == 1 { 18 } else { 19 };
+    let rec = UNIT_SIZE[version as usize - 1];
+    let vec_of = |b: &[u8]| Vec2::new(f32_of(&b[0..4]), f32_of(&b[4..8]));
     if u32_of(take(4)?) as usize != NAV_W {
         return Err(bad("preset was saved for a different map size"));
     }
@@ -125,9 +150,32 @@ pub fn load(name: &str, world: &mut World) -> io::Result<usize> {
         let pos = Vec2::new(f32_of(&b[0..4]), f32_of(&b[4..8]));
         let dir = Vec2::new(f32_of(&b[8..12]), f32_of(&b[12..16]));
         let garrison = if rec > 18 { b[18] } else { EMPTY_GARRISON };
-        units.push((pos, dir, b[16], Kind::from_u8(b[17]).ok_or_else(|| bad("unknown troop type"))?, garrison));
+        let (omni, squad, slot) =
+            if rec > 19 { (b[19] != 0, u32_of(&b[20..24]), vec_of(&b[24..32])) } else { (true, NONE, Vec2::ZERO) };
+        let kind = Kind::from_u8(b[17]).ok_or_else(|| bad("unknown troop type"))?;
+        units.push((pos, dir, b[16], kind, garrison, omni, squad, slot));
     }
     let tiles = take(NAV_W * NAV_W)?.to_vec();
+    let mut squads = Vec::new();
+    if version >= 3 {
+        for _ in 0..u32_of(take(4)?) {
+            let b = take(SQUAD_SIZE)?;
+            if b[41] as usize >= MAX_TEAMS {
+                return Err(bad("unknown team"));
+            }
+            squads.push(Squad {
+                kind: Kind::from_u8(b[40]).ok_or_else(|| bad("unknown troop type"))?,
+                team: b[41],
+                group: u32_of(&b[0..4]),
+                pos: vec_of(&b[4..12]),
+                facing: vec_of(&b[12..20]),
+                station: vec_of(&b[20..28]),
+                half: vec_of(&b[28..36]),
+                spacing: f32_of(&b[36..40]),
+                ..Squad::default()
+            });
+        }
+    }
 
     world.clear_all();
     for (i, t) in tiles.iter().enumerate() {
@@ -136,8 +184,16 @@ pub fn load(name: &str, world: &mut World) -> io::Result<usize> {
         }
     }
     let mut placed = 0;
-    for (pos, dir, team, kind, garrison) in units {
+    world.squads = squads;
+    for (pos, dir, team, kind, garrison, omni, squad, slot) in units {
         if world.spawn(kind, team, pos, dir) {
+            let u = world.units.last_mut().unwrap();
+            u.omni = omni && kind != Kind::Scout;
+            if let Some(q) = world.squads.get_mut(squad as usize) {
+                u.squad = squad;
+                u.slot = slot;
+                q.full += 1;
+            }
             if kind == Kind::Barracks && Kind::from_u8(garrison).is_some_and(|k| k.can_garrison()) {
                 world.units.last_mut().unwrap().garrison = garrison;
             }
@@ -170,16 +226,32 @@ mod tests {
             assert!(w.spawn(*k, (i % 8) as u8, Vec2::new(100.0 + i as f32 * 3.0, 200.0), Vec2::X));
         }
         w.units.iter_mut().find(|u| u.kind == Kind::Barracks).unwrap().garrison = Kind::Swordsman as u8;
+        w.units[2].omni = false;
+        let pv = crate::scenarios::FormationPreview {
+            kind: Kind::Heavy,
+            team: 3,
+            a: Vec2::new(300.0, 300.0),
+            b: Vec2::new(340.0, 320.0),
+            spacing: 1.5,
+            block: 6,
+            facing: Vec2::X,
+        };
+        crate::scenarios::place_formation(&mut w, &pv);
         save("Test Layout", &w).unwrap();
         assert!(list().contains(&"Test Layout".to_string()));
 
         let mut w2 = World::new();
         w2.spawn(Kind::Heavy, 7, Vec2::new(500.0, 500.0), Vec2::Y);
-        assert_eq!(load("Test Layout", &mut w2).unwrap(), Kind::ALL.len());
-        assert_eq!(w2.units.len(), Kind::ALL.len());
+        assert_eq!(load("Test Layout", &mut w2).unwrap(), w.units.len());
+        assert_eq!(w2.units.len(), w.units.len());
         for (a, b) in w.units.iter().zip(&w2.units) {
             assert_eq!((a.pos, a.team, a.kind as u8, a.garrison), (b.pos, b.team, b.kind as u8, b.garrison));
         }
+        for (a, b) in w.units.iter().zip(&w2.units) {
+            assert_eq!((a.omni, a.squad, a.slot), (b.omni, b.squad, b.slot));
+        }
+        assert!(!w.squads.is_empty());
+        assert_eq!(format!("{:?}", w.squads), format!("{:?}", w2.squads));
         assert_eq!(w.walls.tile, w2.walls.tile);
         delete("Test Layout").unwrap();
         assert!(!exists("Test Layout"));

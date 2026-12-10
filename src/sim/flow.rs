@@ -8,8 +8,26 @@ use rayon::prelude::*;
 
 pub const UNREACHABLE: u16 = u16::MAX;
 
+/// Extra fields, after the one per team: the way to one particular team, to a
+/// team's own troops still waiting for news, and to ground it hasn't scouted.
+pub const TO_TEAM: usize = MAX_TEAMS;
+pub const TO_REPORT: usize = MAX_TEAMS * 2;
+pub const TO_EXPLORE: usize = MAX_TEAMS * 3;
+const FIELDS: usize = MAX_TEAMS * 4;
+
 pub struct FlowFields {
     pub dist: Vec<Vec<u16>>,
+    /// Extra fields that are up to date (bit per field).
+    pub ready: u32,
+}
+
+/// Which extra fields to compute, and what they lead to.
+pub struct Extra<'a> {
+    pub want: u32,
+    /// Per nav cell: teams with troops there who lack news their scouts have.
+    pub report: &'a [u8],
+    /// Per nav cell: teams for whom this is unscouted ground.
+    pub explore: &'a [u8],
 }
 
 const ORTH: u32 = 2;
@@ -19,18 +37,46 @@ const NB: usize = 16;
 
 impl FlowFields {
     pub fn new() -> Self {
-        Self { dist: (0..MAX_TEAMS).map(|_| vec![UNREACHABLE; NAV_W * NAV_W]).collect() }
+        Self { dist: (0..FIELDS).map(|i| if i < MAX_TEAMS { vec![UNREACHABLE; NAV_W * NAV_W] } else { Vec::new() }).collect(), ready: 0 }
     }
 
     /// Recompute fields for every team present. `occ` is the per-cell team mask.
-    pub fn compute(&mut self, walls: &Walls, occ: &[u8], present: u8) {
-        self.dist.par_iter_mut().enumerate().for_each(|(team, d)| {
-            if present & (1 << team) == 0 {
-                return;
+    pub fn compute(&mut self, walls: &Walls, occ: &[u8], present: u8, extra: &Extra) {
+        self.dist.par_iter_mut().enumerate().for_each(|(i, d)| {
+            let bit = 1u8 << (i % MAX_TEAMS);
+            if i < MAX_TEAMS {
+                if present & bit != 0 {
+                    dial(d, walls, occ, present & !bit);
+                }
+            } else if extra.want & (1 << i) != 0 {
+                if d.is_empty() {
+                    d.resize(NAV_W * NAV_W, UNREACHABLE);
+                }
+                let goals = match i - i % MAX_TEAMS {
+                    TO_TEAM => occ,
+                    TO_REPORT => extra.report,
+                    _ => extra.explore,
+                };
+                dial(d, walls, goals, bit);
             }
-            let enemies = present & !(1u8 << team);
-            dial(d, walls, occ, enemies);
         });
+        self.ready = extra.want;
+    }
+
+    /// The field a troop of `team` follows to the nearest enemy it knows of:
+    /// the team's own if it knows of them all. None if it knows of nobody.
+    pub fn way(&self, team: usize, known: u8, enemies: u8, p: Vec2) -> Option<usize> {
+        if known == 0 {
+            None
+        } else if known == enemies {
+            Some(team)
+        } else {
+            (0..MAX_TEAMS)
+                .filter(|t| known & (1 << t) != 0)
+                .map(|t| TO_TEAM + t)
+                .filter(|i| self.ready & (1 << i) != 0)
+                .min_by_key(|i| self.dist_at(*i, p))
+        }
     }
 
     #[inline]

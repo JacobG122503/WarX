@@ -270,6 +270,7 @@ impl App {
             KeyCode::KeyV => game.select(Tool::Defense(Tile::Wire)),
             KeyCode::KeyG => game.select(Tool::Defense(Tile::HalfWall)),
             KeyCode::KeyB => game.select(Tool::Troop(Kind::Barracks)),
+            KeyCode::KeyN => game.select(Tool::Troop(Kind::Scout)),
             KeyCode::KeyK => game.select(Tool::Troop(Kind::Bomber)),
             KeyCode::KeyX => game.select(Tool::Erase),
             KeyCode::KeyT => game.select(Tool::Convert),
@@ -495,6 +496,7 @@ fn screenshot(args: &[String]) {
         "heroes" => scenarios::heroes_test(&mut game.world),
         "barracks" => scenarios::barracks_test(&mut game.world),
         "formation" => scenarios::formation_test(&mut game.world),
+        "scouts" => scenarios::scout_test(&mut game.world),
         "bombers" => scenarios::bombers_test(&mut game.world),
         _ => game.load_demo(),
     }

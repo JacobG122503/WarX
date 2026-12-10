@@ -23,14 +23,20 @@ struct UOut {
 
 const EXT: f32 = 2.6;
 const MIN_PX: f32 = 1.15;
+// An exclamation mark over a troop's head.
+const MARK: u32 = 200u;
 
 @vertex
 fn vs_unit(@builtin(vertex_index) vi: u32, inst: UIn) -> UOut {
     let c = quad_corner(vi);
-    let rpx = max(inst.radius * g.zoom, MIN_PX);
+    let mark = (inst.kind_flags & 255u) == MARK;
+    // Marks carry their smallest on-screen size in hp and the radius of the
+    // troop underneath in hit, and float just above it.
+    let rpx = max(inst.radius * g.zoom, select(MIN_PX, inst.hp, mark));
     let rr = rpx / g.zoom;
     var o: UOut;
-    o.clip = world_to_clip(inst.pos + c * EXT * rr);
+    let lift = select(0.0, max(inst.hit, MIN_PX / g.zoom) + 1.9 * rr, mark);
+    o.clip = world_to_clip(inst.pos - vec2<f32>(0.0, lift) + c * EXT * rr);
     o.q = c * EXT;
     o.dir = inst.dir;
     o.team = inst.team;
@@ -41,7 +47,7 @@ fn vs_unit(@builtin(vertex_index) vi: u32, inst: UIn) -> UOut {
 
 @fragment
 fn fs_shadow(in: UOut) -> @location(0) vec4<f32> {
-    if (((in.kind_flags >> 8u) & 128u) != 0u) {
+    if (((in.kind_flags >> 8u) & 128u) != 0u || (in.kind_flags & 255u) == MARK) {
         return vec4<f32>(0.0);
     }
     let rpx = in.misc.w;
@@ -88,6 +94,23 @@ fn fs_unit(in: UOut) -> @location(0) vec4<f32> {
     let q = in.q / select(1.0, 1.25, (flags & 64u) != 0u);
     let team = g.team[in.team].rgb;
     let body_d = length(q) - 1.0;
+
+    if (kind == MARK) {
+        if (rpx < 1.6) {
+            return vec4<f32>(0.0);
+        }
+        // Pops in a little oversized, fades at the end.
+        let p = in.q / (1.0 + 0.45 * smoothstep(0.8, 1.0, flash) * (1.0 - smoothstep(0.98, 1.0, flash)));
+        let w = mix(0.2, 0.36, clamp((0.6 - p.y) / 2.2, 0.0, 1.0));
+        let bar = sd_box(p - vec2<f32>(0.0, -0.5), vec2<f32>(w, 1.05)) - 0.08;
+        let dot_ = length(p - vec2<f32>(0.0, 1.25)) - 0.36;
+        let d = min(bar, dot_);
+        let fade = smoothstep(0.0, 0.35, flash);
+        var m = vec4<f32>(0.0);
+        m = over(m, vec3<f32>(0.02, 0.015, 0.01), cov(d - 0.26, aa));
+        m = over(m, vec3<f32>(1.0, 0.72, 0.06), cov(d, aa));
+        return m * fade;
+    }
 
     // Placement preview: faint outline where the troop will stand.
     if ((flags & 128u) != 0u) {
@@ -352,6 +375,20 @@ fn fs_unit(in: UOut) -> @location(0) vec4<f32> {
             let pulse = 0.7 + 0.3 * sin(g.time * 5.0);
             col = vec4<f32>(col.rgb + vec3<f32>(0.9, 1.6, 2.6) * inside * pulse * (0.6 - hp) * 2.0, col.a);
         }
+    } else if (kind == 15u) {
+        // Scout: wide-brimmed hat, both hands holding binoculars up.
+        for (var k = -1.0; k <= 1.0; k += 2.0) {
+            let tube = sd_box(f - vec2<f32>(0.98, 0.2 * k), vec2<f32>(0.3, 0.1)) - 0.05;
+            col = over(col, gunmetal, cov(tube, aa));
+            col = over(col, vec3<f32>(0.25, 0.55, 0.8), cov(length((f - vec2<f32>(1.32, 0.2 * k)) / vec2<f32>(0.5, 1.0)) - 0.12, aa));
+            col = over(col, vec3<f32>(0.42, 0.26, 0.17), cov(length(f - vec2<f32>(0.78, 0.42 * k)) - 0.16, aa));
+        }
+        let hp_ = f - vec2<f32>(-0.08, 0.0);
+        let hl = clamp(dot(hp_ / 0.7, L), -1.0, 1.0);
+        col = over(col, vec3<f32>(0.19, 0.14, 0.07) * (0.85 + 0.35 * hl), cov(length(hp_) - 0.72, aa));
+        col = over(col, team * 0.8, cov(abs(length(hp_) - 0.42) - 0.05, aa));
+        col = over(col, vec3<f32>(0.26, 0.20, 0.10) * (0.85 + 0.45 * hl), cov(length(hp_) - 0.37, aa));
+        col = muzzle_glow(col, f, vec2<f32>(1.2, 0.45), flash, 0.4);
     } else if (kind == 14u) {
         // Suicide bomber: sticks of explosive strapped across the chest with a
         // blinking light, dark balaclava.

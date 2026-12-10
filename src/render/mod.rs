@@ -12,6 +12,8 @@ use wgpu::util::DeviceExt;
 const HDR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 const DECAL_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 const DECAL_RES: u32 = 4096;
+/// Not a troop: an exclamation mark floating over one (see units.wgsl).
+const MARK_KIND: u32 = 200;
 /// Instance flag (in the high byte of kind_flags): placement preview ghost.
 const GHOST_FLAG: u8 = 128;
 
@@ -725,6 +727,24 @@ impl Renderer {
                 kind_flags: u.kind as u32 | (((u.flags & (F_HEALING | F_AIR)) as u32) << 8) | barracks_bits(u),
                 flash: u.flash,
                 hit: u.hit,
+            })
+        }));
+        // Exclamation marks over troops that just heard (or carry) news. A
+        // scout's stays readable however far out the camera is.
+        self.units_scratch.par_extend(world.units.par_iter().filter(|u| u.alert > 0.0).filter_map(|u| {
+            if u.pos.x < view_min.x || u.pos.y < view_min.y || u.pos.x > view_max.x || u.pos.y > view_max.y {
+                return None;
+            }
+            let scout = u.kind == crate::sim::Kind::Scout;
+            Some(UnitInstance {
+                pos: u.pos.to_array(),
+                dir: [0.0, -1.0],
+                radius: if scout { 0.8 } else { 0.42 },
+                hp: if scout { 7.0 } else { 0.0 },
+                team: u.team as u32,
+                kind_flags: MARK_KIND,
+                flash: u.alert,
+                hit: u.kind.stats().radius,
             })
         }));
         // Ghost outlines for a formation being dragged out.

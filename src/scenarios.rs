@@ -72,7 +72,7 @@ pub fn preview_count(pv: &FormationPreview) -> usize {
 /// Place a formation for real. Returns the count spawned.
 pub fn place_formation(world: &mut World, pv: &FormationPreview) -> usize {
     let mut count = 0;
-    if pv.block == 0 || pv.kind.is_static() || pv.kind == Kind::Flash {
+    if pv.block == 0 || pv.kind.is_static() || matches!(pv.kind, Kind::Flash | Kind::Scout) {
         preview_positions(pv, |p| count += world.place(pv.kind, pv.team, p, pv.facing) as usize);
         return count;
     }
@@ -91,17 +91,10 @@ pub fn place_formation(world: &mut World, pv: &FormationPreview) -> usize {
                 team: pv.team,
                 group,
                 pos: center,
-                vel: Vec2::ZERO,
                 facing: pv.facing,
                 station: center - mid,
-                half: Vec2::ZERO,
                 spacing: pv.spacing.max(min_spacing(pv.kind)),
-                full: 0,
-                count: 0,
-                fd: 0,
-                halted: false,
-                pressed: false,
-                broken: false,
+                ..Squad::default()
             });
             world.squads.len() as u32 - 1
         });
@@ -339,6 +332,19 @@ pub fn formation_test(world: &mut World) {
     block(Kind::Infantry, 0, -120.0, -85.0, Vec2::X);
     block(Kind::Medic, 0, -128.0, -125.0, Vec2::X);
     fill_rect(world, Kind::Infantry, 1, Vec2::new(m + 50.0, m - 45.0), Vec2::new(m + 75.0, m + 45.0), 1.4, -Vec2::X);
+    world.recount();
+}
+
+/// A big army without intel behind a wall, its scout, and enemies out of sight.
+pub fn scout_test(world: &mut World) {
+    world.clear_all();
+    let m = MAP_SIZE * 0.5;
+    world.walls.paint_line(Vec2::new(m + 20.0, m - 40.0), Vec2::new(m + 20.0, m + 25.0), 1.0, Tile::Wall);
+    world.place_intel = false;
+    fill_rect(world, Kind::Infantry, 0, Vec2::new(m - 60.0, m - 30.0), Vec2::new(m, m + 30.0), 1.5, Vec2::X);
+    world.place(Kind::Scout, 0, Vec2::new(m + 10.0, m), Vec2::X);
+    world.place_intel = true;
+    fill_rect(world, Kind::MgNest, 1, Vec2::new(m + 260.0, m - 20.0), Vec2::new(m + 264.0, m + 20.0), 8.0, -Vec2::X);
     world.recount();
 }
 

@@ -142,6 +142,15 @@ fn paint_kind_icon(p: &egui::Painter, c: Pos2, r: f32, kind: Kind, team: Color32
     p.circle_stroke(c, r, Stroke::new(1.0_f32, team.linear_multiply(0.4)));
     match kind {
         Kind::Barracks => {}
+        Kind::Scout => {
+            // Wide-brimmed hat and binoculars held out in front.
+            for y in [-0.24, 0.24] {
+                p.line_segment([c + Vec2::new(r * 0.7, r * y), c + Vec2::new(r * 1.45, r * y)], Stroke::new(r * 0.34, gun));
+                p.circle_filled(c + Vec2::new(r * 1.45, r * y), r * 0.15, Color32::from_rgb(120, 190, 230));
+            }
+            p.circle_filled(c - Vec2::new(r * 0.1, 0.0), r * 0.72, Color32::from_rgb(122, 104, 66));
+            p.circle_filled(c - Vec2::new(r * 0.1, 0.0), r * 0.42, Color32::from_rgb(150, 130, 86));
+        }
         Kind::Bomber => {
             // Sticks of explosive across the chest, red light.
             for k in -1..=1 {
@@ -697,6 +706,7 @@ fn left_panel(ctx: &egui::Context, game: &mut Game) {
                 ("1–9, 0", "troops"),
                 ("Z  /  G", "wall / half wall"),
                 ("C  /  V", "sandbags / wire"),
+                ("N", "scout"),
                 ("K", "suicide bomber"),
                 ("B", "barracks"),
                 ("X", "eraser"),
@@ -730,6 +740,8 @@ fn troop_subtitle(kind: Kind) -> String {
         format!("HP {}  ·  leaps  ·  {:.1} m/s", s.hp as i32, s.speed)
     } else if kind == Kind::Shardbearer {
         format!("HP {}  ·  cuts walls  ·  regrows", s.hp as i32)
+    } else if kind == Kind::Scout {
+        format!("HP {}  ·  sees {} m  ·  {:.1} m/s", s.hp as i32, s.acquire as i32, s.speed)
     } else if kind == Kind::Bomber {
         format!("HP {}  ·  {} m blast  ·  {:.1} m/s", s.hp as i32, s.splash, s.speed)
     } else if s.melee {
@@ -750,7 +762,7 @@ fn troop_subtitle(kind: Kind) -> String {
 /// Placement options for the selected tool, in a small window at the top left
 /// of the map, under the title bar. It goes away with the tool once something is placed.
 fn tool_options(ctx: &egui::Context, game: &mut Game) {
-    if !matches!(game.tool, Tool::Troop(k) if !k.is_building()) && !matches!(game.tool, Tool::Defense(_)) {
+    if !matches!(game.tool, Tool::Troop(_) | Tool::Defense(_)) {
         return;
     }
     let free = ctx.available_rect().shrink(10.0);
@@ -774,6 +786,14 @@ fn tool_options(ctx: &egui::Context, game: &mut Game) {
                     if let Tool::Defense(_) = game.tool {
                         segmented(ui, &mut game.wall_line, &[(true, "Line"), (false, "Paint")]);
                         slider_row(ui, "Thickness", egui::Slider::new(&mut game.wall_radius, 1.0..=8.0).suffix(" m"));
+                        return;
+                    }
+                    let Tool::Troop(kind) = game.tool else { return };
+                    // Scouts go and find out; everyone else can start with it.
+                    if kind != Kind::Scout {
+                        ui.checkbox(&mut game.intel, "Intel");
+                    }
+                    if kind.is_building() {
                         return;
                     }
                     segmented(

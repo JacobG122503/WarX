@@ -26,7 +26,7 @@ const MEDIC_FAN_OUT: f32 = 55.0;
 /// How close blocks of an army come to the one in front before they wait.
 const QUEUE_GAP: f32 = 2.0;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, Default)]
 pub struct Squad {
     pub kind: Kind,
     pub team: u8,
@@ -46,6 +46,10 @@ pub struct Squad {
     pub count: u32,
     /// Walking distance from the anchor to the enemy.
     pub fd: u16,
+    /// Enemy teams anyone in the block knows the whereabouts of, and the flow
+    /// field that leads to them.
+    pub known: u8,
+    pub way: Option<usize>,
     /// Halted to fire (or to hold cover).
     pub halted: bool,
     /// A block behind is waiting for this one to make room.
@@ -80,6 +84,7 @@ struct Tally {
     healing: u32,
     holding: u32,
     in_place: u32,
+    known: u8,
 }
 
 #[derive(Default)]
@@ -149,6 +154,7 @@ pub fn update(squads: &mut Vec<Squad>, f: &Field) {
         let q = &squads[u.squad as usize];
         let t = &mut tally[u.squad as usize];
         t.count += 1;
+        t.known |= u.known();
         t.contact += (u.flags & F_CONTACT != 0) as u32;
         t.engaged += (u.flags & F_ENGAGED != 0) as u32;
         t.healing += (u.flags & F_HEALING != 0) as u32;
@@ -162,7 +168,10 @@ pub fn update(squads: &mut Vec<Squad>, f: &Field) {
             q.full = t.count;
         }
         q.count = t.count;
-        q.fd = f.flow.dist_at(q.team as usize, q.pos);
+        let enemies = f.present & !(1u8 << q.team);
+        q.known = t.known & enemies;
+        q.way = f.flow.way(q.team as usize, q.known, enemies, q.pos);
+        q.fd = f.flow.dist_at(q.way.unwrap_or(q.team as usize), q.pos);
         let n = t.count as f32;
         let s = q.kind.stats();
         if !q.broken {
@@ -172,7 +181,7 @@ pub fn update(squads: &mut Vec<Squad>, f: &Field) {
                 || n < q.full as f32 * MIN_STRENGTH
                 || t.contact as f32 >= (n * limit).max(1.0)
                 || (q.kind == Kind::Medic
-                    && (t.healing as f32 > n * 0.2 || (q.fd != UNREACHABLE && (q.fd as f32) < MEDIC_FAN_OUT)));
+                    && (t.healing as f32 > n * 0.2 || (q.way.is_some() && (q.fd as f32) < MEDIC_FAN_OUT)));
         }
         let engaged = t.engaged as f32;
         let firing = if q.halted { engaged > n * 0.25 } else { engaged >= n * 0.5 };
@@ -185,11 +194,11 @@ pub fn update(squads: &mut Vec<Squad>, f: &Field) {
         g.total += 1;
         if q.broken {
             g.broken += (t.count > 0 || q.full > 0) as u32;
-        } else {
+        } else if let Some(way) = q.way {
             g.engaged |= t.engaged > 0;
             g.marching += 1;
             g.center += q.pos - q.station;
-            g.dir += f.flow.dir(q.team as usize, q.pos, f.walls).unwrap_or(Vec2::ZERO);
+            g.dir += f.flow.dir(way, q.pos, f.walls).unwrap_or(Vec2::ZERO);
         }
     }
     for g in groups.values_mut() {
@@ -225,15 +234,13 @@ pub fn update(squads: &mut Vec<Squad>, f: &Field) {
 fn march(i: usize, q: &Squad, t: &Tally, g: &Group, squads: &[Squad], near: &Near, f: &Field) -> (Squad, u32) {
     let mut n = *q;
     let mut waiting = NONE;
-    let team = q.team as usize;
-    let enemies = f.present & !(1u8 << team);
-    let toward = nearest_enemy_army(f.centroids, enemies, q.pos).and_then(|p| (p - q.pos).try_normalize());
+    let toward = nearest_enemy_army(f.centroids, q.known, q.pos).and_then(|p| (p - q.pos).try_normalize());
     if let Some(d) = toward {
         n.facing = d;
     }
 
     let mut want = Vec2::ZERO;
-    if enemies != 0 && !q.halted && !support_waits(q, f) {
+    if let Some(way) = q.way.filter(|_| !q.halted && !support_waits(q, f)) {
         let speed = q.kind.stats().speed;
         // Slow down for troops that fell behind, but never stop for them.
         let in_place = t.in_place as f32 / t.count.max(1) as f32;
@@ -242,7 +249,7 @@ fn march(i: usize, q: &Squad, t: &Tally, g: &Group, squads: &[Squad], near: &Nea
             // Shut in: go up to the wall facing the enemy and stand there.
             toward.filter(|d| clear_ahead(q, *d, f.walls, 1.5))
         } else {
-            f.flow.dir(team, q.pos, f.walls)
+            f.flow.dir(way, q.pos, f.walls)
         };
         if let Some(own) = own {
             let in_step = g.dir != Vec2::ZERO && own.dot(g.dir) > 0.5 && clear_ahead(q, g.dir, f.walls, 7.0);
@@ -315,10 +322,7 @@ fn support_waits(q: &Squad, f: &Field) -> bool {
             let o = &f.units[j as usize];
             (d2.sqrt() + f.flow.dist_at(q.team as usize, o.pos) as f32).powi(2)
         },
-        |j, _| {
-            let k = f.units[j as usize].kind;
-            !matches!(k, Kind::Medic | Kind::Engineer | Kind::Flash | Kind::Bomber) && !k.is_static()
-        },
+        |j, _| f.units[j as usize].kind.is_fighter(),
     );
     j != NONE && (q.fd as f32) < f.flow.dist_at(q.team as usize, f.units[j as usize].pos) as f32 + depth + 4.0
 }

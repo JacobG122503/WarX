@@ -24,6 +24,7 @@ The first build takes a minute or two. After that it's fast.
 | 1–7 | Infantry, Sniper, Swordsman, Heavy, Medic, Rocket Soldier, Engineer |
 | 8 / 9 / 0 | Tank, MG Nest, Mortar Nest |
 | Z / G / C / V / X | Wall, Half Wall, Sandbags, Barbed Wire, Eraser |
+| N | Scout |
 | K | Suicide Bomber |
 | B | Barracks |
 | T | Convert Team: drag a box over troops to switch them to the selected team |
@@ -55,6 +56,17 @@ Troops spread out over the enemy line rather than all going for the nearest few 
 enemies straight ahead and ones few others are already fighting, so fronts meet as lines instead of
 wedges.
 
+## Intel
+
+Troops placed with **Intel** checked (the default) know where every enemy is and go after them.
+
+Troops placed without it stay where they are until they see an enemy or are told about one. Scouts
+always start without intel and go looking. When one spots an enemy army, an exclamation mark appears
+over its head and it runs back to tell its own troops. Everyone within 12 m hears it, and troops who
+know pass it on to others within 7 m, so the news spreads through a big army in seconds. They then
+attack the team that was found, and only that team. If the scout dies on the way back, the news is lost.
+Seeing an enemy scout doesn't reveal where its army is.
+
 ## Presets
 
 Place your troops and defenses, type a name under **Presets** in the left menu, and press **Save** (or Enter).
@@ -70,6 +82,8 @@ Presets are stored in `~/Library/Application Support/WarX/presets/`.
 - **Heavy**: LMG gunner that fires 8-round bursts. Slow and armored.
 - **Medic**: heals wounded allies from up to 6 m away, worst hurt first. It works a few metres behind
   the front line and backs off when enemies get through. Carries a weak pistol.
+- **Scout**: runs around the map with binoculars that see 220 m, keeping clear of enemies. See
+  [Intel](#intel). Enemies drop everything to kill a scout they can see.
 - **Rocket Soldier**: anti-armor rockets that wreck tanks and nests, but are poor against infantry.
   Picks armored targets first.
 - **Engineer**: builds and repairs. It constantly weighs what's most useful: repairing a damaged
