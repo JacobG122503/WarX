@@ -37,7 +37,7 @@ The first build takes a minute or two. After that it's fast.
 | M | Mute / unmute |
 
 The game opens zoomed in close enough to see individual soldiers. Press F to see the whole map.
-Picking a troop or defense opens its placement options in a small window beside the menu. Troops have
+Picking a troop or defense opens its placement options in a small window at the top right of the map. Troops have
 four placement modes:
 
 - **Box** (default): drag a rectangle and it fills with a grid of troops.

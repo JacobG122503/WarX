@@ -300,9 +300,6 @@ fn tool_card(
 ) -> egui::Response {
     let w = ui.available_width();
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 44.0), Sense::click());
-    if selected {
-        ui.ctx().data_mut(|d| d.insert_temp(selected_card_id(), rect));
-    }
     let p = ui.painter();
     let bg = if selected {
         ACCENT.linear_multiply(0.22)
@@ -333,9 +330,11 @@ fn tool_card(
 fn slider_row(ui: &mut egui::Ui, label: &str, slider: egui::Slider<'_>) {
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 6.0;
-        let (r, _) = ui.allocate_exact_size(Vec2::new(64.0, 20.0), Sense::hover());
+        let (r, _) = ui.allocate_exact_size(Vec2::new(64.0, 28.0), Sense::hover());
         ui.painter().text(r.left_center(), egui::Align2::LEFT_CENTER, label, FontId::proportional(13.5), TEXT);
         ui.spacing_mut().slider_width = (ui.available_width() - 70.0).max(40.0);
+        // As tall as the value box, so slider and value line up.
+        ui.spacing_mut().interact_size.y = 28.0;
         ui.add(slider);
     });
 }
@@ -350,7 +349,7 @@ fn segmented<T: PartialEq + Copy>(ui: &mut egui::Ui, value: &mut T, options: &[(
             let sel = *value == *v;
             let text = RichText::new(*label).size(14.0).color(if sel { Color32::WHITE } else { TEXT });
             let b = egui::Button::new(text).fill(if sel { ACCENT.linear_multiply(0.35) } else { CARD_BG });
-            if ui.add_sized([bw, 26.0], b).clicked() {
+            if ui.add_sized([bw, 30.0], b).clicked() {
                 *value = *v;
             }
         }
@@ -748,8 +747,8 @@ fn troop_subtitle(kind: Kind) -> String {
     }
 }
 
-/// Placement options for the selected tool, in a small window beside the panel,
-/// level with the tool's card. It goes away with the tool once something is placed.
+/// Placement options for the selected tool, in a small window at the top right
+/// of the map, under the title bar. It goes away with the tool once something is placed.
 fn tool_options(ctx: &egui::Context, game: &mut Game) {
     let title = match game.tool {
         Tool::Troop(k) if !k.is_building() => k.name(),
@@ -757,11 +756,10 @@ fn tool_options(ctx: &egui::Context, game: &mut Game) {
         _ => return,
     };
     let free = ctx.available_rect().shrink(10.0);
-    let card: Option<Rect> = ctx.data(|d| d.get_temp(selected_card_id()));
-    let y = card.map_or(free.top(), |r| r.top());
     egui::Area::new(egui::Id::new("tool_options"))
         .order(egui::Order::Foreground)
-        .fixed_pos(Pos2::new(free.left(), y))
+        .pivot(Align2::RIGHT_TOP)
+        .fixed_pos(free.right_top())
         .constrain_to(free)
         .fade_in(false)
         .show(ctx, |ui| {
@@ -800,11 +798,6 @@ fn tool_options(ctx: &egui::Context, game: &mut Game) {
                     }
                 });
         });
-}
-
-/// Where tool_card leaves the selected card's position for tool_options.
-fn selected_card_id() -> egui::Id {
-    egui::Id::new("selected_card")
 }
 
 fn presets_section(ui: &mut egui::Ui, game: &mut Game) {
