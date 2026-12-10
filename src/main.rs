@@ -525,6 +525,14 @@ fn screenshot(args: &[String]) {
         }
     }
     game.world.recount();
+    match arg_value(args, "--tool").as_deref() {
+        Some("halfwall") => game.tool = Tool::Defense(Tile::HalfWall),
+        Some(k) => game.tool = k.parse().ok().and_then(Kind::from_u8).map_or(Tool::None, Tool::Troop),
+        None => {}
+    }
+    if arg_value(args, "--formation").is_some() {
+        game.place_mode = PlaceMode::Formation;
+    }
     if let Some(m) = arg_value(args, "--mouse") {
         let v: Vec<f32> = m.split(',').filter_map(|s| s.parse().ok()).collect();
         game.mouse_moved(Vec2::new(v[0], v[1]));

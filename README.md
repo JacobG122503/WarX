@@ -37,7 +37,8 @@ The first build takes a minute or two. After that it's fast.
 | M | Mute / unmute |
 
 The game opens zoomed in close enough to see individual soldiers. Press F to see the whole map.
-Troops have four placement modes:
+Picking a troop or defense opens its placement options in a small window beside the menu. Troops have
+four placement modes:
 
 - **Box** (default): drag a rectangle and it fills with a grid of troops.
 - **Formation**: drag the front line. Troops form up in staggered ranks behind it (set how many with
@@ -76,10 +77,20 @@ Presets are stored in `~/Library/Application Support/WarX/presets/`.
   line, each picking a different clump. The blast hurts every enemy within 5.5 m and cracks walls, but spares
   their own side. If killed on the way, the bombs go off on the spot. If held up by a wall or a crowd
   within reach of the enemy, they blow up there.
+
+### Vehicles
+
 - **Tank**: heavily armored cannon. Shells explode on impact, hurting every enemy nearby and smashing defenses.
   Drives over barbed wire and grinds through sandbags and walls.
+
+### Emplacements
+
 - **MG Nest**: fixed, fortified machine gun that fires long bursts.
 - **Mortar Nest**: fixed. Lobs shells over walls at long range, but can't hit anything closer than 28 m.
+- **Barracks** (B): click to build an empty barracks. Then pick any troop and drop it inside, in any
+  placement mode. The barracks takes that troop's type and team, and turns out one of them every
+  second of the battle until it is destroyed (4000 HP). Dropping a different troop in switches what it
+  makes. An empty barracks makes nothing. Engineers repair barracks.
 
 ### Special
 
@@ -105,13 +116,6 @@ Presets are stored in `~/Library/Application Support/WarX/presets/`.
     counter, and so is a big enough rifle line.
 
 All specials are click-only, with no hotkey.
-
-### Buildings
-
-- **Barracks** (B): click to build an empty barracks. Then pick any troop and drop it inside, in any
-  placement mode. The barracks takes that troop's type and team, and turns out one of them every
-  second of the battle until it is destroyed (4000 HP). Dropping a different troop in switches what it
-  makes. An empty barracks makes nothing. Engineers repair barracks.
 
 Ranged troops placed right behind sandbags dig in and hold that position, letting the enemy come to them.
 If no enemy shows up for 25 seconds, they leave cover and advance.

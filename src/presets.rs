@@ -169,7 +169,7 @@ mod tests {
         for (i, k) in Kind::ALL.iter().enumerate() {
             assert!(w.spawn(*k, (i % 8) as u8, Vec2::new(100.0 + i as f32 * 3.0, 200.0), Vec2::X));
         }
-        w.units.last_mut().unwrap().garrison = Kind::Swordsman as u8;
+        w.units.iter_mut().find(|u| u.kind == Kind::Barracks).unwrap().garrison = Kind::Swordsman as u8;
         save("Test Layout", &w).unwrap();
         assert!(list().contains(&"Test Layout".to_string()));
 

@@ -1,1 +1,4 @@
+
+
 TODO
+- Maybe a friendly fire switch

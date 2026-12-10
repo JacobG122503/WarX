@@ -499,10 +499,10 @@ impl Kind {
         Kind::Tank,
         Kind::MgNest,
         Kind::MortarNest,
+        Kind::Barracks,
         Kind::Flash,
         Kind::Reaper,
         Kind::Shardbearer,
-        Kind::Barracks,
     ];
 
     pub fn from_u8(v: u8) -> Option<Kind> {
@@ -521,7 +521,7 @@ impl Kind {
         matches!(self, Kind::Tank | Kind::MgNest | Kind::MortarNest | Kind::Barracks)
     }
 
-    /// Buildings (listed under BUILDINGS, placed one at a time).
+    /// Buildings (placed one at a time).
     #[inline]
     pub fn is_building(self) -> bool {
         self == Kind::Barracks

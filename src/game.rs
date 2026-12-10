@@ -466,12 +466,14 @@ impl Game {
                 self.pick_follow(self.mouse_world);
             }
         }
+        // Read the dragged-out formation before the drag is cleared.
+        let formation = self.formation_preview();
         let Some(d) = self.drag.take() else { return };
         let end = self.mouse_world;
         let rev = self.edit_start.map(|e| e.2);
         match self.tool {
             Tool::Troop(kind) if !kind.is_building() && matches!(self.place_mode, PlaceMode::Box | PlaceMode::Formation) => {
-                let n = match self.formation_preview() {
+                let n = match formation {
                     Some(pv) => scenarios::place_formation(&mut self.world, &pv),
                     None => {
                         let f = self.default_facing(end);
@@ -673,4 +675,104 @@ pub fn fmt_num(n: usize) -> String {
         out.push(c);
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn game(tool: Tool, mode: PlaceMode) -> Game {
+        let mut g = Game::new(Vec2::new(1600.0, 1000.0));
+        g.cam.zoom = 20.0;
+        g.cam.center = Vec2::splat(500.0);
+        g.tool = tool;
+        g.place_mode = mode;
+        g
+    }
+
+    /// Press at `a`, drag to `b` over a few frames, release: what the mouse does.
+    fn drag(g: &mut Game, a: Vec2, b: Vec2) {
+        g.mouse_moved(g.cam.world_to_screen(a));
+        g.left_pressed();
+        for k in 1..=4 {
+            g.mouse_moved(g.cam.world_to_screen(a.lerp(b, k as f32 / 4.0)));
+            g.update(1.0 / 60.0);
+        }
+        g.left_released();
+        g.update(1.0 / 60.0);
+    }
+
+    const A: Vec2 = Vec2::new(490.0, 490.0);
+    const B: Vec2 = Vec2::new(510.0, 510.0);
+
+    #[test]
+    fn dragging_places_troops_in_every_mode() {
+        for mode in [PlaceMode::Box, PlaceMode::Formation, PlaceMode::Brush] {
+            let mut g = game(Tool::Troop(Kind::Infantry), mode);
+            drag(&mut g, A, B);
+            let n = g.world.units.len();
+            assert!(n > 50, "{mode:?} placed only {n}");
+            assert!(g.tool == Tool::None, "tool is put away after placing");
+            g.undo();
+            assert_eq!(g.world.units.len(), 0, "{mode:?} undoes in one step");
+        }
+        let mut g = game(Tool::Troop(Kind::Infantry), PlaceMode::Single);
+        drag(&mut g, A, A);
+        assert_eq!(g.world.units.len(), 1);
+    }
+
+    #[test]
+    fn clicking_places_one_troop() {
+        for mode in [PlaceMode::Box, PlaceMode::Formation, PlaceMode::Single] {
+            let mut g = game(Tool::Troop(Kind::Tank), mode);
+            drag(&mut g, A, A);
+            assert_eq!(g.world.units.len(), 1, "{mode:?}");
+        }
+    }
+
+    #[test]
+    fn barracks_places_fills_and_undoes_with_the_mouse() {
+        for mode in [PlaceMode::Box, PlaceMode::Formation, PlaceMode::Brush, PlaceMode::Single] {
+            let mut g = game(Tool::Troop(Kind::Barracks), mode);
+            drag(&mut g, A, A);
+            assert_eq!(g.world.units.len(), 1, "{mode:?}");
+            g.tool = Tool::Troop(Kind::Swordsman);
+            g.brush_radius = 1.0;
+            drag(&mut g, A, A);
+            assert_eq!(g.world.units.len(), 1, "{mode:?}: filled, not placed");
+            assert_eq!(g.world.units[0].garrison, Kind::Swordsman as u8, "{mode:?}");
+            g.undo();
+            assert_eq!(g.world.units[0].garrison, crate::sim::world::EMPTY_GARRISON, "{mode:?}");
+        }
+    }
+
+    #[test]
+    fn defenses_and_tools_work_with_the_mouse() {
+        for line in [true, false] {
+            let mut g = game(Tool::Defense(Tile::HalfWall), PlaceMode::Box);
+            g.wall_line = line;
+            drag(&mut g, A, B);
+            assert!(g.world.walls.tile.iter().filter(|&&t| t == Tile::HalfWall as u8).count() > 8);
+        }
+        let mut g = game(Tool::Troop(Kind::Infantry), PlaceMode::Box);
+        drag(&mut g, A, B);
+        g.team = 3;
+        g.tool = Tool::Convert;
+        drag(&mut g, A - 2.0, B + 2.0);
+        assert!(g.world.units.iter().all(|u| u.team == 3));
+        g.tool = Tool::Erase;
+        drag(&mut g, A - 2.0, B + 2.0);
+        assert!(g.world.units.is_empty());
+    }
+
+    #[test]
+    fn click_follows_and_drag_stops_following() {
+        let mut g = game(Tool::Troop(Kind::Infantry), PlaceMode::Single);
+        drag(&mut g, A, A);
+        drag(&mut g, A, A);
+        assert!(g.followed().is_some(), "a click with no tool follows");
+        let c = g.cam.center;
+        drag(&mut g, c, c + 5.0);
+        assert!(g.followed().is_none(), "moving the map stops following");
+    }
 }

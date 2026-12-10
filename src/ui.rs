@@ -300,6 +300,9 @@ fn tool_card(
 ) -> egui::Response {
     let w = ui.available_width();
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 44.0), Sense::click());
+    if selected {
+        ui.ctx().data_mut(|d| d.insert_temp(selected_card_id(), rect));
+    }
     let p = ui.painter();
     let bg = if selected {
         ACCENT.linear_multiply(0.22)
@@ -502,6 +505,7 @@ pub fn draw(ctx: &egui::Context, game: &mut Game) {
     if game.show_right {
         army_panel(ctx, game);
     }
+    tool_options(ctx, game);
     overlays(ctx, game);
     // Free map area between the panels, so "fit" centers the map there.
     let r = ctx.available_rect();
@@ -629,11 +633,11 @@ fn left_panel(ctx: &egui::Context, game: &mut Game) {
             section(ui, "TROOPS");
             let team_c = team_color32(game.team as usize);
             for (i, kind) in Kind::ALL.iter().enumerate() {
-                if kind.is_building() {
-                    continue;
-                }
                 if *kind == Kind::Tank {
-                    section(ui, "VEHICLES & EMPLACEMENTS");
+                    section(ui, "VEHICLES");
+                }
+                if *kind == Kind::MgNest {
+                    section(ui, "EMPLACEMENTS");
                 }
                 if kind.is_special() && !Kind::ALL[i - 1].is_special() {
                     section(ui, "SPECIAL");
@@ -650,44 +654,6 @@ fn left_panel(ctx: &egui::Context, game: &mut Game) {
                     game.select(Tool::Troop(*kind));
                 }
                 ui.add_space(1.0);
-            }
-            if matches!(game.tool, Tool::Troop(k) if !k.is_building()) {
-                ui.add_space(4.0);
-                segmented(
-                    ui,
-                    &mut game.place_mode,
-                    &[(PlaceMode::Box, "Box"), (PlaceMode::Formation, "Formation"), (PlaceMode::Brush, "Brush"), (PlaceMode::Single, "Single")],
-                );
-                match game.place_mode {
-                    PlaceMode::Box => {
-                        slider_row(ui, "Spacing", egui::Slider::new(&mut game.spacing, 1.0..=5.0).suffix(" m"));
-                        ui.label(RichText::new("Drag a rectangle to fill it with troops.").size(12.5).color(TEXT_DIM));
-                    }
-                    PlaceMode::Formation => {
-                        slider_row(ui, "Ranks", egui::Slider::new(&mut game.ranks, 1..=30));
-                        slider_row(ui, "Spacing", egui::Slider::new(&mut game.spacing, 1.0..=5.0).suffix(" m"));
-                    }
-                    PlaceMode::Brush => {
-                        slider_row(ui, "Radius", egui::Slider::new(&mut game.brush_radius, 1.0..=60.0).suffix(" m"));
-                        slider_row(ui, "Per frame", egui::Slider::new(&mut game.brush_rate, 1..=400));
-                    }
-                    PlaceMode::Single => {
-                        ui.label(RichText::new("Click to place one troop.").size(12.5).color(TEXT_DIM));
-                    }
-                }
-                keep_hint(ui);
-            }
-
-            section(ui, "BUILDINGS");
-            {
-                let k = Kind::Barracks;
-                let sel = game.tool == Tool::Troop(k);
-                let resp = tool_card(ui, sel, k.name(), "B", &troop_subtitle(k), |p, r| {
-                    paint_kind_icon(p, r.center() - Vec2::new(3.0, 0.0), 7.0, k, team_c)
-                });
-                if resp.on_hover_text(k.stats().blurb).clicked() {
-                    game.select(Tool::Troop(k));
-                }
             }
 
             section(ui, "DEFENSES & TOOLS");
@@ -709,33 +675,12 @@ fn left_panel(ctx: &egui::Context, game: &mut Game) {
                 }
                 ui.add_space(1.0);
             }
-            match game.tool {
-                Tool::Defense(_) => {
-                    ui.add_space(4.0);
-                    let mut line = game.wall_line;
-                    segmented(ui, &mut line, &[(true, "Line"), (false, "Paint")]);
-                    game.wall_line = line;
-                    slider_row(ui, "Thickness", egui::Slider::new(&mut game.wall_radius, 1.0..=8.0).suffix(" m"));
-                    keep_hint(ui);
-                }
-                Tool::Erase => {
-                    ui.add_space(2.0);
-                    ui.label(RichText::new("Drag a box to erase everything inside it.").size(12.5).color(TEXT_DIM));
-                    keep_hint(ui);
-                }
-                _ => {}
-            }
             let conv = game.tool == Tool::Convert;
             let tc = team_color32(game.team as usize);
             if tool_card(ui, conv, "Convert Team", "T", "Recruit troops to this color", |p, r| paint_convert_icon(p, r, tc))
                 .clicked()
             {
                 game.select(Tool::Convert);
-            }
-            if conv {
-                ui.add_space(2.0);
-                ui.label(RichText::new("Drag a box over troops to switch them to this team (works mid-battle too).").size(12.5).color(TEXT_DIM));
-                keep_hint(ui);
             }
 
             section(ui, "PRESETS");
@@ -803,8 +748,63 @@ fn troop_subtitle(kind: Kind) -> String {
     }
 }
 
-fn keep_hint(ui: &mut egui::Ui) {
-    ui.label(RichText::new("Hold Shift to keep placing  ·  Esc to cancel").size(12.0).color(TEXT_DIM.linear_multiply(0.8)));
+/// Placement options for the selected tool, in a small window beside the panel,
+/// level with the tool's card. It goes away with the tool once something is placed.
+fn tool_options(ctx: &egui::Context, game: &mut Game) {
+    let title = match game.tool {
+        Tool::Troop(k) if !k.is_building() => k.name(),
+        Tool::Defense(t) => t.name(),
+        _ => return,
+    };
+    let free = ctx.available_rect().shrink(10.0);
+    let card: Option<Rect> = ctx.data(|d| d.get_temp(selected_card_id()));
+    let y = card.map_or(free.top(), |r| r.top());
+    egui::Area::new(egui::Id::new("tool_options"))
+        .order(egui::Order::Foreground)
+        .fixed_pos(Pos2::new(free.left(), y))
+        .constrain_to(free)
+        .fade_in(false)
+        .show(ctx, |ui| {
+            egui::Frame::default()
+                .fill(PANEL_BG.to_opaque())
+                .stroke(Stroke::new(1.0_f32, Color32::from_rgb(60, 64, 74)))
+                .corner_radius(CornerRadius::same(8))
+                .inner_margin(Margin::same(12))
+                .show(ui, |ui| {
+                    ui.set_width(330.0);
+                    ui.label(RichText::new(title).size(15.0).family(semi()).color(TEXT));
+                    ui.add_space(2.0);
+                    if let Tool::Defense(_) = game.tool {
+                        segmented(ui, &mut game.wall_line, &[(true, "Line"), (false, "Paint")]);
+                        slider_row(ui, "Thickness", egui::Slider::new(&mut game.wall_radius, 1.0..=8.0).suffix(" m"));
+                        return;
+                    }
+                    segmented(
+                        ui,
+                        &mut game.place_mode,
+                        &[(PlaceMode::Box, "Box"), (PlaceMode::Formation, "Formation"), (PlaceMode::Brush, "Brush"), (PlaceMode::Single, "Single")],
+                    );
+                    match game.place_mode {
+                        PlaceMode::Box => {
+                            slider_row(ui, "Spacing", egui::Slider::new(&mut game.spacing, 1.0..=5.0).suffix(" m"));
+                        }
+                        PlaceMode::Formation => {
+                            slider_row(ui, "Ranks", egui::Slider::new(&mut game.ranks, 1..=30));
+                            slider_row(ui, "Spacing", egui::Slider::new(&mut game.spacing, 1.0..=5.0).suffix(" m"));
+                        }
+                        PlaceMode::Brush => {
+                            slider_row(ui, "Radius", egui::Slider::new(&mut game.brush_radius, 1.0..=60.0).suffix(" m"));
+                            slider_row(ui, "Per frame", egui::Slider::new(&mut game.brush_rate, 1..=400));
+                        }
+                        PlaceMode::Single => {}
+                    }
+                });
+        });
+}
+
+/// Where tool_card leaves the selected card's position for tool_options.
+fn selected_card_id() -> egui::Id {
+    egui::Id::new("selected_card")
 }
 
 fn presets_section(ui: &mut egui::Ui, game: &mut Game) {
@@ -1045,6 +1045,8 @@ fn overlays(ctx: &egui::Context, game: &mut Game) {
         }
     }
 
+    // Labels on the map itself stay clear of the side panels.
+    let map_painter = painter.with_clip_rect(ctx.available_rect());
     // Barracks: what each one trains, once zoomed in enough to read it.
     if zoom_pt > 2.5 {
         for &b in game.world.barracks_indices() {
@@ -1057,11 +1059,11 @@ fn overlays(ctx: &egui::Context, game: &mut Game) {
                 Some(k) => (k.name().to_string(), team_color32(u.team as usize)),
                 None => ("Empty".to_string(), TEXT_DIM),
             };
-            let galley = painter.layout_no_wrap(text, FontId::new(13.0, semi()), Color32::WHITE);
+            let galley = map_painter.layout_no_wrap(text, FontId::new(13.0, semi()), Color32::WHITE);
             let r = Rect::from_center_size(top - Vec2::new(0.0, galley.size().y * 0.5 + 4.0), galley.size() + Vec2::new(12.0, 4.0));
-            painter.rect_filled(r, 4.0, Color32::from_black_alpha(160));
-            painter.rect_filled(Rect::from_min_size(r.min, Vec2::new(3.0, r.height())), 1.0, col);
-            painter.galley(r.min + Vec2::new(7.0, 2.0), galley, Color32::WHITE);
+            map_painter.rect_filled(r, 4.0, Color32::from_black_alpha(160));
+            map_painter.rect_filled(Rect::from_min_size(r.min, Vec2::new(3.0, r.height())), 1.0, col);
+            map_painter.galley(r.min + Vec2::new(7.0, 2.0), galley, Color32::WHITE);
         }
     }
 
@@ -1070,7 +1072,7 @@ fn overlays(ctx: &egui::Context, game: &mut Game) {
         let c = to_pt(game.cam.world_to_screen(u.pos));
         let r = (u.kind.stats().radius * zoom_pt * 1.6).max(7.0);
         let pulse = 0.6 + 0.4 * (game.time * 4.0).sin().abs();
-        painter.circle_stroke(c, r, Stroke::new(1.5_f32, Color32::WHITE.linear_multiply(pulse)));
+        map_painter.circle_stroke(c, r, Stroke::new(1.5_f32, Color32::WHITE.linear_multiply(pulse)));
     }
 
     // Centered over the free map area.
