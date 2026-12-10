@@ -108,12 +108,13 @@ Presets are stored in `~/Library/Application Support/WarX/presets/`.
   placement mode. The barracks takes that troop's type and team, and turns out one of them every
   second of the battle until it is destroyed (4000 HP). Dropping a different troop in switches what it
   makes. An empty barracks makes nothing. Engineers repair barracks.
-- **Flag** (L): any troops of its color within 30 m guard it, including barracks recruits, troops passing
-  by and whoever just captured it. Troops you place there hold their places; the rest spread out around
-  the flag. Guards go after enemies who come within 45 m of the flag or attack it, and then return. A ring shows
-  the 30 m while you place troops. Bringing a flag down (2500 HP) doesn't destroy it: it goes back up at
-  full health in the attackers' color. Surviving guards try to win it back. A team is still in the
-  battle while it holds a flag.
+- **Flag** (L): bringing a flag down (2500 HP) doesn't destroy it: it goes back up at full health in the
+  attackers' color. Troops placed with **Defend** checked defend the nearest flag of their color. Ones
+  placed within 30 m of it hold their places; others go to it and spread out around it, and formations
+  keep their shape. Defenders go after enemies who come within 45 m of the flag or attack it, then
+  return. If it's captured they go to the next nearest, or fight like everyone else until their color
+  has a flag again. Barracks recruits defend if the troop dropped in had Defend checked. A team is still
+  in the battle while it holds a flag.
 
 ### Special
 

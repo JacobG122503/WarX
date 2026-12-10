@@ -492,7 +492,7 @@ pub static STATS: [Stats; KIND_COUNT] = [
     // Never destroyed: at 0 HP it goes over to whoever did it, at full health.
     Stats {
         name: "Flag",
-        blurb: "Troops placed near it guard it. Knocked down, it goes back up in the attackers' color.",
+        blurb: "Knocked down, it goes back up in the attackers' color.",
         hp: 2500.0,
         speed: 0.0,
         radius: 0.9,

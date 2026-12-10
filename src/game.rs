@@ -62,6 +62,8 @@ pub struct Game {
     pub spacing: f32,
     /// Troops placed know where the enemy is from the start.
     pub intel: bool,
+    /// Troops placed defend the nearest flag of their color.
+    pub defend: bool,
     /// Troops along each side of a Formation-mode block.
     pub block: u32,
     pub brush_radius: f32,
@@ -133,6 +135,7 @@ impl Game {
             wall_line: true,
             spacing: 1.3,
             intel: true,
+            defend: false,
             block: 8,
             brush_radius: 8.0,
             brush_rate: 30,
@@ -468,6 +471,7 @@ impl Game {
             self.edit_start = Some((self.world.units.len(), self.world.walls.version, self.world.rev));
         }
         self.world.place_intel = self.intel;
+        self.world.place_defend = self.defend;
         match self.tool {
             Tool::Troop(kind) if kind.is_building() || self.place_mode == PlaceMode::Single => {
                 let f = self.default_facing(p);

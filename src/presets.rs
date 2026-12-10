@@ -3,7 +3,7 @@
 //! Format (little endian):
 //!   b"WARX", version u32, nav_w u32, unit_count u32,
 //!   unit_count × { pos f32×2, dir f32×2, team u8, kind u8, garrison u8,
-//!                  intel u8, squad u32, slot f32×2 },
+//!                  orders u8 (bit 0 intel, bit 1 defend), squad u32, slot f32×2 },
 //!   nav_w² tile bytes,
 //!   squad_count u32,
 //!   squad_count × { group u32, pos f32×2, facing f32×2, station f32×2,
@@ -90,7 +90,7 @@ pub fn save(name: &str, world: &World) -> io::Result<()> {
         buf.push(u.team);
         buf.push(u.kind as u8);
         buf.push(u.garrison);
-        buf.push(u.omni as u8);
+        buf.push(u.omni as u8 | (u.defend as u8) << 1);
         buf.extend_from_slice(&u.squad.to_le_bytes());
         buf.extend_from_slice(&u.slot.x.to_le_bytes());
         buf.extend_from_slice(&u.slot.y.to_le_bytes());
@@ -150,10 +150,10 @@ pub fn load(name: &str, world: &mut World) -> io::Result<usize> {
         let pos = Vec2::new(f32_of(&b[0..4]), f32_of(&b[4..8]));
         let dir = Vec2::new(f32_of(&b[8..12]), f32_of(&b[12..16]));
         let garrison = if rec > 18 { b[18] } else { EMPTY_GARRISON };
-        let (omni, squad, slot) =
-            if rec > 19 { (b[19] != 0, u32_of(&b[20..24]), vec_of(&b[24..32])) } else { (true, NONE, Vec2::ZERO) };
+        let (orders, squad, slot) =
+            if rec > 19 { (b[19], u32_of(&b[20..24]), vec_of(&b[24..32])) } else { (1, NONE, Vec2::ZERO) };
         let kind = Kind::from_u8(b[17]).ok_or_else(|| bad("unknown troop type"))?;
-        units.push((pos, dir, b[16], kind, garrison, omni, squad, slot));
+        units.push((pos, dir, b[16], kind, garrison, orders, squad, slot));
     }
     let tiles = take(NAV_W * NAV_W)?.to_vec();
     let mut squads = Vec::new();
@@ -185,10 +185,11 @@ pub fn load(name: &str, world: &mut World) -> io::Result<usize> {
     }
     let mut placed = 0;
     world.squads = squads;
-    for (pos, dir, team, kind, garrison, omni, squad, slot) in units {
+    for (pos, dir, team, kind, garrison, orders, squad, slot) in units {
         if world.spawn(kind, team, pos, dir) {
             let u = world.units.last_mut().unwrap();
-            u.omni = omni && kind != Kind::Scout;
+            u.omni = orders & 1 != 0 && kind != Kind::Scout;
+            u.defend = orders & 2 != 0;
             if let Some(q) = world.squads.get_mut(squad as usize) {
                 u.squad = squad;
                 u.slot = slot;
@@ -227,6 +228,7 @@ mod tests {
         }
         w.units.iter_mut().find(|u| u.kind == Kind::Barracks).unwrap().garrison = Kind::Swordsman as u8;
         w.units[2].omni = false;
+        w.units[3].defend = true;
         let pv = crate::scenarios::FormationPreview {
             kind: Kind::Heavy,
             team: 3,
@@ -248,7 +250,7 @@ mod tests {
             assert_eq!((a.pos, a.team, a.kind as u8, a.garrison), (b.pos, b.team, b.kind as u8, b.garrison));
         }
         for (a, b) in w.units.iter().zip(&w2.units) {
-            assert_eq!((a.omni, a.squad, a.slot), (b.omni, b.squad, b.slot));
+            assert_eq!((a.omni, a.defend, a.squad, a.slot), (b.omni, b.defend, b.squad, b.slot));
         }
         assert!(!w.squads.is_empty());
         assert_eq!(format!("{:?}", w.squads), format!("{:?}", w2.squads));

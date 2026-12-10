@@ -9,9 +9,12 @@ use super::walls::{blocks_move, Walls};
 use super::{CELL, MAP_SIZE, MAX_TEAMS, MAX_UNITS, NAV_W, NONE, TEAM_COLORS};
 use glam::Vec2;
 use rayon::prelude::*;
+use std::collections::HashMap;
 use std::time::Instant;
 
 pub const F_LOS: u8 = 1;
+/// Guard with a clear path to where it stands watch.
+const F_CLEAR: u8 = 2;
 pub const F_HEALING: u8 = 4;
 pub const F_ENGAGED: u8 = 8;
 pub const F_ERASED: u8 = 16;
@@ -65,7 +68,9 @@ pub struct Unit {
     /// Its place, relative to the block's anchor. Scouts: where it's headed.
     /// Guards: where it stands watch.
     pub slot: Vec2,
-    /// The flag it guards (a unit index), or NONE.
+    /// Placed to defend the nearest flag of its color.
+    pub defend: bool,
+    /// The flag it's defending (a unit index), or NONE.
     pub flag: u32,
     /// Knows where every enemy is from the start.
     pub omni: bool,
@@ -76,6 +81,11 @@ pub struct Unit {
 }
 
 impl Unit {
+    /// Takes orders to defend: anything that can walk to a flag, but scouts.
+    fn defends(&self) -> bool {
+        self.defend && !self.kind.is_static() && self.kind != Kind::Scout
+    }
+
     /// Teams this unit knows the whereabouts of.
     #[inline]
     pub fn known(&self) -> u8 {
@@ -83,12 +93,15 @@ impl Unit {
     }
 }
 
-/// Troops this close to a flag of theirs guard it.
-pub const GUARD_RADIUS: f32 = 30.0;
+/// Defenders placed this close to their flag stand watch right there.
+const GUARD_RADIUS: f32 = 30.0;
 /// Guards go after anyone this close to the flag, and after anyone attacking
 /// it from this far; otherwise they only shoot at what comes in range.
 const GUARD_ZONE: f32 = 45.0;
 const GUARD_ANSWER: f32 = 80.0;
+
+/// `slot` of a troop that has no place of its own to stand watch yet.
+const NO_POST: Vec2 = Vec2::splat(-1000.0);
 
 /// How far a scout's shouting carries, and word passed on between troops.
 const YELL: f32 = 12.0;
@@ -321,6 +334,8 @@ pub struct World {
     pub squads: Vec<Squad>,
     /// Troops placed from now on know where the enemy is from the start.
     pub place_intel: bool,
+    /// Troops placed from now on defend the nearest flag of their color.
+    pub place_defend: bool,
     /// Per team: enemies some of its troops don't know about yet, and enemies
     /// any of them has learned of.
     ignorant: [u8; MAX_TEAMS],
@@ -392,6 +407,7 @@ impl World {
             attackers: Vec::new(),
             squads: Vec::new(),
             place_intel: true,
+            place_defend: false,
             ignorant: [0; MAX_TEAMS],
             learned: [0; MAX_TEAMS],
             scouts: Vec::new(),
@@ -439,6 +455,7 @@ impl World {
             garrison: EMPTY_GARRISON,
             squad: NONE,
             slot: Vec2::ZERO,
+            defend: self.place_defend,
             flag: NONE,
             omni: kind == Kind::Flag || (self.place_intel && kind != Kind::Scout),
             intel: 0,
@@ -453,47 +470,84 @@ impl World {
         true
     }
 
-    /// Set troops from index `from` on to guard a flag of theirs close by.
-    /// Marching blocks go as a whole, by where their middle is. They stand
-    /// watch where they are, or with `fan_out` in a ring around the flag.
-    fn post_guards(&mut self, from: usize, fan_out: bool) {
-        let flags: Vec<(u32, u8, Vec2)> = self
-            .flags
-            .iter()
-            .filter_map(|&f| self.units.get(f as usize).filter(|u| u.kind == Kind::Flag).map(|u| (f, u.team, u.pos)))
-            .collect();
+    /// Give every defender without a flag the nearest one of its color. Ones
+    /// placed close by stand watch where they are. A formation keeps its shape
+    /// and lines up on its side of the flag; others spread out around it.
+    fn post_guards(&mut self) {
+        let flags: Vec<(u32, u8, Vec2)> = self.flags.iter().map(|&f| (f, &self.units[f as usize])).map(|(f, u)| (f, u.team, u.pos)).collect();
         if flags.is_empty() {
             return;
         }
-        for i in from..self.units.len() {
+        let nearest = |team: u8, p: Vec2| {
+            flags.iter().filter(|f| f.1 == team).map(|f| (f.0, f.2, f.2.distance(p))).min_by(|a, b| a.2.total_cmp(&b.2))
+        };
+        let waiting: Vec<usize> =
+            (0..self.units.len()).filter(|&i| self.units[i].flag == NONE && self.units[i].defends()).collect();
+        if waiting.is_empty() {
+            return;
+        }
+        // Where each formation goes: its flag, and how far it has to shift.
+        let mut bounds: HashMap<u32, (Vec2, Vec2, u8)> = HashMap::new();
+        for u in waiting.iter().map(|&i| &self.units[i]).filter(|u| u.squad != NONE) {
+            let b = bounds.entry(self.squads[u.squad as usize].group).or_insert((u.pos, u.pos, u.team));
+            (b.0, b.1) = (b.0.min(u.pos), b.1.max(u.pos));
+        }
+        let moves: HashMap<u32, (u32, Vec2)> = bounds
+            .into_iter()
+            .filter_map(|(g, (mn, mx, team))| {
+                let mid = (mn + mx) * 0.5;
+                let (f, at, d) = nearest(team, mid)?;
+                if at.clamp(mn, mx).distance(at) <= GUARD_RADIUS {
+                    return Some((g, (f, Vec2::ZERO)));
+                }
+                let dir = (mid - at) / d;
+                // Just far enough out that the flag isn't in among them.
+                let half = (mx - mn) * 0.5 + 3.0;
+                let out = (half / dir.abs().max(Vec2::splat(1e-3))).min_element();
+                Some((g, (f, at + dir * out - mid)))
+            })
+            .collect();
+
+        let mut guards: HashMap<u32, u32> = HashMap::new();
+        for u in self.units.iter().filter(|u| u.flag != NONE) {
+            *guards.entry(u.flag).or_default() += 1;
+        }
+        for i in waiting {
             let u = self.units[i];
-            if u.flag != NONE || u.kind.is_static() || u.kind == Kind::Scout {
-                continue;
-            }
-            let at = if u.squad != NONE { self.squads[u.squad as usize].pos } else { u.pos };
-            let near = flags
-                .iter()
-                .filter(|f| f.1 == u.team)
-                .map(|f| (f.0, f.2.distance_squared(at)))
-                .min_by(|a, b| a.1.total_cmp(&b.1))
-                .filter(|f| f.1 <= GUARD_RADIUS * GUARD_RADIUS);
-            if let Some((f, _)) = near {
-                let slot = if fan_out && u.squad == NONE { self.watch_spot(f as usize).unwrap_or(u.pos) } else { u.pos };
-                let u = &mut self.units[i];
-                u.flag = f;
-                u.squad = NONE;
-                u.slot = slot;
-            }
+            let (f, slot) = if u.squad != NONE {
+                let Some(&(f, shift)) = moves.get(&self.squads[u.squad as usize].group) else { continue };
+                (f, u.pos + shift)
+            } else {
+                let Some((f, at, d)) = nearest(u.team, u.pos) else { continue };
+                // `slot` is where it stood watch before, if it ever did.
+                let here = if u.slot == Vec2::ZERO { u.pos } else { u.slot };
+                if here.distance(at) <= GUARD_RADIUS || (u.slot == Vec2::ZERO && d <= GUARD_RADIUS) {
+                    (f, here)
+                } else {
+                    (f, self.watch_spot(f as usize, guards.get(&f).copied().unwrap_or(0)).unwrap_or(at))
+                }
+            };
+            let slot = slot.clamp(Vec2::splat(1.0), Vec2::splat(MAP_SIZE - 1.0));
+            let slot = if blocks_move(self.walls.at(slot)) {
+                self.watch_spot(f as usize, guards.get(&f).copied().unwrap_or(0)).unwrap_or(slot)
+            } else { slot };
+            *guards.entry(f).or_default() += 1;
+            let u = &mut self.units[i];
+            u.flag = f;
+            u.squad = NONE;
+            u.slot = slot;
         }
     }
 
     /// The next free spot around a flag, spiralling outward (`task_cell` of
-    /// the flag counts the spots handed out).
-    fn watch_spot(&mut self, flag: usize) -> Option<Vec2> {
+    /// the flag counts the spots handed out) as far as `guards` troops need.
+    fn watch_spot(&mut self, flag: usize, guards: u32) -> Option<Vec2> {
         let at = self.units[flag].pos;
-        for _ in 0..8 {
+        // Start over once the ring has room for them all, filling the gaps.
+        let spots = (guards * 3 / 2).max(60);
+        for _ in 0..24 {
             let k = self.units[flag].task_cell;
-            self.units[flag].task_cell = (k + 1) % 700;
+            self.units[flag].task_cell = (k + 1) % spots;
             let p = at + Vec2::from_angle(k as f32 * 2.399_963) * (3.0 + 0.9 * (k as f32).sqrt());
             let inside = p.min_element() > 1.0 && p.max_element() < MAP_SIZE - 1.0;
             let taken = || {
@@ -533,7 +587,8 @@ impl World {
         if kind.can_garrison() {
             if let Some(b) = self.barracks_at(pos) {
                 let u = &mut self.units[b];
-                if u.garrison != kind as u8 || u.team != team || u.omni != self.place_intel {
+                if u.garrison != kind as u8 || u.team != team || u.omni != self.place_intel || u.defend != self.place_defend {
+                    u.defend = self.place_defend;
                     u.omni = self.place_intel;
                     u.garrison = kind as u8;
                     u.team = team;
@@ -544,12 +599,7 @@ impl World {
                 return false;
             }
         }
-        let ok = self.spawn(kind, team, pos, facing);
-        // Before a battle, guards are picked when it starts.
-        if ok && self.tick > 0 {
-            self.post_guards(if kind == Kind::Flag { 0 } else { self.units.len() - 1 }, false);
-        }
-        ok
+        self.spawn(kind, team, pos, facing)
     }
 
     /// Remove units and defenses inside an axis-aligned rectangle.
@@ -646,6 +696,7 @@ impl World {
         self.units.clear();
         self.squads.clear();
         self.place_intel = true;
+        self.place_defend = false;
         self.walls.clear();
         self.reset_battle_state();
     }
@@ -720,13 +771,9 @@ impl World {
         self.tick += 1;
         self.time += dt;
         self.recount();
-        if self.tick == 1 {
-            self.post_guards(0, false);
-        }
         self.cgrid.build(&self.units);
-        // Recruits, troops passing by and whoever just took it join in.
-        if self.tick % 15 == 0 {
-            self.post_guards(0, true);
+        if self.tick == 1 || self.tick % 15 == 0 {
+            self.post_guards();
         }
         self.tgrid.build(&self.units);
         self.stamp_barracks();
@@ -1026,6 +1073,9 @@ impl World {
                     let r = self.units.last_mut().unwrap();
                     r.omni = u.omni && kind != Kind::Scout;
                     r.intel = if kind == Kind::Scout { 0 } else { u.intel };
+                    r.defend = u.defend;
+                    // Off to a spot of its own, not its place in the doorway.
+                    r.slot = NO_POST;
                     self.units[b].flash = 1.0;
                     break;
                 }
@@ -2514,19 +2564,20 @@ fn hear(i: usize, c: &Ctx, n: &mut Unit) {
     }
 }
 
-/// The flag this troop is guarding, while it's still its team's. If it gets
-/// taken, guards stay tied to it to win it back, unless they end up far away.
+/// The flag this troop is defending. Once it's taken they get the next nearest
+/// one, or fight like anyone else if there's none left.
 fn guard_post(c: &Ctx, u: &Unit, n: &mut Unit) -> Option<Vec2> {
     if u.flag == NONE {
         return None;
     }
     let f = c.units.get(u.flag as usize).filter(|f| f.kind == Kind::Flag);
     match f {
-        Some(f) if f.team == u.team => return Some(f.pos),
-        Some(f) if f.pos.distance(u.pos) < GUARD_ANSWER => {}
-        _ => n.flag = NONE,
+        Some(f) if f.team == u.team => Some(f.pos),
+        _ => {
+            n.flag = NONE;
+            None
+        }
     }
-    None
 }
 
 /// Guards (`post`: their flag) leave enemies alone that are neither in range
@@ -2549,14 +2600,9 @@ fn to_post(c: &Ctx, u: &Unit) -> Vec2 {
     if d < 0.4 {
         return Vec2::ZERO;
     }
-    if d < 2.0 || squads::walkable(c.walls, u.pos, u.slot) {
-        return to / d * speed * (d / 2.0).min(1.0);
-    }
     let way = TO_FLAG + u.team as usize;
-    if c.flow.ready & (1 << way) == 0 {
-        return Vec2::ZERO;
-    }
-    c.flow.dir(way, u.pos, c.walls).map_or(Vec2::ZERO, |v| v * speed)
+    let around = if d < 2.0 || u.flags & F_CLEAR != 0 || c.flow.ready & (1 << way) == 0 { None } else { c.flow.dir(way, u.pos, c.walls) };
+    around.map_or(to / d * speed * (d / 2.0).min(1.0), |v| v * speed)
 }
 
 /// The nearest enemy scout in plain sight: everyone's first target.
@@ -2767,6 +2813,10 @@ fn think(i: usize, c: &Ctx, ev: &mut Vec<Ev>) -> Unit {
     if n.retarget <= 0.0 {
         n.retarget = 0.22 + (u.seed % 64) as f32 * 0.0025;
         hear(i, c, &mut n);
+        n.flags &= !F_CLEAR;
+        if post.is_some() && squads::walkable(c.walls, u.pos, u.slot) {
+            n.flags |= F_CLEAR;
+        }
         let known = n.known() & enemies;
         let way = c.flow.way(team, known, enemies, u.pos);
         let mut found = NONE;
@@ -3946,29 +3996,36 @@ mod tests {
         assert!(disorder(&w) < 0.5, "{}", disorder(&w));
     }
 
-    #[test]
-    fn guards_stay_by_their_flag_while_others_attack() {
-        let mut w = World::new();
-        assert!(w.place(Kind::Flag, 0, Vec2::new(300.0, 300.0), Vec2::X));
-        for k in 0..10 {
-            w.place(Kind::Swordsman, 0, Vec2::new(310.0, 291.0 + k as f32 * 2.0), Vec2::X);
+    fn flag_at(w: &mut World, team: u8, x: f32, y: f32) {
+        assert!(w.place(Kind::Flag, team, Vec2::new(x, y), Vec2::X));
+    }
+
+    fn defenders(w: &mut World, kind: Kind, team: u8, at: Vec2, n: usize) {
+        w.place_defend = true;
+        for k in 0..n {
+            assert!(w.place(kind, team, at + Vec2::new(0.0, k as f32 * 2.0), Vec2::X));
         }
-        // A marching block by the flag guards it too; men far away don't.
-        block_army(&mut w, Kind::Infantry, 0, Vec2::new(285.0, 295.0), Vec2::new(295.0, 305.0), 8);
-        w.place(Kind::Infantry, 0, Vec2::new(400.0, 300.0), Vec2::X);
+        w.place_defend = false;
+    }
+
+    #[test]
+    fn defenders_stay_by_their_flag_while_others_attack() {
+        let mut w = World::new();
+        flag_at(&mut w, 0, 300.0, 300.0);
+        defenders(&mut w, Kind::Swordsman, 0, Vec2::new(310.0, 291.0), 10);
+        // Not told to defend, though right beside it.
+        w.place(Kind::Infantry, 0, Vec2::new(305.0, 310.0), Vec2::X);
         w.place(Kind::Barracks, 1, Vec2::new(700.0, 300.0), -Vec2::X);
-        let start: Vec<Vec2> = w.units.iter().map(|u| u.pos).collect();
         run(&mut w, 15.0);
-        for (u, p) in w.units.iter().zip(&start).filter(|(u, _)| u.team == 0) {
-            if p.x > 350.0 {
-                assert!(u.pos.x > p.x + 20.0, "attacks");
-            } else {
-                assert!(u.pos.distance(*p) < 1.0, "{:?} left its post", u.kind);
+        for u in &w.units {
+            match u.kind {
+                Kind::Swordsman => assert!(u.pos.distance(Vec2::new(310.0, 300.0)) < 10.5 && u.vel.length() < 0.5, "left its post"),
+                Kind::Infantry => assert!(u.pos.x > 325.0, "attacks"),
+                _ => {}
             }
         }
 
         // They go out to meet someone who comes close, then return.
-        w.units.iter_mut().filter(|u| u.team == 0 && u.kind == Kind::Infantry).for_each(|u| u.hp = 0.0);
         passive_squad(&mut w, 1, Vec2::new(335.0, 300.0));
         run(&mut w, 0.1);
         let intruders = |w: &World| w.units.iter().filter(|u| u.team == 1 && u.pos.x < 600.0).count();
@@ -3981,99 +4038,100 @@ mod tests {
     }
 
     #[test]
-    fn a_flag_brought_down_changes_hands_at_full_health() {
+    fn defenders_go_to_the_nearest_flag_of_their_color() {
         let mut w = World::new();
-        w.place(Kind::Flag, 0, Vec2::new(300.0, 300.0), Vec2::X);
-        w.place(Kind::Barracks, 0, Vec2::new(900.0, 300.0), Vec2::X);
-        for k in 0..20 {
-            w.place(Kind::Swordsman, 1, Vec2::new(330.0, 290.0 + k as f32), -Vec2::X);
-        }
-        run(&mut w, 2.0);
-        let flag = |w: &World| *w.flags().next().unwrap();
-        assert_eq!(flag(&w).team, 0);
-        run(&mut w, 12.0);
-        assert_eq!((flag(&w).team, flag(&w).hp), (1, Kind::Flag.stats().hp));
-        // Its new owners spread out around it.
-        run(&mut w, 15.0);
+        flag_at(&mut w, 0, 300.0, 300.0);
+        flag_at(&mut w, 0, 500.0, 300.0);
+        flag_at(&mut w, 1, 420.0, 800.0);
+        // A wall with no way through on the straight path.
+        w.walls.paint_line(Vec2::new(340.0, 280.0), Vec2::new(340.0, 360.0), 1.0, Tile::Wall);
+        defenders(&mut w, Kind::Swordsman, 0, Vec2::new(385.0, 310.0), 15);
+        run(&mut w, 45.0);
         let posts: Vec<Vec2> = w.units.iter().filter(|u| u.kind == Kind::Swordsman).map(|u| u.pos).collect();
-        assert_eq!(posts.len(), 20);
         for (i, p) in posts.iter().enumerate() {
-            assert!(p.distance(Vec2::splat(300.0)) < 12.0);
+            assert!(p.distance(Vec2::splat(300.0)) < 12.0, "{p}");
             assert!(posts[..i].iter().all(|q| q.distance(*p) > 0.9), "room between them");
         }
     }
 
     #[test]
-    fn recruits_and_passers_by_guard_a_flag_in_range() {
+    fn a_defending_formation_walks_to_the_flag_in_shape() {
         let mut w = World::new();
-        w.place(Kind::Flag, 0, Vec2::new(300.0, 300.0), Vec2::X);
-        w.place(Kind::Barracks, 0, Vec2::new(285.0, 300.0), Vec2::X);
-        w.place(Kind::Infantry, 0, Vec2::new(285.0, 300.0), Vec2::X);
-        w.place(Kind::Barracks, 1, Vec2::new(700.0, 300.0), -Vec2::X);
-        // On its way east from well outside the ring.
-        w.place(Kind::Swordsman, 0, Vec2::new(240.0, 300.0), Vec2::X);
-        // Too far off to the side to come near it.
-        w.place(Kind::Swordsman, 0, Vec2::new(300.0, 400.0), Vec2::X);
+        flag_at(&mut w, 0, 300.0, 300.0);
+        flag_at(&mut w, 1, 900.0, 900.0);
+        w.place_defend = true;
+        block_army(&mut w, Kind::Infantry, 0, Vec2::new(380.0, 290.0), Vec2::new(400.0, 315.0), 6);
+        w.place_defend = false;
+        let before: Vec<Vec2> = w.units.iter().filter(|u| u.kind == Kind::Infantry).map(|u| u.pos).collect();
         run(&mut w, 30.0);
-        let flag = Vec2::splat(300.0);
-        let recruits: Vec<&Unit> = w.units.iter().filter(|u| u.kind == Kind::Infantry).collect();
-        assert!(recruits.len() >= 28);
-        assert!(recruits.iter().all(|u| u.flag != NONE && u.pos.distance(flag) < GUARD_RADIUS));
-        let swords: Vec<f32> = w.units.iter().filter(|u| u.kind == Kind::Swordsman).map(|u| u.pos.distance(flag)).collect();
-        assert!(swords.iter().any(|d| *d < GUARD_RADIUS) && swords.iter().any(|d| *d > 100.0), "{swords:?}");
+        let after: Vec<Vec2> = w.units.iter().filter(|u| u.kind == Kind::Infantry).map(|u| u.pos).collect();
+        for (a, b) in after.iter().zip(&before) {
+            assert!(((*a - after[0]) - (*b - before[0])).length() < 1.5, "kept its shape");
+            assert!(a.distance(Vec2::splat(300.0)) < 35.0);
+        }
     }
 
     #[test]
-    fn guards_win_their_flag_back() {
+    fn a_flag_brought_down_changes_hands_at_full_health() {
         let mut w = World::new();
-        w.place(Kind::Flag, 0, Vec2::new(300.0, 300.0), Vec2::X);
+        flag_at(&mut w, 0, 300.0, 300.0);
+        w.place(Kind::Barracks, 0, Vec2::new(900.0, 300.0), Vec2::X);
         for k in 0..20 {
-            w.place(Kind::Swordsman, 0, Vec2::new(290.0, 290.0 + k as f32), Vec2::X);
+            w.place(Kind::Swordsman, 1, Vec2::new(330.0, 290.0 + k as f32), -Vec2::X);
         }
+        run(&mut w, 2.0);
+        let flag = |w: &World| *w.units.iter().find(|u| u.kind == Kind::Flag).unwrap();
+        assert_eq!(flag(&w).team, 0);
+        run(&mut w, 12.0);
+        assert_eq!((flag(&w).team, flag(&w).hp), (1, Kind::Flag.stats().hp));
+        // Not told to defend, they move on to the next enemy.
+        run(&mut w, 15.0);
+        assert!(w.units.iter().filter(|u| u.kind == Kind::Swordsman).all(|u| u.pos.x > 330.0));
+    }
+
+    #[test]
+    fn defenders_who_lose_their_flag_take_the_next_or_win_it_back() {
+        let lose = |w: &mut World| {
+            let f = w.flags[0] as usize;
+            w.damage_unit(f, 1e6, 1, Vec2::X, Hit::Ranged);
+            assert_eq!(w.units[f].team, 1);
+        };
+        // The only one: they fight for it, and go back to defending it.
+        let mut w = World::new();
+        flag_at(&mut w, 0, 300.0, 300.0);
+        defenders(&mut w, Kind::Swordsman, 0, Vec2::new(290.0, 290.0), 10);
         w.place(Kind::Barracks, 1, Vec2::new(900.0, 300.0), Vec2::X);
         run(&mut w, 0.5);
-        let f = w.flags[0] as usize;
-        w.damage_unit(f, 1e6, 1, Vec2::X, Hit::Ranged);
-        assert_eq!(w.units[f].team, 1);
-        run(&mut w, 20.0);
-        assert_eq!(w.flags().next().unwrap().team, 0);
-        assert!(w.units.iter().filter(|u| u.kind == Kind::Swordsman).all(|u| u.pos.distance(u.slot) < 1.5), "and guard it again");
+        lose(&mut w);
+        run(&mut w, 25.0);
+        assert_eq!(w.units[w.flags[0] as usize].team, 0);
+        assert!(w.units.iter().filter(|u| u.kind == Kind::Swordsman).all(|u| u.pos.distance(u.slot) < 1.5));
+
+        // With another one left: off to that one.
+        let mut w = World::new();
+        flag_at(&mut w, 0, 300.0, 300.0);
+        flag_at(&mut w, 0, 300.0, 400.0);
+        defenders(&mut w, Kind::Swordsman, 0, Vec2::new(290.0, 290.0), 5);
+        run(&mut w, 0.5);
+        lose(&mut w);
+        run(&mut w, 40.0);
+        assert!(w.units.iter().filter(|u| u.kind == Kind::Swordsman).all(|u| u.pos.distance(Vec2::new(300.0, 400.0)) < 15.0));
     }
 
     #[test]
-    fn troops_placed_by_a_flag_mid_battle_guard_it() {
+    fn defending_works_mid_battle_and_for_recruits() {
         let mut w = World::new();
-        w.place(Kind::Flag, 0, Vec2::new(300.0, 300.0), Vec2::X);
-        w.place(Kind::Barracks, 1, Vec2::new(700.0, 300.0), -Vec2::X);
-        run(&mut w, 3.0);
-        let stay = |w: &World, team: u8, n: usize| {
-            let g: Vec<&Unit> = w.units.iter().filter(|u| u.team == team && !u.kind.is_static()).collect();
-            assert_eq!(g.len(), n);
-            assert!(g.iter().all(|u| u.flag != NONE && u.pos.distance(u.slot) < 1.0 && u.pos.distance(Vec2::splat(300.0)) < 31.0));
-        };
-        // Dropped one by one, and as a formation.
-        for k in 0..5 {
-            assert!(w.place(Kind::Swordsman, 0, Vec2::new(310.0, 290.0 + k as f32 * 2.0), Vec2::X));
-        }
-        let n = 5 + block_army(&mut w, Kind::Infantry, 0, Vec2::new(285.0, 295.0), Vec2::new(292.0, 305.0), 6);
-        run(&mut w, 15.0);
-        stay(&w, 0, n);
-
-        // After a capture, the new owner's reinforcements guard it.
-        w.units.iter_mut().filter(|u| u.team == 0 && !u.kind.is_static()).for_each(|u| u.hp = 0.0);
-        w.process_deaths();
-        let f = w.flags[0] as usize;
-        w.damage_unit(f, 1e6, 1, Vec2::X, Hit::Ranged);
-        w.place(Kind::Barracks, 0, Vec2::new(900.0, 900.0), -Vec2::X);
-        for k in 0..5 {
-            assert!(w.place(Kind::Swordsman, 1, Vec2::new(310.0, 290.0 + k as f32 * 2.0), Vec2::X));
-        }
-        run(&mut w, 15.0);
-        stay(&w, 1, 5);
-
-        // A flag planted mid-battle takes on the troops already there.
-        w.place(Kind::Infantry, 0, Vec2::new(600.0, 800.0), Vec2::X);
-        w.place(Kind::Flag, 0, Vec2::new(605.0, 800.0), Vec2::X);
-        assert!(w.units.iter().any(|u| u.kind == Kind::Infantry && u.flag != NONE));
+        flag_at(&mut w, 0, 300.0, 300.0);
+        w.place(Kind::Barracks, 1, Vec2::new(800.0, 300.0), -Vec2::X);
+        w.place_defend = true;
+        w.place(Kind::Barracks, 0, Vec2::new(360.0, 300.0), Vec2::X);
+        w.place(Kind::Infantry, 0, Vec2::new(360.0, 300.0), Vec2::X);
+        w.place_defend = false;
+        run(&mut w, 5.0);
+        defenders(&mut w, Kind::Swordsman, 0, Vec2::new(310.0, 300.0), 4);
+        run(&mut w, 30.0);
+        assert!(w.units.iter().filter(|u| u.kind == Kind::Swordsman).all(|u| u.pos.distance(Vec2::new(310.0, 303.0)) < 4.5));
+        let near = w.units.iter().filter(|u| u.kind == Kind::Infantry && u.pos.distance(Vec2::splat(300.0)) < 20.0).count();
+        assert!(near >= 12, "{near} recruits at the flag");
     }
 }

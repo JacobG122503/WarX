@@ -3,7 +3,6 @@
 
 use crate::game::{fmt_num, Game, Phase, PlaceMode, Tool};
 use crate::scenarios;
-use crate::sim::world::GUARD_RADIUS;
 use crate::sim::{Kind, Tile, MAX_TEAMS, TEAM_COLORS, TEAM_NAMES};
 use egui::{
     Align2, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Margin, Pos2, Rect, RichText, Sense,
@@ -807,7 +806,19 @@ fn tool_options(ctx: &egui::Context, game: &mut Game) {
                     let Tool::Troop(kind) = game.tool else { return };
                     // Scouts go and find out; everyone else can start with it.
                     if kind != Kind::Scout {
-                        ui.checkbox(&mut game.intel, "Intel");
+                        ui.horizontal(|ui| {
+                            // Boxes that show up when they're empty, too.
+                            let w = &mut ui.style_mut().visuals.widgets;
+                            w.inactive.bg_fill = Color32::from_rgb(44, 49, 58);
+                            for v in [&mut w.inactive, &mut w.hovered, &mut w.active] {
+                                v.bg_stroke = Stroke::new(1.0_f32, TEXT_DIM);
+                                v.corner_radius = CornerRadius::same(3);
+                            }
+                            ui.checkbox(&mut game.intel, "Intel");
+                            if !kind.is_static() || kind == Kind::Barracks {
+                                ui.checkbox(&mut game.defend, "Defend");
+                            }
+                        });
                     }
                     if kind.is_building() {
                         return;
@@ -1056,17 +1067,6 @@ fn overlays(ctx: &egui::Context, game: &mut Game) {
 
     // Labels on the map itself stay clear of the side panels.
     let map_painter = painter.with_clip_rect(ctx.available_rect());
-    // How far each flag's guards are picked from, while placing troops.
-    if let Tool::Troop(kind) = game.tool {
-        let r = GUARD_RADIUS * zoom_pt;
-        for u in game.world.flags() {
-            let at = to_pt(game.cam.world_to_screen(u.pos));
-            map_painter.circle_stroke(at, r, Stroke::new(1.5_f32, team_color32(u.team as usize).linear_multiply(0.7)));
-        }
-        if kind == Kind::Flag && !game.pointer_over_ui {
-            map_painter.circle_stroke(to_pt(game.cam.world_to_screen(game.mouse_world)), r, Stroke::new(1.5_f32, team_c.linear_multiply(0.7)));
-        }
-    }
     // Barracks: what each one trains, once zoomed in enough to read it.
     if zoom_pt > 2.5 {
         for &b in game.world.barracks_indices() {
