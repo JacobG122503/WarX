@@ -91,7 +91,8 @@ Presets are stored in `~/Library/Application Support/WarX/presets/`.
   Picks armored targets first.
 - **Engineer**: builds and repairs. It constantly weighs what's most useful: repairing a damaged
   tank or nest, walling off a mortar nest, sandbagging an MG nest, fixing damaged defenses,
-  digging in early in the battle, or shooting back when an enemy gets close.
+  digging in early in the battle, or shooting back when an enemy gets close. Defending engineers keep
+  everything within 36 m in repair and rebuild walls that were brought down.
 - **Suicide Bomber**: wears a vest of explosives and sprints (7.5 m/s) at the thickest part of the enemy
   line, each picking a different clump. The blast hurts every enemy within 5.5 m and cracks walls, but spares
   their own side. If killed on the way, the bombs go off on the spot. If held up by a wall or a crowd
@@ -117,11 +118,14 @@ Presets are stored in `~/Library/Application Support/WarX/presets/`.
   attackers' color. Troops placed with **Defend** checked defend the nearest flag of their color. Ones
   placed within 45 m of it hold their places; others go to it and scatter around it, farther out the
   more of them there are, and formations keep their shape. Defenders go after enemies who come within
-  45 m of the flag or 20 m of their own spot, or who attack the flag, then return. If it's captured they go to the next nearest, or fight like everyone else until their color
+  45 m of the flag or of their own spot, or who attack the flag, then return. If it's captured they go to the next nearest, or fight like everyone else until their color
   has a flag again. Barracks recruits defend if the troop dropped in had Defend checked. A team is still
-  in the battle while it holds a flag. Defenders stay behind their walls: they step up to one to shoot
-  over it and only leave when the enemy reaches the flag.
-- **Fort** (O): walls, wire and guns with a flag in the middle, for you to fill with troops. The gate can
+  in the battle while it holds a flag. Defenders step up to a low
+  wall to shoot over it, go around walls to meet anyone within a 45 m walk, and press in on enemy shooters
+  as they fire. Snipers and rocket soldiers stay at their posts. Once the enemy is at the flag, everyone
+  within a 160 m walk goes for them.
+- **Fort** (O): walls, wire and guns with a flag in the middle, for you to fill with troops. Troops
+  placed inside with Defend checked hold their places, however far from the flag. The gate can
   face any of four ways. The blueprints are text files in `src/forts/`.
   - **Simple** (50 m across): half walls to shoot over, two machine guns behind the gate, and a
     breastwork that makes attackers cross the whole yard.
@@ -129,6 +133,10 @@ Presets are stored in `~/Library/Application Support/WarX/presets/`.
     is off to the side and the yard behind it is raked by guns firing through the main wall. The only way on is through a wired,
     zigzagging ward, around to an inner gate on the far side, then back again to the keep's door.
     Mortars stand in the closed-off east yard, which has room for barracks.
+  - **Citadel** (690 m across): three rings of walls around a central castle and its keep, with 127 machine
+    guns, 24 mortars and over 60 towers. Every gate is on a different side from the last, so the only way in is a
+    1.5 km walk through all of it, past cross-walls and wire. Six more flags stand in the wards: when one
+    falls, its defenders drop back to the next.
 
 ### Special
 

@@ -2,8 +2,8 @@
 //! per cell:
 //!
 //! `#` wall, `H` half wall, `s` sandbags, `w` barbed wire, `.` bare ground,
-//! `M` MG nest, `O` mortar nest, `F` the flag (the middle of the fort), and a
-//! space for ground that is left as it is.
+//! `M` MG nest, `O` mortar nest, `F` the flag (the middle of the fort), `f` any
+//! other flags, and a space for ground that is left as it is.
 
 use super::kinds::Kind;
 use super::walls::{Tile, Walls};
@@ -16,6 +16,7 @@ use std::sync::OnceLock;
 pub enum Fort {
     Simple,
     Advanced,
+    Citadel,
 }
 
 /// Which way the gate looks.
@@ -37,42 +38,78 @@ impl Gate {
             Gate::Right => IVec2::new(p.y, -p.x),
         }
     }
+
+    fn turn_back(self, p: IVec2) -> IVec2 {
+        match self {
+            Gate::Left => Gate::Right.turn(p),
+            Gate::Right => Gate::Left.turn(p),
+            _ => self.turn(p),
+        }
+    }
 }
 
 pub struct Plan {
     /// Cells the fort covers and what goes there, relative to the flag.
     pub cells: Vec<(IVec2, Tile)>,
     pub units: Vec<(IVec2, Kind)>,
+    /// The solid cells joined into rectangles (lowest and highest cell).
+    blocks: Vec<(IVec2, IVec2, Tile)>,
+    /// Lowest and highest cell of all.
+    lo: IVec2,
+    hi: IVec2,
+    /// Is this cell part of the fort? Row by row from `lo`.
+    ground: Vec<bool>,
+}
+
+impl Plan {
+    fn covers(&self, c: IVec2) -> bool {
+        let (d, w) = (c - self.lo, self.hi.x - self.lo.x + 1);
+        c.cmpge(self.lo).all() && c.cmple(self.hi).all() && self.ground[(d.y * w + d.x) as usize]
+    }
 }
 
 impl Fort {
     pub fn plan(self) -> &'static Plan {
-        static PLANS: [OnceLock<Plan>; 2] = [const { OnceLock::new() }; 2];
+        static PLANS: [OnceLock<Plan>; 3] = [const { OnceLock::new() }; 3];
         let text = match self {
             Fort::Simple => include_str!("../forts/simple.txt"),
             Fort::Advanced => include_str!("../forts/advanced.txt"),
+            Fort::Citadel => include_str!("../forts/citadel.txt"),
         };
         PLANS[self as usize].get_or_init(|| parse(text))
     }
 
-    /// The cells it covers with the flag at `at`, shifted to fit on the map,
-    /// and the cell the flag ends up in.
-    fn lay(self, at: Vec2, gate: Gate) -> (IVec2, impl Iterator<Item = (IVec2, Tile)>) {
+    /// The cell its flag goes in to have it at `at`, shifted so that all of
+    /// the fort fits on the map.
+    fn middle(self, at: Vec2, gate: Gate) -> IVec2 {
         let plan = self.plan();
-        let (mut lo, mut hi) = (IVec2::ZERO, IVec2::ZERO);
-        for (c, _) in &plan.cells {
-            let c = gate.turn(*c);
-            (lo, hi) = (lo.min(c), hi.max(c));
-        }
+        let (a, b) = (gate.turn(plan.lo), gate.turn(plan.hi));
         let (x, y) = Walls::cell_of(at);
-        let mid = IVec2::new(x, y).clamp(-lo, IVec2::splat(NAV_W as i32 - 1) - hi);
-        (mid, plan.cells.iter().map(move |(c, t)| (mid + gate.turn(*c), *t)))
+        IVec2::new(x, y).clamp(-a.min(b), IVec2::splat(NAV_W as i32 - 1) - a.max(b))
     }
 
-    /// Everything solid, as squares (lowest corner) to preview it with.
-    pub fn outline(self, at: Vec2, gate: Gate) -> impl Iterator<Item = (Vec2, Tile)> {
-        self.lay(at, gate).1.filter(|(_, t)| *t != Tile::Empty).map(|(c, t)| (c.as_vec2() * CELL, t))
+    /// Everything solid, as rectangles (two corners) to preview it with.
+    pub fn outline(self, at: Vec2, gate: Gate) -> impl Iterator<Item = (Vec2, Vec2, Tile)> {
+        let mid = self.middle(at, gate);
+        self.plan().blocks.iter().map(move |(a, b, t)| {
+            let (a, b) = (mid + gate.turn(*a), mid + gate.turn(*b));
+            (a.min(b).as_vec2() * CELL, (a.max(b) + 1).as_vec2() * CELL, *t)
+        })
     }
+
+    /// What a fort's flag remembers of it (`Unit::fort`; 0: no fort).
+    fn tag(self, gate: Gate) -> u8 {
+        1 + self as u8 * 4 + gate as u8
+    }
+}
+
+/// Is `p` on the ground of the fort whose flag is at `flag`?
+pub fn on_ground(tag: u8, flag: Vec2, p: Vec2) -> bool {
+    let Some(k) = tag.checked_sub(1) else { return false };
+    let Some(fort) = [Fort::Simple, Fort::Advanced, Fort::Citadel].get(k as usize / 4) else { return false };
+    let gate = [Gate::Up, Gate::Right, Gate::Down, Gate::Left][k as usize % 4];
+    let cell = |p| IVec2::from(Walls::cell_of(p));
+    fort.plan().covers(gate.turn_back(cell(p) - cell(flag)))
 }
 
 fn parse(text: &str) -> Plan {
@@ -89,10 +126,12 @@ fn parse(text: &str) -> Plan {
             mid = c;
         }
     });
-    let mut plan = Plan { cells: Vec::new(), units: Vec::new() };
+    let (mut tiles, mut units) = (Vec::new(), Vec::new());
+    let (mut lo, mut hi) = (IVec2::ZERO, IVec2::ZERO);
     cells(&mut |c, ch| {
         let c = c - mid;
-        plan.cells.push((
+        (lo, hi) = (lo.min(c), hi.max(c));
+        tiles.push((
             c,
             match ch {
                 '#' => Tile::Wall,
@@ -103,33 +142,64 @@ fn parse(text: &str) -> Plan {
             },
         ));
         match ch {
-            'F' => plan.units.push((c, Kind::Flag)),
-            'M' => plan.units.push((c, Kind::MgNest)),
-            'O' => plan.units.push((c, Kind::MortarNest)),
+            'F' | 'f' => units.push((c, Kind::Flag)),
+            'M' => units.push((c, Kind::MgNest)),
+            'O' => units.push((c, Kind::MortarNest)),
             _ => {}
         }
     });
-    plan
+    // The main flag first.
+    units.sort_by_key(|(c, _)| *c != IVec2::ZERO);
+
+    let w = hi.x - lo.x + 1;
+    let at = |c: IVec2| ((c.y - lo.y) * w + c.x - lo.x) as usize;
+    let size = at(hi) + 1;
+    let mut ground = vec![false; size];
+    let mut left = vec![Tile::Empty; size];
+    for (c, t) in &tiles {
+        ground[at(*c)] = true;
+        left[at(*c)] = *t;
+    }
+    let mut blocks = Vec::new();
+    for (a, t) in &tiles {
+        if *t == Tile::Empty || left[at(*a)] != *t {
+            continue;
+        }
+        let mut b = *a;
+        while b.x < hi.x && left[at(b + IVec2::X)] == *t {
+            b.x += 1;
+        }
+        while b.y < hi.y && (a.x..=b.x).all(|x| left[at(IVec2::new(x, b.y + 1))] == *t) {
+            b.y += 1;
+        }
+        for y in a.y..=b.y {
+            for x in a.x..=b.x {
+                left[at(IVec2::new(x, y))] = Tile::Empty;
+            }
+        }
+        blocks.push((*a, b, *t));
+    }
+    Plan { cells: tiles, units, blocks, lo, hi, ground }
 }
 
 impl World {
     /// Put up a fort for `team` with its flag at `at`. Troops on the ground it
     /// covers stay; nests, barracks and flags make way for its own.
     pub fn place_fort(&mut self, fort: Fort, gate: Gate, team: u8, at: Vec2) {
-        let (mid, cells) = fort.lay(at, gate);
-        let mut ground = vec![false; NAV_W * NAV_W];
-        for (c, t) in cells {
-            ground[c.y as usize * NAV_W + c.x as usize] = true;
-            self.walls.set_cell(c.x, c.y, t);
+        let mid = fort.middle(at, gate);
+        for (c, t) in &fort.plan().cells {
+            let c = mid + gate.turn(*c);
+            self.walls.set_cell(c.x, c.y, *t);
         }
-        self.remove_units(|u| {
-            let (x, y) = Walls::cell_of(u.pos);
-            u.kind.is_static() && Walls::in_bounds(x, y) && ground[y as usize * NAV_W + x as usize]
-        });
+        let flag = (mid.as_vec2() + 0.5) * CELL;
+        let tag = fort.tag(gate);
+        self.remove_units(|u| u.kind.is_static() && on_ground(tag, flag, u.pos));
         for (c, kind) in &fort.plan().units {
             let pos = ((mid + gate.turn(*c)).as_vec2() + 0.5) * CELL;
             let out = gate.turn(*c).as_vec2().normalize_or(Vec2::Y);
-            self.spawn(*kind, team, pos, out);
+            if self.spawn(*kind, team, pos, out) && pos == flag {
+                self.units.last_mut().unwrap().fort = tag;
+            }
         }
         self.rev += 1;
         self.recount();
@@ -145,7 +215,7 @@ mod tests {
 
     #[test]
     fn forts_go_up_whole_whichever_way_they_face() {
-        for fort in [Fort::Simple, Fort::Advanced] {
+        for fort in [Fort::Simple, Fort::Advanced, Fort::Citadel] {
             for gate in GATES {
                 for at in [Vec2::splat(513.0), Vec2::splat(3.0), Vec2::new(MAP_SIZE - 1.0, 500.0)] {
                     let mut w = World::new();
@@ -155,34 +225,64 @@ mod tests {
                     let plan = fort.plan();
                     assert_eq!(w.units.len(), plan.units.len());
                     assert!(w.units.iter().all(|u| u.team == 2));
-                    assert_eq!(w.flags().count(), 1);
+                    assert_eq!(w.flags().count(), if fort == Fort::Citadel { 7 } else { 1 });
                     let solid = plan.cells.iter().filter(|(_, t)| *t != Tile::Empty).count();
                     assert_eq!(w.walls.tile.iter().filter(|t| **t != 0).count(), solid);
-                    assert_eq!(fort.outline(at, gate).count(), solid);
+                    let drawn: f32 = fort.outline(at, gate).map(|(a, b, _)| (b - a).element_product()).sum();
+                    assert_eq!(drawn, solid as f32 * CELL * CELL);
+                    let flag = w.flags().find(|f| f.fort != 0).unwrap();
+                    assert!(w.units.iter().all(|u| on_ground(flag.fort, flag.pos, u.pos)));
+                    assert!(!on_ground(flag.fort, flag.pos, flag.pos + Vec2::splat(400.0)));
                 }
             }
         }
     }
 
     #[test]
+    fn a_garrison_stays_where_it_is_placed_and_falls_back_when_a_flag_is_lost() {
+        let mut w = World::new();
+        let m = Vec2::splat(513.0);
+        w.place_fort(Fort::Citadel, Gate::Down, 0, m);
+        w.place_defend = true;
+        // By the main gate, far from any flag.
+        let post = m + Vec2::new(-60.0, 290.0);
+        for k in 0..5 {
+            assert!(w.place(Kind::Swordsman, 0, post + Vec2::new(k as f32 * 2.0, 0.0), Vec2::Y));
+        }
+        w.place_defend = false;
+        w.spawn(Kind::Barracks, 1, Vec2::new(20.0, 20.0), Vec2::Y);
+        let run = |w: &mut World, secs: usize| (0..secs * 60).for_each(|_| w.step(1.0 / 60.0));
+        run(&mut w, 10);
+        let men = |w: &World| -> Vec<Vec2> { w.units.iter().filter(|u| u.kind == Kind::Swordsman).map(|u| u.pos).collect() };
+        assert!(men(&w).iter().all(|p| p.distance(post) < 10.0), "at their posts");
+        // The flag of their ward goes: they make for another.
+        let ward = w.units.iter().position(|u| u.kind == Kind::Flag && u.pos.distance(m + Vec2::new(-260.0, 260.0)) < 3.0).unwrap();
+        w.units[ward].hp = 0.0;
+        w.remove_units(|u| u.hp <= 0.0);
+        run(&mut w, 60);
+        assert!(men(&w).iter().all(|p| p.distance(post) > 100.0), "fell back");
+    }
+
+    #[test]
     fn the_only_way_to_the_flag_is_the_gate() {
-        for (fort, walk) in [(Fort::Simple, 60.0), (Fort::Advanced, 220.0)] {
+        for (fort, wall, walk, most) in [(Fort::Simple, 24.0, 80.0, 1000.0), (Fort::Advanced, 51.0, 240.0, 1000.0), (Fort::Citadel, 312.0, 1500.0, 2500.0)] {
             for block_gate in [false, true] {
                 let mut w = World::new();
                 let m = Vec2::splat(513.0);
                 w.place_fort(fort, Gate::Down, 0, m);
                 if block_gate {
-                    let y = if fort == Fort::Simple { m.y + 24.0 } else { m.y + 51.0 };
-                    w.walls.paint_line(Vec2::new(m.x - 30.0, y), Vec2::new(m.x + 30.0, y), 1.0, Tile::Wall);
+                    let y = m.y + wall;
+                    w.walls.paint_line(Vec2::new(m.x - 36.0, y), Vec2::new(m.x + 36.0, y), 1.0, Tile::Wall);
                 }
-                w.remove_units(|u| u.kind != Kind::Flag);
-                w.spawn(Kind::Tank, 1, m + Vec2::new(0.0, 100.0), -Vec2::Y);
+                w.remove_units(|u| u.fort == 0);
+                let start = m + Vec2::new(0.0, wall + 80.0);
+                w.spawn(Kind::Tank, 1, start, -Vec2::Y);
                 w.step(1.0 / 60.0);
-                let d = w.flow.dist_at(1, m + Vec2::new(0.0, 80.0));
+                let d = w.flow.dist_at(1, start);
                 if block_gate {
                     assert_eq!(d, crate::sim::flow::UNREACHABLE, "{fort:?}");
                 } else {
-                    assert!(d as f32 > 80.0 + walk - 80.0 && d < 1000, "{fort:?}: {d}");
+                    assert!((walk..most).contains(&(d as f32)), "{fort:?}: {d}");
                 }
             }
         }

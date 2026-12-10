@@ -357,11 +357,15 @@ pub fn fort_test(world: &mut World, fort: Fort) {
     world.clear_all();
     let m = Vec2::splat(MAP_SIZE * 0.5 + 1.0);
     world.place_fort(fort, Gate::Down, 0, m);
-    let r = if fort == Fort::Simple { 22.0 } else { 48.0 };
+    let (r, garrison, crowd, front) = match fort {
+        Fort::Simple => (22.0, 240, 60.0, 130.0),
+        Fort::Advanced => (48.0, 240, 60.0, 130.0),
+        Fort::Citadel => (308.0, 3000, 300.0, 385.0),
+    };
     let mut rng = fastrand::Rng::with_seed(7);
     let mut spots: Vec<Vec2> = Vec::new();
     world.place_defend = true;
-    while spots.len() < 240 {
+    while spots.len() < garrison {
         let p = m + Vec2::new(rng.f32() * 2.0 - 1.0, rng.f32() * 2.0 - 1.0) * r;
         let kind = [Kind::Infantry, Kind::Heavy, Kind::Infantry, Kind::Heavy, Kind::Sniper, Kind::Medic][spots.len() % 6];
         if p.distance(m) > 3.0 && spots.iter().all(|q| q.distance(p) > 1.3) && world.place(kind, 0, p, Vec2::Y) {
@@ -370,8 +374,25 @@ pub fn fort_test(world: &mut World, fort: Fort) {
     }
     world.place_defend = false;
     for (i, k) in [Kind::Infantry, Kind::Heavy, Kind::Swordsman, Kind::Medic].into_iter().enumerate() {
-        let y = m.y + 130.0 + i as f32 * 12.0;
-        fill_rect(world, k, 1, Vec2::new(m.x - 60.0, y), Vec2::new(m.x + 60.0, y + 6.0), 1.6, -Vec2::Y);
+        let y = m.y + front + i as f32 * 12.0;
+        fill_rect(world, k, 1, Vec2::new(m.x - crowd, y), Vec2::new(m.x + crowd, y + 6.0), 1.6, -Vec2::Y);
+    }
+    world.recount();
+}
+
+/// A fort filled wall to wall, more defenders on their way to it, and a big
+/// army at the gate.
+pub fn packed_fort_test(world: &mut World) {
+    world.clear_all();
+    let m = Vec2::splat(MAP_SIZE * 0.5 + 1.0);
+    world.place_fort(Fort::Advanced, Gate::Down, 0, m);
+    world.place_defend = true;
+    fill_rect(world, Kind::Infantry, 0, m - 62.0, m + 62.0, 2.0, Vec2::Y);
+    fill_rect(world, Kind::Infantry, 0, m + Vec2::new(-60.0, -130.0), m + Vec2::new(60.0, -110.0), 2.0, Vec2::Y);
+    world.place_defend = false;
+    for (i, k) in [Kind::Heavy, Kind::Medic, Kind::Heavy, Kind::Heavy].into_iter().enumerate() {
+        let y = m.y + 110.0 + i as f32 * 24.0;
+        fill_rect(world, k, 1, Vec2::new(m.x - 90.0, y), Vec2::new(m.x + 90.0, y + 20.0), 1.5, -Vec2::Y);
     }
     world.recount();
 }

@@ -1,5 +1,6 @@
 //! The battle world: units, defenses, combat resolution.
 
+use super::forts::on_ground;
 use super::flow::{Extra, FlowFields, TO_EXPLORE, TO_FLAG, TO_REPORT, TO_TEAM, UNREACHABLE};
 use super::fx::{Decal, Fx, PKind, Particle, Tracer, MAX_TRACERS};
 use super::grid::{CollisionGrid, TargetGrid};
@@ -31,6 +32,8 @@ const BARRED: f32 = 25.0;
 
 /// Medics patch people up from this far, so they needn't stand in the melee.
 const HEAL_REACH: f32 = 6.0;
+/// Defending engineers reach all the way through a wall this thick.
+const THICK_WALL: f32 = 6.0;
 /// How far behind a front-line fighter a medic with no patient stays.
 const MEDIC_TRAIL: f32 = 3.5;
 
@@ -82,6 +85,9 @@ pub struct Unit {
     pub defend: bool,
     /// The flag it's defending (a unit index), or NONE.
     pub flag: u32,
+    /// Flags in the middle of a fort: which one, and the way it faces
+    /// (see `forts::on_ground`). 0: no fort.
+    pub fort: u8,
     /// Knows where every enemy is from the start.
     pub omni: bool,
     /// Enemy teams it has seen or been told about (bit per team).
@@ -143,7 +149,15 @@ const FLAG_REACH: f32 = 14.0;
 /// How far guards leave their spot to man a wall.
 const MAN_WALLS: f32 = 30.0;
 /// They also see off anyone this close to where they stand watch.
-const GUARD_NEAR: f32 = 20.0;
+const GUARD_NEAR: f32 = 45.0;
+/// Guards go and meet an enemy who is this short a walk away, around walls if
+/// need be, and from this far once the flag itself is in danger.
+const SALLY: u16 = 45;
+const RALLY: u16 = 160;
+/// Guards whose weapon reaches less far than this press in on enemy shooters
+/// as they fire, to this share of its range. Others stay where they are.
+const PRESS_IN: f32 = 60.0;
+const PRESS_TO: f32 = 0.7;
 
 /// `slot` of a troop that has no place of its own to stand watch yet.
 const NO_POST: Vec2 = Vec2::splat(-1000.0);
@@ -231,6 +245,8 @@ pub const EMPTY_GARRISON: u8 = 255;
 pub const TASK_NONE: u8 = 0;
 pub const TASK_REPAIR_UNIT: u8 = 1;
 pub const TASK_REPAIR_CELL: u8 = 2;
+/// Put a wall back up where one was brought down.
+pub const TASK_REBUILD: u8 = 11;
 pub const TASK_BUILD_SANDBAG: u8 = 3;
 pub const TASK_BUILD_WALL: u8 = 4;
 /// Reaper mid-leap toward `target`.
@@ -579,6 +595,7 @@ impl World {
             slot: Vec2::ZERO,
             defend: self.place_defend,
             flag: NONE,
+            fort: 0,
             omni: kind == Kind::Flag || (self.place_intel && kind != Kind::Scout),
             intel: 0,
             alert: 0.0,
@@ -605,6 +622,9 @@ impl World {
         let nearest = |team: u8, p: Vec2| {
             flags.iter().filter(|f| f.1 == team).map(|f| (f.0, f.2, f.2.distance(p))).min_by(|a, b| a.2.total_cmp(&b.2))
         };
+        // Whoever is placed in a fort stays at that post, however far from a flag.
+        let forts: Vec<(u8, u8, Vec2)> = self.flags.iter().map(|&f| &self.units[f as usize]).filter(|u| u.fort != 0).map(|u| (u.team, u.fort, u.pos)).collect();
+        let in_fort = |team: u8, p: Vec2| forts.iter().any(|f| f.0 == team && on_ground(f.1, f.2, p));
         // Newcomers, and formations on their way to a flag.
         let mut blocks: HashMap<u32, (Vec2, Vec2, u8, Vec<usize>)> = HashMap::new();
         for i in 0..self.units.len() {
@@ -619,9 +639,11 @@ impl World {
                 continue;
             }
             let Some((f, at, _)) = nearest(u.team, u.pos) else { continue };
-            // `slot` is where it stood watch before, if it ever did.
-            let here = if u.slot == Vec2::ZERO { u.pos } else { u.slot };
-            let stays = here.distance(at) <= GUARD_RADIUS && !blocks_move(self.walls.at(here));
+            // `slot` is where it stood watch before, if it ever did: when an
+            // outer flag falls, they drop back to the next.
+            let new = u.slot == Vec2::ZERO;
+            let here = if new { u.pos } else { u.slot };
+            let stays = (here.distance(at) <= GUARD_RADIUS || new && in_fort(u.team, here)) && !blocks_move(self.walls.at(here));
             let u = &mut self.units[i];
             u.flag = f;
             u.slot = if stays { here } else { NO_POST };
@@ -670,13 +692,13 @@ impl World {
             .into_iter()
             .filter_map(|(g, (mn, mx, team, members))| {
                 let (f, at, d) = nearest(team, (mn + mx) * 0.5)?;
-                Some((d, g, f, at, mn, mx, members))
+                Some((d, g, f, at, mn, mx, members, team))
             })
             .collect();
         blocks.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
-        for (d, _, f, at, mn, mx, members) in blocks {
+        for (d, _, f, at, mn, mx, members, team) in blocks {
             let mut shift = Vec2::ZERO;
-            if at.clamp(mn, mx).distance(at) > GUARD_RADIUS {
+            if at.clamp(mn, mx).distance(at) > GUARD_RADIUS && !in_fort(team, (mn + mx) * 0.5) {
                 let mid = (mn + mx) * 0.5;
                 let dir = (mid - at) / d;
                 // Some way out from the flag, behind any that got there first.
@@ -789,6 +811,8 @@ impl World {
         (0..160)
             .map(|k| u.pos + Vec2::from_angle(k as f32 * 2.399_963) * 0.9 * (k as f32).sqrt())
             .find(|&p| self.good_watch(way, at, ring, p) && taken.free(p, r, 1.3) && squads::walkable(&self.walls, u.pos, p))
+            // Full up: right here, rather than pressing on toward the flag.
+            .or(Some(u.pos))
     }
 
     /// Indices of every barracks on the field.
@@ -2424,6 +2448,14 @@ fn engineer_plan(i: usize, c: &Ctx, n: &mut Unit, enemy: u32, known: u8) -> u32 
     let s = u.kind.stats();
     let team = u.team as usize;
     let enemies = known;
+    // Guards keep everything around their post in repair, and put back what
+    // was brought down. They leave fights to the others.
+    let guard = u.flag != NONE;
+    // Somewhere to work on `p` from that it can walk straight to.
+    let handy = |p: Vec2, reach: f32| {
+        let d = p.distance(u.pos);
+        d <= reach || squads::walkable(c.walls, u.pos, p.lerp(u.pos, reach / d))
+    };
     let mut best = 0.0f32;
     let mut task = TASK_NONE;
     let mut cell = 0u32;
@@ -2433,14 +2465,14 @@ fn engineer_plan(i: usize, c: &Ctx, n: &mut Unit, enemy: u32, known: u8) -> u32 
     if enemy != NONE && c.units[enemy as usize].team != u.team {
         let d = c.units[enemy as usize].pos.distance(u.pos);
         if d <= s.range + 2.0 {
-            best = if d < 12.0 { 4.0 } else { 2.2 };
+            best = if d < 12.0 { 4.0 } else if guard { 1.0 } else { 2.2 };
         }
     }
 
     // A damaged tank or nest: worth more the more it's hurt and if it's fighting.
     let (j, _) = c.tgrid.nearest(c.units, u.pos, 35.0, 1 << team, true, |j, _| {
         let o = &c.units[j as usize];
-        o.kind.is_machine() && o.hp < o.kind.stats().hp * 0.95
+        o.kind.is_machine() && o.hp < o.kind.stats().hp * 0.95 && handy(o.pos, s.radius + o.kind.stats().radius + 0.9)
     });
     if j != NONE {
         let o = &c.units[j as usize];
@@ -2459,27 +2491,35 @@ fn engineer_plan(i: usize, c: &Ctx, n: &mut Unit, enemy: u32, known: u8) -> u32 
 
     // Damaged walls / sandbags / wire close by.
     let (cx, cy) = Walls::cell_of(u.pos);
-    for yy in (cy - 6)..=(cy + 6) {
-        for xx in (cx - 6)..=(cx + 6) {
+    let far = if guard { 36.0 } else { 12.0 };
+    let cells = (far / CELL) as i32;
+    for yy in (cy - cells)..=(cy + cells) {
+        for xx in (cx - cells)..=(cx + cells) {
             if !Walls::in_bounds(xx, yy) {
                 continue;
             }
             let idx = yy as usize * NAV_W + xx as usize;
-            if c.walls.tile[idx] == 0 {
+            let gone = c.walls.tile[idx] == 0;
+            if gone && (!guard || c.walls.fell[idx] == 0) {
                 continue;
             }
             let frac = c.walls.hp_frac(idx);
             if frac >= 0.9 {
                 continue;
             }
-            let d = cell_center(idx).distance(u.pos);
-            if d > 12.0 {
+            let p = cell_center(idx);
+            let d = p.distance(u.pos);
+            if d > far || (gone && !c.cgrid.cell(idx).is_empty()) {
                 continue;
             }
-            let score = 0.6 + 2.0 * (1.0 - frac) - d / 12.0;
-            if score > best {
+            let mut score = 0.6 + 2.0 * (1.0 - frac) - d / if guard { 24.0 } else { 12.0 };
+            if guard {
+                // Several of them share out the work.
+                score += ((idx as u32).wrapping_mul(0x9E37_79B1) ^ (u.seed as u32).wrapping_mul(0x85EB_CA6B)).wrapping_mul(0xC2B2_AE35) as f32 / u32::MAX as f32 * 0.3;
+            }
+            if score > best && handy(p, if guard { THICK_WALL - 0.1 } else { 2.3 }) {
                 best = score;
-                task = TASK_REPAIR_CELL;
+                task = if gone { TASK_REBUILD } else { TASK_REPAIR_CELL };
                 cell = idx as u32;
                 target = NONE;
             }
@@ -2505,7 +2545,8 @@ fn engineer_plan(i: usize, c: &Ctx, n: &mut Unit, enemy: u32, known: u8) -> u32 
                     }
                 }
             }
-            if c.time < 30.0 && best < 1.2 {
+            let in_fort = c.units.get(u.flag as usize).is_some_and(|f| f.fort != 0);
+            if c.time < 30.0 && best < 1.2 && !in_fort {
                 if let Some(d) = (ep - u.pos).try_normalize() {
                     if !c.walls.sandbag_cover(u.pos, d) {
                         if let Some(idx) = free_build_cell(c, u.pos + d * 2.2, d, 1) {
@@ -2573,21 +2614,25 @@ fn engineer_work(c: &Ctx, u: &Unit, n: &mut Unit, desired: &mut Vec2, face: &mut
     let idx = n.task_cell as usize;
     let t = c.walls.tile[idx];
     let full = t != 0 && c.walls.hp_frac(idx) >= 0.999;
-    if full || (n.task == TASK_REPAIR_CELL && t == 0) {
+    if full || (n.task == TASK_REPAIR_CELL && t == 0) || (n.task == TASK_REBUILD && t == 0 && c.walls.fell[idx] == 0) {
         n.task = TASK_NONE;
         n.retarget = 0.0;
         return;
     }
     let delta = cell_center(idx) - u.pos;
     let d = delta.length().max(1e-4);
-    if d > 2.4 {
+    if d > if u.flag != NONE { THICK_WALL } else { 2.4 } {
         *desired = delta / d * s.speed;
     } else {
         *face = Some(delta / d);
         n.flags |= F_HEALING;
         n.flash = 1.0;
         if t == 0 {
-            let tile = if n.task == TASK_BUILD_WALL { 1 } else { 2 };
+            let tile = match n.task {
+                TASK_REBUILD => c.walls.fell[idx],
+                TASK_BUILD_WALL => 1,
+                _ => 2,
+            };
             ev.push(Ev::Build { cell: n.task_cell, tile });
         } else {
             ev.push(Ev::RepairCell { cell: n.task_cell, amount: s.repair * dt });
@@ -3346,6 +3391,13 @@ fn think(i: usize, c: &Ctx, ev: &mut Vec<Ev>) -> Unit {
     // back to its post.
     let fall_in = |n: &Unit| if post.is_some() { Some(to_post(c, u)) } else if is_medic { medic_follow(c, u, n, way, known) } else { None };
 
+    // A guard with the enemy close by, or at the flag, goes to meet them.
+    let to_arms = post.filter(|_| !is_support && !u.kind.is_static() && fd != UNREACHABLE).and_then(|flag| {
+        let close = fd <= SALLY && s.range < PRESS_IN && u.slot != NO_POST;
+        let rally = fd <= RALLY && way.is_some_and(|w| c.flow.dist_at(w, flag) as f32 <= FLAG_REACH * 1.5);
+        if close || rally { route(u.pos).map(|v| v * s.speed) } else { None }
+    });
+
     if is_scout {
         if enemies != 0 {
             desired = scout_move(i, c, &mut n);
@@ -3418,6 +3470,14 @@ fn think(i: usize, c: &Ctx, ev: &mut Vec<Ev>) -> Unit {
                     } else {
                         fall_in(&n).unwrap_or(Vec2::ZERO)
                     };
+                } else if post.is_some_and(|f| on_watch(u, f, tu.pos))
+                    && !holding
+                    && s.range < PRESS_IN
+                    && !tu.kind.stats().melee
+                    && d > s.range * PRESS_TO
+                    && squads::walkable(c.walls, u.pos, tu.pos)
+                {
+                    desired = dirv * s.speed;
                 }
                 fire_at = tgt;
             } else if holding {
@@ -3426,21 +3486,15 @@ fn think(i: usize, c: &Ctx, ev: &mut Vec<Ev>) -> Unit {
             } else if let Some(v) = if is_support { fall_in(&n) } else { None } {
                 desired = v;
                 face = Some(dirv);
-            } else if let Some(flag) = post.filter(|_| !squads::walkable(c.walls, u.pos, tu.pos)) {
-                // Walls in between: guards stay behind them, unless the enemy
-                // is at the flag.
-                let at_flag = tu.target == u.flag || tu.pos.distance_squared(flag) < FLAG_REACH * FLAG_REACH;
-                let way = TO_FLAG + team;
-                let help = if at_flag && c.flow.ready & (1 << way) != 0 { c.flow.dir(way, u.pos, c.walls) } else { None };
-                // Someone in sight but out of range: up to the wall, to shoot
-                // over it from cover.
+            } else if post.is_some() && !squads::walkable(c.walls, u.pos, tu.pos) {
+                // Walls in between. Someone in sight but out of range: up to
+                // the wall, to shoot over it from cover. Otherwise around it
+                // if they're close, or stay behind it.
                 let man_wall = !s.melee
                     && n.flags & F_LOS != 0
                     && u.slot.distance_squared(u.pos) < MAN_WALLS * MAN_WALLS;
-                desired = if let Some(v) = help {
-                    v * s.speed
-                } else if !man_wall {
-                    to_post(c, u)
+                desired = if !man_wall {
+                    to_arms.unwrap_or_else(|| to_post(c, u))
                 } else if squads::walkable(c.walls, u.pos, u.pos + dirv * (s.radius + 1.0)) {
                     dirv * s.speed
                 } else {
@@ -3478,7 +3532,7 @@ fn think(i: usize, c: &Ctx, ev: &mut Vec<Ev>) -> Unit {
             }
         }
     } else if post.is_some() {
-        desired = to_post(c, u);
+        desired = to_arms.unwrap_or_else(|| to_post(c, u));
     } else if let Some(v) = if is_medic && known != 0 { fall_in(&n) } else { None } {
         desired = v;
     } else if known != 0 && holding {
@@ -4202,6 +4256,28 @@ mod tests {
     }
 
     #[test]
+    fn defending_engineers_patch_up_the_walls_and_close_breaches() {
+        let mut w = World::new();
+        let t = crate::sim::Tile::Wall;
+        w.walls.paint_line(Vec2::new(320.0, 280.0), Vec2::new(320.0, 320.0), 1.0, t);
+        flag_at(&mut w, 0, 300.0, 300.0);
+        defenders(&mut w, Kind::Engineer, 0, Vec2::new(296.0, 296.0), 4);
+        w.spawn(Kind::MgNest, 1, Vec2::new(700.0, 300.0), -Vec2::X);
+        let whole: Vec<u8> = w.walls.tile.clone();
+        let cells: Vec<usize> = (0..whole.len()).filter(|&i| whole[i] == t as u8).collect();
+        for (k, &c) in cells.iter().enumerate() {
+            let hp = w.walls.hp[c];
+            w.walls.damage(c, hp * if k % 5 == 0 { 2.0 } else { 0.6 });
+        }
+        assert_ne!(w.walls.tile, whole);
+        run(&mut w, 90.0);
+        assert!(cells.iter().all(|&c| w.walls.tile[c] == t as u8 && w.walls.hp_frac(c) > 0.85), "all back up");
+        run(&mut w, 15.0);
+        let home = |u: &Unit| u.pos.distance(Vec2::new(300.0, 300.0)) < 12.0;
+        assert!(w.units.iter().filter(|u| u.kind == Kind::Engineer).all(home), "and back at their posts");
+    }
+
+    #[test]
     fn engineer_walls_off_mortar_nest() {
         let mut w = World::new();
         assert!(w.spawn(Kind::MortarNest, 0, Vec2::new(300.0, 300.0), Vec2::X));
@@ -4454,6 +4530,25 @@ mod tests {
         assert_eq!(intruders(&w), 0, "driven off");
         for u in w.units.iter().filter(|u| u.kind == Kind::Swordsman) {
             assert!(u.pos.distance(u.slot) < 1.5, "back at its post");
+        }
+    }
+
+    #[test]
+    fn defenders_go_around_a_wall_to_meet_attackers() {
+        for kind in [Kind::Swordsman, Kind::Infantry] {
+            let mut w = World::new();
+            flag_at(&mut w, 0, 300.0, 300.0);
+            w.walls.paint_line(Vec2::new(316.0, 285.0), Vec2::new(316.0, 312.0), 1.0, crate::sim::Tile::Wall);
+            defenders(&mut w, kind, 0, Vec2::new(308.0, 291.0), 10);
+            passive_squad(&mut w, 1, Vec2::new(326.0, 300.0));
+            w.spawn(Kind::Barracks, 1, Vec2::new(900.0, 300.0), -Vec2::X);
+            let near = |w: &World| w.units.iter().filter(|u| u.team == 1 && u.pos.x < 600.0).count();
+            run(&mut w, 0.5);
+            assert!(near(&w) > 0);
+            run(&mut w, 25.0);
+            assert_eq!(near(&w), 0, "{kind:?} stayed behind the wall");
+            run(&mut w, 15.0);
+            assert!(w.units.iter().filter(|u| u.kind == kind && u.team == 0).all(|u| u.pos.distance(u.slot) < 2.0), "{kind:?} back at their posts");
         }
     }
 

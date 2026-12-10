@@ -74,6 +74,9 @@ pub fn blocks_los(t: u8) -> bool {
 pub struct Walls {
     pub tile: Vec<u8>,
     pub hp: Vec<f32>,
+    /// What stood in each cell before it was brought down, for engineers to
+    /// put back up.
+    pub fell: Vec<u8>,
     /// Bumped whenever the layout changes (render upload + flow invalidation).
     pub version: u64,
     /// Bumped when only hit points change (damage / repair shading).
@@ -88,12 +91,13 @@ impl Default for Walls {
 
 impl Walls {
     pub fn new() -> Self {
-        Self { tile: vec![0; NAV_W * NAV_W], hp: vec![0.0; NAV_W * NAV_W], version: 1, hp_version: 0 }
+        Self { tile: vec![0; NAV_W * NAV_W], hp: vec![0.0; NAV_W * NAV_W], fell: vec![0; NAV_W * NAV_W], version: 1, hp_version: 0 }
     }
 
     pub fn clear(&mut self) {
         self.tile.fill(0);
         self.hp.fill(0.0);
+        self.fell.fill(0);
         self.version += 1;
     }
 
@@ -127,6 +131,7 @@ impl Walls {
             return;
         }
         let i = cy as usize * NAV_W + cx as usize;
+        self.fell[i] = 0;
         if self.tile[i] != t as u8 || (t != Tile::Empty && self.hp[i] < t.max_hp()) {
             self.tile[i] = t as u8;
             self.hp[i] = t.max_hp();
@@ -168,6 +173,7 @@ impl Walls {
         self.hp[idx] -= amount;
         self.hp_version += 1;
         if self.hp[idx] <= 0.0 {
+            self.fell[idx] = self.tile[idx];
             self.tile[idx] = 0;
             self.hp[idx] = 0.0;
             self.version += 1;
@@ -193,6 +199,7 @@ impl Walls {
         if self.tile[idx] == 0 && t != Tile::Empty {
             self.tile[idx] = t as u8;
             self.hp[idx] = t.max_hp() * 0.12;
+            self.fell[idx] = 0;
             self.version += 1;
         }
     }

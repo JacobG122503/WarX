@@ -881,7 +881,7 @@ fn tool_options(ctx: &egui::Context, game: &mut Game) {
                         return;
                     }
                     if game.tool == Tool::Fort {
-                        segmented(ui, &mut game.fort, &[(Fort::Simple, "Simple"), (Fort::Advanced, "Advanced")]);
+                        segmented(ui, &mut game.fort, &[(Fort::Simple, "Simple"), (Fort::Advanced, "Advanced"), (Fort::Citadel, "Citadel")]);
                         ui.label(RichText::new("Gate").size(11.5).color(TEXT));
                         segmented(ui, &mut game.fort_gate, &[(Gate::Up, "Up"), (Gate::Right, "Right"), (Gate::Down, "Down"), (Gate::Left, "Left")]);
                         return;
@@ -1142,9 +1142,8 @@ fn overlays(ctx: &egui::Context, game: &mut Game) {
             // Placed on the press: nothing to preview until it's released.
             Tool::Fort if game.drag.is_some() => {}
             Tool::Fort => {
-                let cell = Vec2::splat(crate::sim::CELL * zoom_pt);
-                for (p, t) in game.fort.outline(mw, game.fort_gate) {
-                    let r = Rect::from_min_size(to_pt(game.cam.world_to_screen(p)), cell);
+                for (a, b, t) in game.fort.outline(mw, game.fort_gate) {
+                    let r = Rect::from_min_max(to_pt(game.cam.world_to_screen(a)), to_pt(game.cam.world_to_screen(b)));
                     let col = match t {
                         Tile::Wall => Color32::from_rgba_unmultiplied(225, 225, 230, 130),
                         Tile::Wire => Color32::from_rgba_unmultiplied(225, 225, 230, 25),
