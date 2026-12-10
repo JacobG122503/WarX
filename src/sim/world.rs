@@ -4,6 +4,7 @@ use super::flow::{FlowFields, UNREACHABLE};
 use super::fx::{Decal, Fx, PKind, Particle, Tracer, MAX_TRACERS};
 use super::grid::{CollisionGrid, TargetGrid};
 use super::kinds::{Kind, KIND_COUNT};
+use super::squads::{self, Squad};
 use super::walls::{blocks_move, Walls};
 use super::{CELL, MAX_TEAMS, MAX_UNITS, NAV_W, NONE, TEAM_COLORS};
 use glam::Vec2;
@@ -18,6 +19,13 @@ pub const F_ERASED: u8 = 16;
 pub const F_HOLD: u8 = 32;
 /// Airborne (Reaper grav-boot leap); also drawn by the renderer.
 pub const F_AIR: u8 = 64;
+/// An enemy is close enough for a marching block to break up and fight.
+pub const F_CONTACT: u8 = 128;
+
+/// Medics patch people up from this far, so they needn't stand in the melee.
+const HEAL_REACH: f32 = 6.0;
+/// How far behind a front-line fighter a medic with no patient stays.
+const MEDIC_TRAIL: f32 = 3.5;
 
 /// A unit stops holding cover after this long without seeing an enemy, so two
 /// dug-in armies don't wait forever.
@@ -52,6 +60,10 @@ pub struct Unit {
     pub special: f32,
     /// Barracks only: the Kind it turns out, or EMPTY_GARRISON.
     pub garrison: u8,
+    /// The marching block this troop keeps its place in, or NONE.
+    pub squad: u32,
+    /// Its place, relative to the block's anchor.
+    pub slot: Vec2,
 }
 
 /// A barracks nobody has been dropped into yet.
@@ -213,13 +225,16 @@ fn team_lightning(team: u8) -> [f32; 3] {
 #[derive(Clone)]
 pub struct Snapshot {
     units: Vec<Unit>,
+    squads: Vec<Squad>,
     walls: Walls,
 }
 
 impl Snapshot {
     /// Rough memory footprint (for capping undo history).
     pub fn approx_bytes(&self) -> usize {
-        self.units.len() * std::mem::size_of::<Unit>() + self.walls.tile.len() * 5
+        self.units.len() * std::mem::size_of::<Unit>()
+            + self.squads.len() * std::mem::size_of::<Squad>()
+            + self.walls.tile.len() * 5
     }
 }
 
@@ -258,6 +273,8 @@ pub struct World {
     /// How many enemies are going after each unit (last tick), so attackers
     /// spread over the enemy line instead of all piling on the nearest few.
     attackers: Vec<u8>,
+    /// Marching blocks; units point into this by index.
+    pub squads: Vec<Squad>,
 }
 
 struct Ctx<'a> {
@@ -272,6 +289,7 @@ struct Ctx<'a> {
     centroids: &'a [Option<Vec2>; MAX_TEAMS],
     attackers: &'a [u8],
     bmap: &'a [u32],
+    squads: &'a [Squad],
 }
 
 impl Default for World {
@@ -310,6 +328,7 @@ impl World {
             bmap: vec![NONE; NAV_W * NAV_W],
             bmap_cells: Vec::new(),
             attackers: Vec::new(),
+            squads: Vec::new(),
         }
     }
 
@@ -348,6 +367,8 @@ impl World {
             task_cell: 0,
             special: 0.0,
             garrison: EMPTY_GARRISON,
+            squad: NONE,
+            slot: Vec2::ZERO,
         });
         if kind == Kind::Barracks {
             self.barracks.push(self.units.len() as u32 - 1);
@@ -411,6 +432,14 @@ impl World {
         }
         if any {
             self.compact();
+            // Erased troops aren't casualties to their block.
+            let mut left = vec![0; self.squads.len()];
+            for u in self.units.iter().filter(|u| u.squad != NONE) {
+                left[u.squad as usize] += 1;
+            }
+            for (q, n) in self.squads.iter_mut().zip(left) {
+                q.full = q.full.min(n);
+            }
         }
     }
 
@@ -431,15 +460,43 @@ impl World {
             }
         }
         if n > 0 {
+            self.convert_squads(team);
             self.rev += 1;
             self.recount();
         }
         n
     }
 
+    /// After a conversion to `team`: blocks that changed sides entirely stay
+    /// together; troops split from their block leave it.
+    fn convert_squads(&mut self, team: u8) {
+        let mut whole = vec![true; self.squads.len()];
+        for u in self.units.iter().filter(|u| u.squad != NONE) {
+            whole[u.squad as usize] &= u.team == team;
+        }
+        let free = self.next_group();
+        for (q, w) in self.squads.iter_mut().zip(&whole) {
+            if *w && q.team != team {
+                q.team = team;
+                q.group += free;
+            }
+        }
+        for u in self.units.iter_mut().filter(|u| u.squad != NONE) {
+            if u.team != self.squads[u.squad as usize].team {
+                u.squad = NONE;
+            }
+        }
+    }
+
+    /// An unused group id for blocks placed together.
+    pub fn next_group(&self) -> u32 {
+        self.squads.iter().map(|q| q.group + 1).max().unwrap_or(0)
+    }
+
     pub fn clear_all(&mut self) {
         self.follow = NONE;
         self.units.clear();
+        self.squads.clear();
         self.walls.clear();
         self.reset_battle_state();
     }
@@ -457,13 +514,14 @@ impl World {
     }
 
     pub fn snapshot(&self) -> Snapshot {
-        Snapshot { units: self.units.clone(), walls: self.walls.clone() }
+        Snapshot { units: self.units.clone(), squads: self.squads.clone(), walls: self.walls.clone() }
     }
 
     pub fn restore(&mut self, s: &Snapshot) {
         let v = self.walls.version;
         self.follow = NONE;
         self.units = s.units.clone();
+        self.squads = s.squads.clone();
         self.walls = s.walls.clone();
         self.walls.version = v + 1;
         self.reset_battle_state();
@@ -516,6 +574,20 @@ impl World {
             self.flow_walls_version = self.walls.version;
         }
 
+        squads::update(
+            &mut self.squads,
+            &squads::Field {
+                units: &self.units,
+                walls: &self.walls,
+                flow: &self.flow,
+                tgrid: &self.tgrid,
+                centroids: &self.centroids,
+                present: self.present,
+                dt,
+                muster: self.tick == 1,
+            },
+        );
+
         // Think + move, in parallel. Each unit writes only its own next state
         // and emits events that are applied serially afterwards.
         let n = self.units.len();
@@ -533,6 +605,7 @@ impl World {
                 centroids: &self.centroids,
                 attackers: &self.attackers,
                 bmap: &self.bmap,
+                squads: &self.squads,
             };
             const CHUNK: usize = 512;
             self.next
@@ -1754,7 +1827,7 @@ fn engineer_plan(i: usize, c: &Ctx, n: &mut Unit, enemy: u32) -> u32 {
     // Fortify: walls in front of mortar nests (they don't need to see), sandbags
     // in front of MG nests (they shoot over them). Early on, dig in yourself.
     if enemies != 0 {
-        if let Some(ep) = nearest_enemy_army(c, enemies, u.pos) {
+        if let Some(ep) = nearest_enemy_army(c.centroids, enemies, u.pos) {
             let (jn, _) = c.tgrid.nearest(c.units, u.pos, 25.0, 1 << team, false, |j, _| matches!(c.units[j as usize].kind, Kind::MgNest | Kind::MortarNest));
             if jn != NONE {
                 let o = &c.units[jn as usize];
@@ -1989,7 +2062,7 @@ fn think_flash(i: usize, c: &Ctx, ev: &mut Vec<Ev>) -> Unit {
 
     if tgt == NONE {
         // Nobody within reach: head for the nearest enemy army.
-        if let Some(cp) = nearest_enemy_army(c, enemies, u.pos) {
+        if let Some(cp) = nearest_enemy_army(c.centroids, enemies, u.pos) {
             let delta = cp - u.pos;
             let d = delta.length();
             if d > 8.0 {
@@ -2039,9 +2112,9 @@ fn medic_follow(c: &Ctx, u: &Unit, n: &Unit, enemies: u8) -> Option<Vec2> {
     let fwd = c
         .flow
         .dir(team, au.pos, c.walls)
-        .or_else(|| nearest_enemy_army(c, enemies, au.pos).and_then(|p| (p - au.pos).try_normalize()))
+        .or_else(|| nearest_enemy_army(c.centroids, enemies, au.pos).and_then(|p| (p - au.pos).try_normalize()))
         .unwrap_or(Vec2::ZERO);
-    let spot = au.pos - fwd * 6.0;
+    let spot = au.pos - fwd * MEDIC_TRAIL;
     let to = spot - u.pos;
     let d = to.length();
     if d < 1.0 {
@@ -2052,12 +2125,12 @@ fn medic_follow(c: &Ctx, u: &Unit, n: &Unit, enemies: u8) -> Option<Vec2> {
     Some(to / d * speed)
 }
 
-fn nearest_enemy_army(c: &Ctx, enemies: u8, p: Vec2) -> Option<Vec2> {
+pub fn nearest_enemy_army(centroids: &[Option<Vec2>; MAX_TEAMS], enemies: u8, p: Vec2) -> Option<Vec2> {
     let mut best = None;
     let mut bd = f32::MAX;
     for t in 0..MAX_TEAMS {
         if enemies & (1 << t) != 0 {
-            if let Some(cp) = c.centroids[t] {
+            if let Some(cp) = centroids[t] {
                 let d = cp.distance_squared(p);
                 if d < bd {
                     bd = d;
@@ -2072,6 +2145,25 @@ fn nearest_enemy_army(c: &Ctx, enemies: u8, p: Vec2) -> Option<Vec2> {
 #[inline]
 fn rr(rng: &mut fastrand::Rng, a: f32, b: f32) -> f32 {
     a + (b - a) * rng.f32()
+}
+
+/// Velocity that keeps a troop in its place in a marching block.
+fn keep_slot(c: &Ctx, u: &Unit, q: &Squad) -> Vec2 {
+    let speed = u.kind.stats().speed;
+    let slot = q.pos + u.slot;
+    let to = slot - u.pos;
+    let direct = (q.vel + to * 2.5).clamp_length_max(speed);
+    if to.length_squared() < 1.0 || squads::walkable(c.walls, u.pos, slot) {
+        return direct;
+    }
+    // Something solid in between: take the same route the block does, waiting
+    // on the far side for the rest of it.
+    let team = u.team as usize;
+    let fd = c.flow.dist_at(team, u.pos);
+    if fd == UNREACHABLE || fd.saturating_add(4) < q.fd {
+        return Vec2::ZERO;
+    }
+    c.flow.dir(team, u.pos, c.walls).map_or(Vec2::ZERO, |d| d * speed)
 }
 
 /// One unit's decision + movement for this tick. Pure function of the
@@ -2095,7 +2187,18 @@ fn think(i: usize, c: &Ctx, ev: &mut Vec<Ev>) -> Unit {
     n.retarget -= dt;
     n.flash = (n.flash - dt * 7.0).max(0.0);
     n.hit = (n.hit - dt * 5.0).max(0.0);
-    n.flags &= !(F_ENGAGED | F_HEALING);
+    n.flags &= !(F_ENGAGED | F_HEALING | F_CONTACT);
+
+    // ---- place in a marching block
+    let mut squad = None;
+    if u.squad != NONE {
+        let q = &c.squads[u.squad as usize];
+        if q.broken || (q.pos + u.slot).distance_squared(u.pos) > squads::STRAGGLE.powi(2) {
+            n.squad = NONE;
+        } else {
+            squad = Some(q);
+        }
+    }
 
     // ---- validate current target
     let mut tgt = n.target;
@@ -2123,7 +2226,16 @@ fn think(i: usize, c: &Ctx, ev: &mut Vec<Ev>) -> Unit {
         n.retarget = 0.22 + (u.seed % 64) as f32 * 0.0025;
         let mut found = NONE;
         if is_medic {
-            let (j, _) = c.tgrid.nearest(c.units, u.pos, 90.0, 1 << team, true, |j, _| {
+            // Near and badly hurt first. Each medic leans toward different
+            // patients so they don't all crowd around the same one.
+            let cur = n.target;
+            let triage = |j: u32, d2: f32| -> f32 {
+                let o = &c.units[j as usize];
+                let lean = (j.wrapping_mul(0x9E37_79B1) ^ (u.seed as u32).wrapping_mul(0x85EB_CA6B)) >> 24;
+                let switch = if j == cur { 0.0 } else { 2.0 };
+                (d2.sqrt() + 12.0 * o.hp / o.kind.stats().hp + lean as f32 / 64.0 + switch).powi(2)
+            };
+            let (j, _) = c.tgrid.best_by(c.units, u.pos, 50.0, 1 << team, true, triage, |j, _| {
                 let o = &c.units[j as usize];
                 j as usize != i && o.hp < o.kind.stats().hp * 0.97 && !o.kind.is_machine() && o.kind != Kind::Flash
             });
@@ -2131,10 +2243,17 @@ fn think(i: usize, c: &Ctx, ev: &mut Vec<Ev>) -> Unit {
             // Nobody to patch up: pick a friendly fighter to stay behind.
             n.task_cell = NONE;
             if j == NONE {
-                let (a, _) = c.tgrid.nearest(c.units, u.pos, 60.0, 1 << team, false, |j, _| {
+                // One on the front line if there is any close by, so the medic
+                // is already there when someone gets hit.
+                let fighter = |j: u32, _: f32| {
                     let o = &c.units[j as usize];
                     j as usize != i && !matches!(o.kind, Kind::Medic | Kind::Engineer | Kind::Flash | Kind::Bomber) && !o.kind.is_static()
-                });
+                };
+                let front = |j: u32, d2: f32| (d2.sqrt() + c.flow.dist_at(team, c.units[j as usize].pos) as f32).powi(2);
+                let (mut a, _) = c.tgrid.best_by(c.units, u.pos, 24.0, 1 << team, false, front, fighter);
+                if a == NONE {
+                    a = c.tgrid.nearest(c.units, u.pos, 60.0, 1 << team, false, fighter).0;
+                }
                 n.task_cell = a;
             }
         }
@@ -2147,7 +2266,7 @@ fn think(i: usize, c: &Ctx, ev: &mut Vec<Ev>) -> Unit {
             // (toward their army) over ones off to the side, and ones few
             // others are already after. Plain nearest-first sends a whole
             // army's flanks converging on the same few men, a wedge.
-            let ahead = nearest_enemy_army(c, enemies, u.pos).and_then(|cp| (cp - u.pos).try_normalize());
+            let ahead = nearest_enemy_army(c.centroids, enemies, u.pos).and_then(|cp| (cp - u.pos).try_normalize());
             // Bombers each pick their own clump of enemies.
             let is_bomber = u.kind == Kind::Bomber;
             let (lat_k, crowd_k, lat_from) = if is_bomber {
@@ -2179,7 +2298,7 @@ fn think(i: usize, c: &Ctx, ev: &mut Vec<Ev>) -> Unit {
             let mut j = NONE;
             for &armored_only in passes {
                 let mut checks = 0;
-                let (jj, _) = c.tgrid.best_by(c.units, u.pos, s.acquire, enemies, cost, |j, d2| {
+                let (jj, _) = c.tgrid.best_by(c.units, u.pos, s.acquire, enemies, false, cost, |j, d2| {
                     if d2 < min2 {
                         return false;
                     }
@@ -2219,7 +2338,7 @@ fn think(i: usize, c: &Ctx, ev: &mut Vec<Ev>) -> Unit {
             let toward = if tgt != NONE && c.units[tgt as usize].team != u.team {
                 Some(c.units[tgt as usize].pos)
             } else {
-                nearest_enemy_army(c, enemies, u.pos)
+                nearest_enemy_army(c.centroids, enemies, u.pos)
             };
             if let Some(tp) = toward {
                 if let Some(d) = (tp - u.pos).try_normalize() {
@@ -2238,16 +2357,23 @@ fn think(i: usize, c: &Ctx, ev: &mut Vec<Ev>) -> Unit {
         }
     }
     n.target = tgt;
-    if u.kind == Kind::Reaper && reaper_leap(i, c, &mut n, ev) {
+    if u.kind == Kind::Reaper && squad.is_none() && reaper_leap(i, c, &mut n, ev) {
         return n;
     }
-    if u.kind == Kind::Shardbearer {
+    if u.kind == Kind::Shardbearer && squad.is_none() {
         shard_lunge(c, u, &mut n);
     }
     let lunging = n.task == TASK_LUNGE;
     let has_enemy_target = tgt != NONE && c.units[tgt as usize].team != u.team;
     if has_enemy_target {
         n.idle = 0.0;
+        if squad.is_some() {
+            let tu = &c.units[tgt as usize];
+            let d = tu.pos.distance(u.pos) - tu.kind.stats().radius;
+            if d < 3.0 || (d < squads::contact_range(u.kind) && n.flags & F_LOS != 0) {
+                n.flags |= F_CONTACT;
+            }
+        }
     } else {
         n.idle += dt;
     }
@@ -2261,6 +2387,23 @@ fn think(i: usize, c: &Ctx, ev: &mut Vec<Ev>) -> Unit {
 
     if is_engineer && n.task != TASK_NONE {
         engineer_work(c, u, &mut n, &mut desired, &mut face, ev);
+    } else if let (Some(q), true) = (squad, tgt == NONE || has_enemy_target) {
+        // In formation: keep the slot, shooting at whatever comes in range.
+        desired = keep_slot(c, u, q);
+        if has_enemy_target {
+            let tu = &c.units[tgt as usize];
+            let delta = tu.pos - u.pos;
+            let d = delta.length().max(1e-4);
+            let reach = s.range + s.radius + tu.kind.stats().radius;
+            if d <= reach && d >= s.min_range && (s.melee || s.indirect || n.flags & F_LOS != 0) {
+                face = Some(delta / d);
+                n.flags |= F_ENGAGED;
+                fire_at = tgt;
+            }
+        }
+        if face.is_none() && q.vel.length_squared() < 0.25 && desired.length_squared() < 0.25 {
+            face = Some(q.facing);
+        }
     } else if tgt != NONE {
         let tu = &c.units[tgt as usize];
         let delta = tu.pos - u.pos;
@@ -2268,9 +2411,18 @@ fn think(i: usize, c: &Ctx, ev: &mut Vec<Ev>) -> Unit {
         let dirv = delta / d;
         if tu.team == u.team {
             // Medic tending a wounded ally.
-            let reach = 1.0 + s.radius + tu.kind.stats().radius;
+            let reach = HEAL_REACH + s.radius + tu.kind.stats().radius;
             if d <= reach {
                 face = Some(dirv);
+                desired = if fd < 6 && d < reach * 0.8 {
+                    // Enemies getting through: give ground, keeping in reach.
+                    c.flow.dir(team, u.pos, c.walls).map_or(Vec2::ZERO, |f| -f * s.speed * 0.7)
+                } else if d > reach * 0.65 {
+                    // Close up so a patient on the move doesn't walk off.
+                    dirv * s.speed
+                } else {
+                    tu.vel.clamp_length_max(s.speed)
+                };
                 n.flags |= F_HEALING;
                 n.flash = 1.0;
                 ev.push(Ev::Heal { target: tgt, amount: s.heal * dt });
@@ -2285,9 +2437,14 @@ fn think(i: usize, c: &Ctx, ev: &mut Vec<Ev>) -> Unit {
                 n.flags |= F_ENGAGED;
                 if s.melee {
                     desired = dirv * 0.8;
-                } else if is_medic && d < s.range * 0.6 {
-                    // Medics defend themselves while backing off, not by charging.
-                    desired = -dirv * s.speed * 0.7;
+                } else if is_medic {
+                    // Medics stay with their fighters while defending
+                    // themselves, and back off from anyone who gets close.
+                    desired = if d < 5.0 {
+                        -dirv * s.speed * 0.7
+                    } else {
+                        medic_follow(c, u, &n, enemies).unwrap_or(Vec2::ZERO)
+                    };
                 }
                 fire_at = tgt;
             } else if holding {
@@ -2328,7 +2485,7 @@ fn think(i: usize, c: &Ctx, ev: &mut Vec<Ev>) -> Unit {
         desired = v;
     } else if enemies != 0 && holding {
         // Dug in with no target yet: stay put, watch the enemy's direction.
-        if let Some(cp) = nearest_enemy_army(c, enemies, u.pos) {
+        if let Some(cp) = nearest_enemy_army(c.centroids, enemies, u.pos) {
             face = (cp - u.pos).try_normalize();
         }
     } else if enemies != 0 {
@@ -3002,5 +3159,74 @@ mod tests {
         let (cx, _) = Walls::cell_of(Vec2::new(300.0, 300.0));
         let ahead = (0..NAV_W * NAV_W).filter(|&i| w.walls.tile[i] == 1 && (i % NAV_W) as i32 > cx).count();
         assert_eq!(ahead, walls);
+    }
+
+    fn block_army(w: &mut World, kind: Kind, team: u8, a: Vec2, b: Vec2, block: u32) -> usize {
+        use crate::scenarios::{place_formation, FormationPreview};
+        let facing = if team == 0 { Vec2::X } else { -Vec2::X };
+        place_formation(w, &FormationPreview { kind, team, a, b, spacing: 1.4, block, facing })
+    }
+
+    /// Average distance of block members from their places.
+    fn disorder(w: &World) -> f32 {
+        let mut sum = 0.0;
+        let mut n = 0;
+        for u in w.units.iter().filter(|u| u.squad != NONE) {
+            sum += u.pos.distance(w.squads[u.squad as usize].pos + u.slot);
+            n += 1;
+        }
+        sum / n as f32
+    }
+
+    #[test]
+    fn formation_holds_on_the_march_and_around_a_wall() {
+        let mut w = World::new();
+        // The way ahead of the middle blocks is walled off.
+        w.walls.paint_line(Vec2::new(340.0, 490.0), Vec2::new(340.0, 530.0), 1.0, Tile::Wall);
+        let n = block_army(&mut w, Kind::Infantry, 0, Vec2::new(280.0, 460.0), Vec2::new(310.0, 560.0), 8);
+        w.spawn(Kind::Infantry, 1, Vec2::new(600.0, 510.0), -Vec2::X);
+        run(&mut w, 4.0);
+        assert!(disorder(&w) < 0.5, "in step: {}", disorder(&w));
+        run(&mut w, 50.0);
+        assert!(w.squads.iter().all(|q| !q.broken && q.pos.x > 345.0), "all past the wall, unbroken");
+        assert_eq!(w.units.iter().filter(|u| u.squad != NONE).count(), n);
+        assert!(disorder(&w) < 0.6, "reformed after the wall: {}", disorder(&w));
+    }
+
+    #[test]
+    fn formation_breaks_to_charge_and_when_decimated() {
+        let mut w = World::new();
+        block_army(&mut w, Kind::Swordsman, 0, Vec2::new(300.0, 500.0), Vec2::new(310.0, 510.0), 8);
+        passive_squad(&mut w, 1, Vec2::new(350.0, 505.0));
+        run(&mut w, 2.0);
+        assert!(!w.squads[0].broken, "still far off");
+        run(&mut w, 8.0);
+        assert!(w.squads[0].broken, "charged");
+
+        let mut w = World::new();
+        block_army(&mut w, Kind::Infantry, 0, Vec2::new(300.0, 500.0), Vec2::new(310.0, 510.0), 8);
+        w.spawn(Kind::Infantry, 1, Vec2::new(600.0, 510.0), -Vec2::X);
+        run(&mut w, 0.1);
+        let keep = w.units.len() / 5;
+        for u in w.units.iter_mut().filter(|u| u.team == 0).skip(keep) {
+            u.hp = 0.0;
+        }
+        run(&mut w, 0.1);
+        assert!(w.squads[0].broken);
+    }
+
+    #[test]
+    fn medic_heals_from_behind_the_front_line() {
+        let mut w = World::new();
+        for k in 0..5 {
+            w.spawn(Kind::Heavy, 0, Vec2::new(300.0, 296.0 + k as f32 * 2.0), Vec2::X);
+        }
+        w.spawn(Kind::Medic, 0, Vec2::new(288.0, 300.0), Vec2::X);
+        w.units[2].hp = 100.0;
+        w.spawn(Kind::Infantry, 1, Vec2::new(700.0, 300.0), -Vec2::X);
+        run(&mut w, 8.0);
+        assert!(w.units[2].hp > 150.0, "healed: {}", w.units[2].hp);
+        let gap = w.units[2].pos.x - w.units[5].pos.x;
+        assert!((2.0..8.0).contains(&gap), "close behind, {gap} m");
     }
 }

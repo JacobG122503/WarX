@@ -1,0 +1,324 @@
+//! Marching blocks: troops placed as a formation keep their places in it.
+//!
+//! Every block has an anchor that walks the battlefield and each member steers
+//! for its own slot relative to the anchor. Blocks from one placement march as
+//! one army; a block breaks up only once it charges, is overrun or has lost
+//! most of its troops.
+
+use super::flow::{FlowFields, UNREACHABLE};
+use super::grid::TargetGrid;
+use super::kinds::Kind;
+use super::walls::{blocks_move, Walls};
+use super::world::{nearest_enemy_army, Unit, F_CONTACT, F_ENGAGED, F_HEALING, F_HOLD};
+use super::{MAP_SIZE, MAX_TEAMS, NONE};
+use glam::Vec2;
+use rayon::prelude::*;
+use std::collections::HashMap;
+
+/// Anchors walk a bit below full speed so troops can catch up with their slots.
+const PACE: f32 = 0.85;
+/// A member further from its slot than this is on its own.
+pub const STRAGGLE: f32 = 40.0;
+/// A block that has lost all but this share of its troops falls apart.
+const MIN_STRENGTH: f32 = 0.3;
+/// Medic blocks fan out to work this close to the enemy, in meters of walking.
+const MEDIC_FAN_OUT: f32 = 55.0;
+/// How close blocks of an army come to the one in front before they wait.
+const QUEUE_GAP: f32 = 2.0;
+
+#[derive(Clone, Copy)]
+pub struct Squad {
+    pub kind: Kind,
+    pub team: u8,
+    /// Blocks placed together share a group and march in step.
+    pub group: u32,
+    /// Anchor: the center of the block's slots.
+    pub pos: Vec2,
+    pub vel: Vec2,
+    pub facing: Vec2,
+    /// Where the anchor belongs relative to the rest of its group.
+    pub station: Vec2,
+    /// Half the block's width and height.
+    pub half: Vec2,
+    pub spacing: f32,
+    /// Troops at the start of the battle, and now.
+    pub full: u32,
+    pub count: u32,
+    /// Walking distance from the anchor to the enemy.
+    pub fd: u16,
+    /// Halted to fire (or to hold cover).
+    pub halted: bool,
+    /// A block behind is waiting for this one to make room.
+    pub pressed: bool,
+    pub broken: bool,
+}
+
+/// How near an enemy gets before the troops go for them.
+pub fn contact_range(kind: Kind) -> f32 {
+    let s = kind.stats();
+    s.radius
+        + match kind {
+            Kind::Reaper => 60.0,
+            Kind::Bomber => 22.0,
+            Kind::Shardbearer => 18.0,
+            _ if s.melee => 14.0,
+            _ => 2.5,
+        }
+}
+
+/// Can a troop walk straight from `a` to `b`? (Samples every meter.)
+pub fn walkable(walls: &Walls, a: Vec2, b: Vec2) -> bool {
+    let n = a.distance(b).ceil().max(1.0) as i32;
+    (1..=n).all(|i| !blocks_move(walls.at(a.lerp(b, i as f32 / n as f32))))
+}
+
+#[derive(Clone, Copy, Default)]
+struct Tally {
+    count: u32,
+    contact: u32,
+    engaged: u32,
+    healing: u32,
+    holding: u32,
+    in_place: u32,
+}
+
+#[derive(Default)]
+struct Group {
+    dir: Vec2,
+    center: Vec2,
+    marching: u32,
+    total: u32,
+    broken: u32,
+    engaged: bool,
+}
+
+pub struct Field<'a> {
+    pub units: &'a [Unit],
+    pub walls: &'a Walls,
+    pub flow: &'a FlowFields,
+    pub tgrid: &'a TargetGrid,
+    pub centroids: &'a [Option<Vec2>; MAX_TEAMS],
+    pub present: u8,
+    pub dt: f32,
+    /// First tick of the battle: whoever is here now is full strength.
+    pub muster: bool,
+}
+
+/// Block lookup by position, so a block only checks the ones near it.
+struct Near {
+    cell: f32,
+    map: HashMap<(i32, i32), Vec<u32>>,
+}
+
+impl Near {
+    fn new(squads: &[Squad]) -> Self {
+        let widest = squads.iter().filter(|q| !q.broken).map(|q| q.half.max_element()).fold(0.0, f32::max);
+        let mut near = Self { cell: widest * 2.0 + QUEUE_GAP, map: HashMap::new() };
+        for (i, q) in squads.iter().enumerate() {
+            if !q.broken {
+                near.map.entry(near.key(q.pos)).or_default().push(i as u32);
+            }
+        }
+        near
+    }
+
+    fn key(&self, p: Vec2) -> (i32, i32) {
+        ((p.x / self.cell).floor() as i32, (p.y / self.cell).floor() as i32)
+    }
+
+    fn around(&self, p: Vec2) -> impl Iterator<Item = u32> + '_ {
+        let (kx, ky) = self.key(p);
+        (-1..=1)
+            .flat_map(move |dy| (-1..=1).map(move |dx| (kx + dx, ky + dy)))
+            .filter_map(|k| self.map.get(&k))
+            .flatten()
+            .copied()
+    }
+}
+
+/// Move every block's anchor one tick.
+pub fn update(squads: &mut Vec<Squad>, f: &Field) {
+    if squads.iter().all(|q| q.broken) {
+        return;
+    }
+    let mut tally = vec![Tally::default(); squads.len()];
+    for u in f.units {
+        if u.squad == NONE {
+            continue;
+        }
+        let q = &squads[u.squad as usize];
+        let t = &mut tally[u.squad as usize];
+        t.count += 1;
+        t.contact += (u.flags & F_CONTACT != 0) as u32;
+        t.engaged += (u.flags & F_ENGAGED != 0) as u32;
+        t.healing += (u.flags & F_HEALING != 0) as u32;
+        t.holding += (u.flags & F_HOLD != 0) as u32;
+        t.in_place += ((q.pos + u.slot).distance_squared(u.pos) < (q.spacing * 1.5).powi(2)) as u32;
+    }
+
+    let mut groups: HashMap<u32, Group> = HashMap::new();
+    for (q, t) in squads.iter_mut().zip(&tally) {
+        if f.muster {
+            q.full = t.count;
+        }
+        q.count = t.count;
+        q.fd = f.flow.dist_at(q.team as usize, q.pos);
+        let n = t.count as f32;
+        let s = q.kind.stats();
+        if !q.broken {
+            // Melee troops charge together; shooters only scatter when overrun.
+            let limit = if s.melee { 0.1 } else { 0.25 };
+            q.broken = t.count == 0
+                || n < q.full as f32 * MIN_STRENGTH
+                || t.contact as f32 >= (n * limit).max(1.0)
+                || (q.kind == Kind::Medic
+                    && (t.healing as f32 > n * 0.2 || (q.fd != UNREACHABLE && (q.fd as f32) < MEDIC_FAN_OUT)));
+        }
+        let engaged = t.engaged as f32;
+        let firing = if q.halted { engaged > n * 0.25 } else { engaged >= n * 0.5 };
+        // With more of the army waiting behind, close in so they can fire too.
+        let make_room = q.pressed && q.fd != UNREACHABLE && q.fd as f32 > s.range * 0.35;
+        q.halted = (firing && !make_room) || t.holding as f32 > n * 0.12;
+        q.pressed = false;
+
+        let g = groups.entry(q.group).or_default();
+        g.total += 1;
+        if q.broken {
+            g.broken += (t.count > 0 || q.full > 0) as u32;
+        } else {
+            g.engaged |= t.engaged > 0;
+            g.marching += 1;
+            g.center += q.pos - q.station;
+            g.dir += f.flow.dir(q.team as usize, q.pos, f.walls).unwrap_or(Vec2::ZERO);
+        }
+    }
+    for g in groups.values_mut() {
+        let n = g.marching.max(1) as f32;
+        g.center /= n;
+        // Too split on where to go (enemies on several sides), or already in
+        // the fight: every block finds its own way.
+        let agree = g.dir.length() / n > 0.4;
+        let fighting = g.engaged || g.broken * 4 >= g.total;
+        g.dir = if agree && !fighting { g.dir.normalize_or_zero() } else { Vec2::ZERO };
+    }
+
+    let near = Near::new(squads);
+    let moved: Vec<(Squad, u32)> = squads
+        .par_iter()
+        .enumerate()
+        .map(|(i, q)| {
+            if q.broken {
+                return (*q, NONE);
+            }
+            march(i, q, &tally[i], &groups[&q.group], squads, &near, f)
+        })
+        .collect();
+    let waiting: Vec<u32> = moved.iter().map(|m| m.1).filter(|w| *w != NONE).collect();
+    squads.clear();
+    squads.extend(moved.into_iter().map(|m| m.0));
+    for w in waiting {
+        squads[w as usize].pressed = true;
+    }
+}
+
+/// One block's step. Also returns the block it is waiting behind, if any.
+fn march(i: usize, q: &Squad, t: &Tally, g: &Group, squads: &[Squad], near: &Near, f: &Field) -> (Squad, u32) {
+    let mut n = *q;
+    let mut waiting = NONE;
+    let team = q.team as usize;
+    let enemies = f.present & !(1u8 << team);
+    let toward = nearest_enemy_army(f.centroids, enemies, q.pos).and_then(|p| (p - q.pos).try_normalize());
+    if let Some(d) = toward {
+        n.facing = d;
+    }
+
+    let mut want = Vec2::ZERO;
+    if enemies != 0 && !q.halted && !support_waits(q, f) {
+        let speed = q.kind.stats().speed;
+        // Slow down for troops that fell behind, but never stop for them.
+        let in_place = t.in_place as f32 / t.count.max(1) as f32;
+        let pace = speed * PACE * (0.35 + 0.65 * (in_place / 0.7).min(1.0));
+        let own = if q.fd == UNREACHABLE {
+            // Shut in: go up to the wall facing the enemy and stand there.
+            toward.filter(|d| clear_ahead(q, *d, f.walls, 1.5))
+        } else {
+            f.flow.dir(team, q.pos, f.walls)
+        };
+        if let Some(own) = own {
+            let in_step = g.dir != Vec2::ZERO && own.dot(g.dir) > 0.5 && clear_ahead(q, g.dir, f.walls, 7.0);
+            want = if in_step {
+                // March with the rest of the army, easing back into line.
+                let off = (g.center + q.station - q.pos) * 0.3;
+                let along = off.dot(g.dir).clamp(-pace * 0.5, speed - pace);
+                let side = (off - g.dir * off.dot(g.dir)).clamp_length_max(pace * 0.5);
+                g.dir * (pace + along.min(speed * (1.0 - PACE))) + side
+            } else {
+                own * pace
+            };
+            // Wait behind our own blocks instead of marching into them. Only
+            // ever for ones closer to the enemy, so no two wait on each other.
+            let dir = want.normalize_or_zero();
+            for j in near.around(q.pos) {
+                let o = &squads[j as usize];
+                if o.group != q.group || (o.fd, j as usize) >= (q.fd, i) {
+                    continue;
+                }
+                let delta = o.pos - q.pos;
+                let gap = (delta - dir * QUEUE_GAP).abs() - (o.half + q.half);
+                if delta.dot(dir) > 0.0 && gap.max_element() < 0.0 {
+                    let room = o.vel.dot(dir).max(0.0);
+                    if room < want.length() * 0.5 {
+                        waiting = j;
+                    }
+                    want = want.clamp_length_max(room);
+                }
+            }
+        }
+    }
+
+    // Wheel and stop smoothly.
+    let rate = if want == Vec2::ZERO { 5.0 } else { 2.5 };
+    n.vel = q.vel.lerp(want, 1.0 - (-f.dt * rate).exp());
+    let (p, _) = f.walls.collide(q.pos, q.pos + n.vel * f.dt, 0.5);
+    n.pos = p.clamp(Vec2::ZERO, Vec2::splat(MAP_SIZE));
+    (n, waiting)
+}
+
+/// Nothing solid across the block's whole width, up to `look` meters in front.
+fn clear_ahead(q: &Squad, dir: Vec2, walls: &Walls, look: f32) -> bool {
+    let side = Vec2::new(-dir.y, dir.x);
+    let reach = dir.abs().dot(q.half) + look;
+    let wide = side.abs().dot(q.half) + 0.5;
+    let rows = wide.ceil() as i32;
+    (-rows..=rows).all(|k| {
+        let from = q.pos + side * (wide * k as f32 / rows as f32);
+        walkable(walls, from, from + dir * reach)
+    })
+}
+
+/// Medics and engineers stay behind the fighters around them.
+fn support_waits(q: &Squad, f: &Field) -> bool {
+    if !matches!(q.kind, Kind::Medic | Kind::Engineer) || q.fd == UNREACHABLE {
+        return false;
+    }
+    let depth = q.half.max_element();
+    if (q.fd as f32) < 26.0 + depth {
+        return true;
+    }
+    let (j, _) = f.tgrid.best_by(
+        f.units,
+        q.pos,
+        40.0 + depth,
+        1 << q.team,
+        false,
+        |j, d2| {
+            let o = &f.units[j as usize];
+            (d2.sqrt() + f.flow.dist_at(q.team as usize, o.pos) as f32).powi(2)
+        },
+        |j, _| {
+            let k = f.units[j as usize].kind;
+            !matches!(k, Kind::Medic | Kind::Engineer | Kind::Flash | Kind::Bomber) && !k.is_static()
+        },
+    );
+    j != NONE && (q.fd as f32) < f.flow.dist_at(q.team as usize, f.units[j as usize].pos) as f32 + depth + 4.0
+}

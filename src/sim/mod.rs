@@ -4,6 +4,7 @@ pub mod flow;
 pub mod fx;
 pub mod grid;
 pub mod kinds;
+pub mod squads;
 pub mod walls;
 pub mod world;
 

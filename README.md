@@ -42,7 +42,9 @@ four placement modes:
 
 - **Box** (default): drag a rectangle and it fills with a grid of troops.
 - **Formation**: drag a rectangle and it fills with separate square blocks of troops, like a marching
-  army. The Block slider sets how many troops are on each side of a block.
+  army. The Block slider sets how many troops are on each side of a block. The blocks march in step,
+  reform after going around walls and fire in their ranks. A block only breaks up when it charges,
+  is overrun or has lost 70% of its troops.
 - **Brush**: paint troops on as you drag.
 - **Single**: one troop per click.
 
@@ -66,8 +68,8 @@ Presets are stored in `~/Library/Application Support/WarX/presets/`.
 - **Sniper**: 120 m range and heavy hits. Slow to reload and fragile.
 - **Swordsman**: armored, fast melee charger.
 - **Heavy**: LMG gunner that fires 8-round bursts. Slow and armored.
-- **Medic**: heals wounded allies nearby. With no one to heal, it stays a few metres behind the
-  nearest friendly fighter instead of walking into the fight. Carries a weak pistol.
+- **Medic**: heals wounded allies from up to 6 m away, worst hurt first. It works a few metres behind
+  the front line and backs off when enemies get through. Carries a weak pistol.
 - **Rocket Soldier**: anti-armor rockets that wreck tanks and nests, but are poor against infantry.
   Picks armored targets first.
 - **Engineer**: builds and repairs. It constantly weighs what's most useful: repairing a damaged

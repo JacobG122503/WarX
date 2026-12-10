@@ -139,10 +139,12 @@ impl TargetGrid {
         pos: Vec2,
         radius: f32,
         want: u8,
+        use_injured: bool,
         mut cost: C,
         mut accept: F,
     ) -> (u32, f32) {
         let (cx, cy) = Self::cell_xy(pos);
+        let bits = if use_injured { &self.injured } else { &self.mask };
         let rings = (radius / TCELL).ceil() as i32 + 1;
         let r2 = radius * radius;
         let mut best = NONE;
@@ -157,7 +159,7 @@ impl TargetGrid {
                     return;
                 }
                 let cell = y as usize * TW + x as usize;
-                let m = self.mask[cell] & want;
+                let m = bits[cell] & want;
                 if m == 0 {
                     return;
                 }

@@ -494,6 +494,7 @@ fn screenshot(args: &[String]) {
         "flash" => scenarios::flash_test(&mut game.world),
         "heroes" => scenarios::heroes_test(&mut game.world),
         "barracks" => scenarios::barracks_test(&mut game.world),
+        "formation" => scenarios::formation_test(&mut game.world),
         "bombers" => scenarios::bombers_test(&mut game.world),
         _ => game.load_demo(),
     }

@@ -1,6 +1,8 @@
 //! Preset battles and placement helpers.
 
+use crate::sim::squads::Squad;
 use crate::sim::{Kind, Tile, World, MAP_SIZE};
+use std::collections::HashMap;
 use glam::Vec2;
 
 /// Troops the player is currently dragging out: the rectangle from corner `a`
@@ -20,10 +22,11 @@ pub struct FormationPreview {
 /// Lanes between blocks, in multiples of the troop spacing.
 const LANE: f32 = 3.5;
 
-/// Troop offsets along one side of a blocked formation `len` meters long. The
+/// Troop offsets along one side of a blocked formation `len` meters long, each
+/// with the center of the block it belongs to. The
 /// side is split into equal blocks of about `block` troops, and any slack goes
 /// into the lanes so the formation ends exactly where the drag does.
-fn block_axis(len: f32, sp: f32, block: u32) -> Vec<f32> {
+fn block_axis(len: f32, sp: f32, block: u32) -> Vec<(f32, f32)> {
     let lane = sp * LANE;
     let side = (block.max(1) - 1) as f32 * sp;
     let blocks = ((len + lane) / (side + lane)).round().max(1.0);
@@ -31,7 +34,7 @@ fn block_axis(len: f32, sp: f32, block: u32) -> Vec<f32> {
     let per = (room / sp + 1e-3).floor() + 1.0;
     let width = (per - 1.0) * sp;
     let step = if blocks > 1.0 { width + (len - blocks * width) / (blocks - 1.0) } else { 0.0 };
-    (0..blocks as u32).flat_map(|b| (0..per as u32).map(move |k| b as f32 * step + k as f32 * sp)).collect()
+    (0..blocks as u32).flat_map(|b| (0..per as u32).map(move |k| (b as f32 * step + k as f32 * sp, b as f32 * step + width * 0.5))).collect()
 }
 
 /// Every position of a dragged-out formation, in a deterministic order.
@@ -40,13 +43,18 @@ pub fn preview_positions(pv: &FormationPreview, mut f: impl FnMut(Vec2)) {
         formation_positions(pv.kind, pv.a, pv.b, pv.spacing, f);
         return;
     }
+    block_positions(pv, |p, _| f(p));
+}
+
+/// Every position of a blocked formation, with the center of its block.
+fn block_positions(pv: &FormationPreview, mut f: impl FnMut(Vec2, Vec2)) {
     let mn = pv.a.min(pv.b);
     let size = pv.a.max(pv.b) - mn;
     let sp = pv.spacing.max(min_spacing(pv.kind));
     let xs = block_axis(size.x, sp, pv.block);
-    for y in block_axis(size.y, sp, pv.block) {
-        for x in &xs {
-            f(mn + Vec2::new(*x, y));
+    for (y, cy) in block_axis(size.y, sp, pv.block) {
+        for (x, cx) in &xs {
+            f(mn + Vec2::new(*x, y), mn + Vec2::new(*cx, cy));
         }
     }
 }
@@ -64,10 +72,45 @@ pub fn preview_count(pv: &FormationPreview) -> usize {
 /// Place a formation for real. Returns the count spawned.
 pub fn place_formation(world: &mut World, pv: &FormationPreview) -> usize {
     let mut count = 0;
-    preview_positions(pv, |p| {
-        if world.place(pv.kind, pv.team, p, pv.facing) {
-            count += 1;
+    if pv.block == 0 || pv.kind.is_static() || pv.kind == Kind::Flash {
+        preview_positions(pv, |p| count += world.place(pv.kind, pv.team, p, pv.facing) as usize);
+        return count;
+    }
+    // Each block is a squad whose members keep their places on the march.
+    let group = world.next_group();
+    let mid = (pv.a + pv.b) * 0.5;
+    let mut blocks: HashMap<(u32, u32), u32> = HashMap::new();
+    block_positions(pv, |p, center| {
+        if !world.place(pv.kind, pv.team, p, pv.facing) {
+            return;
         }
+        count += 1;
+        let id = *blocks.entry((center.x.to_bits(), center.y.to_bits())).or_insert_with(|| {
+            world.squads.push(Squad {
+                kind: pv.kind,
+                team: pv.team,
+                group,
+                pos: center,
+                vel: Vec2::ZERO,
+                facing: pv.facing,
+                station: center - mid,
+                half: Vec2::ZERO,
+                spacing: pv.spacing.max(min_spacing(pv.kind)),
+                full: 0,
+                count: 0,
+                fd: 0,
+                halted: false,
+                pressed: false,
+                broken: false,
+            });
+            world.squads.len() as u32 - 1
+        });
+        let q = &mut world.squads[id as usize];
+        q.full += 1;
+        q.half = q.half.max((p - center).abs() + pv.kind.stats().radius);
+        let u = world.units.last_mut().unwrap();
+        u.squad = id;
+        u.slot = p - center;
     });
     count
 }
@@ -278,6 +321,24 @@ pub fn barracks_test(world: &mut World) {
         facing: -Vec2::X,
     };
     place_formation(world, &pv);
+    world.recount();
+}
+
+/// A marching army of riflemen and swordsmen against riflemen in no order,
+/// with a wall in the way that has one gap in it.
+pub fn formation_test(world: &mut World) {
+    world.clear_all();
+    let m = MAP_SIZE * 0.5;
+    world.walls.paint_line(Vec2::new(m - 45.0, m + 2.0), Vec2::new(m - 45.0, m + 30.0), 1.0, Tile::Wall);
+    world.walls.paint_line(Vec2::new(m - 45.0, m + 46.0), Vec2::new(m - 45.0, m + 60.0), 1.0, Tile::Wall);
+    let mut block = |kind, team, x0: f32, x1: f32, facing| {
+        let (a, b) = (Vec2::new(m + x0, m - 45.0), Vec2::new(m + x1, m + 45.0));
+        place_formation(world, &FormationPreview { kind, team, a, b, spacing: 1.4, block: 8, facing });
+    };
+    block(Kind::Swordsman, 0, -80.0, -70.0, Vec2::X);
+    block(Kind::Infantry, 0, -120.0, -85.0, Vec2::X);
+    block(Kind::Medic, 0, -128.0, -125.0, Vec2::X);
+    fill_rect(world, Kind::Infantry, 1, Vec2::new(m + 50.0, m - 45.0), Vec2::new(m + 75.0, m + 45.0), 1.4, -Vec2::X);
     world.recount();
 }
 

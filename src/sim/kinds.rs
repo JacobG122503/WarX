@@ -170,7 +170,7 @@ pub static STATS: [Stats; KIND_COUNT] = [
     },
     Stats {
         name: "Medic",
-        blurb: "Heals nearby wounded allies. Hangs back; carries a weak pistol.",
+        blurb: "Heals wounded allies from a few meters away. Keeps close behind the front; weak pistol.",
         hp: 90.0,
         speed: 3.9,
         radius: 0.45,
@@ -184,7 +184,7 @@ pub static STATS: [Stats; KIND_COUNT] = [
         armor: 0.0,
         bullet_speed: 240.0,
         melee: false,
-        heal: 14.0,
+        heal: 18.0,
         wall_damage: 6.0,
         splash: 0.0,
         pierce: 0.0,
