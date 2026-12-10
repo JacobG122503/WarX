@@ -18,12 +18,12 @@ const MARK_KIND: u32 = 200;
 const GHOST_FLAG: u8 = 128;
 
 /// Troops the shader animates over time: a running speedster's arcs, the
-/// Reaper's cape, a cracked Shardplate, a bomber's light, healing and repairs.
+/// Reaper's cape, Zeus's storm cloud, a cracked Shardplate, a bomber's light, healing and repairs.
 fn moves_by_itself(kind_flags: u32, hp: f32) -> bool {
     use crate::sim::Kind;
     (kind_flags >> 8) as u8 & F_HEALING != 0
         || match Kind::from_u8(kind_flags as u8) {
-            Some(Kind::Flash | Kind::Reaper | Kind::Bomber) => true,
+            Some(Kind::Flash | Kind::Reaper | Kind::Bomber | Kind::Zeus) => true,
             Some(Kind::Shardbearer) => hp < 0.6,
             _ => false,
         }

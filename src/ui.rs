@@ -227,6 +227,17 @@ fn paint_kind_icon(p: &egui::Painter, c: Pos2, r: f32, kind: Kind, team: Color32
             p.circle_filled(c, r * 0.55, Color32::from_rgb(34, 34, 38));
             p.line_segment([c + Vec2::new(r * 0.15, -r * 0.3), c + Vec2::new(r * 0.15, r * 0.3)], Stroke::new(r * 0.14, team));
         }
+        Kind::Zeus => {
+            // White robe with a sash, gold laurel, and a thunderbolt in hand.
+            let gold = Color32::from_rgb(255, 208, 84);
+            p.circle_filled(c, r * 1.05, Color32::from_rgb(226, 224, 214));
+            p.line_segment([c + Vec2::new(-r * 0.65, -r * 0.7), c + Vec2::new(r * 0.55, r * 0.8)], Stroke::new(r * 0.32, team));
+            p.circle_filled(c, r * 0.5, Color32::from_rgb(245, 245, 245));
+            p.circle_stroke(c, r * 0.46, Stroke::new(r * 0.13, gold));
+            let bolt = [Vec2::new(1.9, -1.1), Vec2::new(1.15, 0.05), Vec2::new(1.6, 0.1), Vec2::new(0.85, 1.2)];
+            let pts: Vec<Pos2> = bolt.iter().map(|v| c + *v * r).collect();
+            p.add(egui::Shape::line(pts, Stroke::new(r * 0.24, Color32::from_rgb(255, 244, 190))));
+        }
         Kind::Shardbearer => {
             // Steel plate, team tabard stripe, and a broad greatsword.
             let plate = Color32::from_rgb(170, 176, 188);
@@ -824,6 +835,8 @@ fn troop_subtitle(kind: Kind) -> String {
         format!("HP {}  ·  Mach {:.0}  ·  heals {}/s", s.hp as i32, s.speed / 343.0, s.regen as i32)
     } else if kind == Kind::Reaper {
         format!("HP {}  ·  leaps  ·  {:.1} m/s", s.hp as i32, s.speed)
+    } else if kind == Kind::Zeus {
+        format!("HP {}  ·  {} m  ·  calls storms", s.hp as i32, s.range as i32)
     } else if kind == Kind::Shardbearer {
         format!("HP {}  ·  cuts walls  ·  regrows", s.hp as i32)
     } else if kind == Kind::Scout {

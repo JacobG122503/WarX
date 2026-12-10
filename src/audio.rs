@@ -15,7 +15,7 @@ use std::f32::consts::{PI, TAU};
 use std::sync::mpsc;
 
 const VARIANTS: usize = 3;
-const KINDS: usize = 13;
+const KINDS: usize = 14;
 /// Bank slots after the per-kind sounds: muffled far-away rifle shots.
 const DISTANT_BASE: usize = KINDS * VARIANTS;
 const DISTANT_VARIANTS: usize = 4;
@@ -443,6 +443,18 @@ fn synth_punch(sr: f32, seed: u32, size: f32) -> Vec<f32> {
     finish(out, sr)
 }
 
+/// A thunderbolt striking close by: a tearing crack, then thunder rolling away.
+fn synth_thunder(sr: f32, seed: u32) -> Vec<f32> {
+    let mut out = muffle(&synth_explosion(sr, seed ^ 0x5A5A), sr, 420.0, 0.8);
+    for (i, x) in synth_zap(sr, seed).into_iter().enumerate() {
+        if let Some(o) = out.get_mut(i) {
+            *o = *o * 0.9 + x * 0.8;
+        }
+    }
+    add_echoes(&mut out, sr, &[(0.35, 0.4), (0.8, 0.25)]);
+    finish(out, sr)
+}
+
 /// Thrown lightning: a sharp crack, an electric crackle, and rolling thunder.
 fn synth_zap(sr: f32, seed: u32) -> Vec<f32> {
     let n = (1.6 * sr) as usize;
@@ -592,6 +604,7 @@ fn base_gain(kind: SoundKind) -> f32 {
         SoundKind::Zap => 0.8,
         SoundKind::Cleave => 0.5,
         SoundKind::Slam => 0.75,
+        SoundKind::Thunder => 1.0,
     }
 }
 
@@ -605,6 +618,7 @@ fn heavy_rate(kind: SoundKind) -> Option<f32> {
         SoundKind::Mortar => Some(4.0),
         SoundKind::Zap => Some(3.0),
         SoundKind::Slam => Some(4.0),
+        SoundKind::Thunder => Some(4.0),
         _ => None,
     }
 }
@@ -666,7 +680,8 @@ fn build_bank(sr: f32) -> Vec<Vec<f32>> {
                 9 => synth_punch(sr, seed, 1.0),
                 10 => synth_zap(sr, seed),
                 11 => synth_sword(sr, seed, 1.7),
-                _ => synth_punch(sr, seed, 2.6),
+                12 => synth_punch(sr, seed, 2.6),
+                _ => synth_thunder(sr, seed),
             });
         }
     }
@@ -845,7 +860,8 @@ fn kind_of(k: usize) -> SoundKind {
         9 => SoundKind::Punch,
         10 => SoundKind::Zap,
         11 => SoundKind::Cleave,
-        _ => SoundKind::Slam,
+        12 => SoundKind::Slam,
+        _ => SoundKind::Thunder,
     }
 }
 
@@ -853,7 +869,7 @@ fn kind_of(k: usize) -> SoundKind {
 pub fn export_bank(dir: &std::path::Path) -> std::io::Result<()> {
     let sr = 48_000.0;
     let bank = build_bank(sr);
-    let names = ["rifle", "sniper", "lmg", "pistol", "sword", "cannon", "explosion", "rocket", "mortar", "punch", "zap", "cleave", "slam"];
+    let names = ["rifle", "sniper", "lmg", "pistol", "sword", "cannon", "explosion", "rocket", "mortar", "punch", "zap", "cleave", "slam", "thunder"];
     std::fs::create_dir_all(dir)?;
     for (i, s) in bank.iter().enumerate() {
         let name = if i < DISTANT_BASE {

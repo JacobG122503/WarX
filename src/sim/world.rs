@@ -1,5 +1,8 @@
 //! The battle world: units, defenses, combat resolution.
 
+#[path = "zeus.rs"]
+mod zeus;
+
 use super::forts::on_ground;
 use super::flow::{Extra, FlowFields, TO_EXPLORE, TO_FLAG, TO_REPORT, TO_TEAM, UNREACHABLE};
 use super::fx::{Decal, Fx, PKind, Particle, Tracer, MAX_TRACERS};
@@ -288,6 +291,7 @@ pub fn muzzle_offset(kind: Kind) -> (f32, f32) {
         Kind::Flash => (0.9, 0.3),
         Kind::Reaper => (2.0, 0.6),
         Kind::Shardbearer => (2.0, 0.5),
+        Kind::Zeus => (1.2, 0.7),
         Kind::Barracks | Kind::Bomber | Kind::Flag => (0.0, 0.0),
     }
 }
@@ -312,6 +316,8 @@ pub enum SoundKind {
     Cleave = 11,
     /// Heavy landing.
     Slam = 12,
+    /// A bolt of Zeus's striking.
+    Thunder = 13,
 }
 
 /// Something audible happened at `pos` (drained by the audio system each frame).
@@ -340,6 +346,11 @@ enum Ev {
     Streak { from: Vec2, to: Vec2, team: u8 },
     /// Reaper landing from a leap.
     Slam { pos: Vec2, team: u8 },
+    /// Zeus: a thrown bolt, a storm, a thunderclap, a trip by lightning.
+    Thunderbolt { shooter: u32, target: u32 },
+    Storm { pos: Vec2, team: u8 },
+    Clap { shooter: u32 },
+    Ride { from: Vec2, to: Vec2, team: u8 },
 }
 
 /// Reaper grav-boot leap tuning.
@@ -364,6 +375,8 @@ enum Hit {
     Speedster,
     /// A soul-severing blade: any clean hit on a person kills.
     Soul,
+    /// Lightning: nothing outruns it, and Zeus thrives on it.
+    Bolt,
 }
 
 /// Shardbearer lunge tuning.
@@ -426,6 +439,7 @@ pub struct World {
     pub flow: FlowFields,
     pub fx: Fx,
     pub tracers: Vec<Tracer>,
+    storms: Vec<zeus::Storm>,
     pub time: f32,
     pub tick: u64,
     flow_timer: f32,
@@ -516,6 +530,7 @@ impl World {
             flow: FlowFields::new(),
             fx: Fx::default(),
             tracers: Vec::new(),
+            storms: Vec::new(),
             time: 0.0,
             tick: 0,
             flow_timer: 0.0,
@@ -979,6 +994,7 @@ impl World {
         self.tracers.clear();
         self.sounds.clear();
         self.fx.clear();
+        self.storms.clear();
         self.kills = [0; MAX_TEAMS];
         self.losses = [0; MAX_TEAMS];
         self.time = 0.0;
@@ -1139,6 +1155,7 @@ impl World {
         }
 
         self.run_barracks(dt);
+        self.run_storms(dt);
         self.update_tracers(dt);
         self.fx.update(dt);
         self.run_bombers();
@@ -1418,6 +1435,10 @@ impl World {
             }
             Ev::Punch { shooter, target, mass } => self.punch(shooter as usize, target as usize, mass),
             Ev::Lightning { shooter, target } => self.lightning(shooter as usize, target as usize),
+            Ev::Thunderbolt { shooter, target } => self.thunderbolt(shooter as usize, target as usize),
+            Ev::Storm { pos, team } => self.call_storm(pos, team),
+            Ev::Clap { shooter } => self.thunderclap(shooter as usize),
+            Ev::Ride { from, to, team } => self.ride(from, to, team),
             Ev::Slam { pos, team } => {
                 if self.sounds.len() < MAX_SOUND_EVENTS {
                     self.sounds.push(SoundEvent { pos, kind: SoundKind::Slam });
@@ -1592,6 +1613,7 @@ impl World {
                 Kind::Flash => SoundKind::Punch,
                 Kind::Reaper => SoundKind::Clash,
                 Kind::Shardbearer => SoundKind::Cleave,
+                Kind::Zeus => SoundKind::Thunder,
                 Kind::Barracks | Kind::Bomber | Kind::Flag => SoundKind::Rifle,
             };
             self.sounds.push(SoundEvent { pos: su.pos, kind });
@@ -1823,7 +1845,7 @@ impl World {
             }
             let o = self.units[j];
             let dir = (o.pos - su.pos).normalize_or_zero();
-            if su.kind == Kind::Shardbearer && !o.kind.is_machine() {
+            if su.kind == Kind::Shardbearer && !o.kind.is_machine() && o.kind != Kind::Zeus {
                 // The blade passes through the body and severs the soul.
                 self.damage_unit(j, o.hp + 1.0, su.team, dir, Hit::Soul);
             } else {
@@ -1957,7 +1979,8 @@ impl World {
             color: [c[0], c[1], c[2], 1.0],
             kind: PKind::Glow,
         });
-        self.blast(tu.pos, LIGHTNING_SPLASH, LIGHTNING_DMG, su.team, 0.5, t as u32, Hit::Speedster);
+        let hit = if tu.kind == Kind::Zeus { Hit::Bolt } else { Hit::Speedster };
+        self.blast(tu.pos, LIGHTNING_SPLASH, LIGHTNING_DMG, su.team, 0.5, t as u32, hit);
     }
 
     fn damage_unit(&mut self, t: usize, dmg: f32, from_team: u8, dir: Vec2, hit: Hit) {
@@ -1967,6 +1990,13 @@ impl World {
         let victim = self.units[t].kind;
         if victim == Kind::Flag {
             self.damage_flag(t, dmg, from_team);
+            return;
+        }
+        if victim == Kind::Zeus && hit == Hit::Bolt {
+            let u = &mut self.units[t];
+            if u.hp > 0.0 {
+                u.hp = (u.hp + dmg).min(victim.stats().hp);
+            }
             return;
         }
         let evade = match (victim, hit) {
@@ -2262,7 +2292,11 @@ impl World {
                 }
             }
         }
-        self.blast_fx(at, radius, hit == Hit::Vest);
+        if hit == Hit::Bolt {
+            self.bolt_fx(at, radius, team);
+        } else {
+            self.blast_fx(at, radius, hit == Hit::Vest);
+        }
     }
 
     /// `clean`: hardly any smoke and no soot, so a wave of bombers leaves its
@@ -3127,8 +3161,10 @@ fn keep_slot(c: &Ctx, u: &Unit, q: &Squad) -> Vec2 {
 /// One unit's decision + movement for this tick. Pure function of the
 /// previous world state.
 fn think(i: usize, c: &Ctx, ev: &mut Vec<Ev>) -> Unit {
-    if c.units[i].kind == Kind::Flash {
-        return think_flash(i, c, ev);
+    match c.units[i].kind {
+        Kind::Flash => return think_flash(i, c, ev),
+        Kind::Zeus => return zeus::think(i, c, ev),
+        _ => {}
     }
     let u = &c.units[i];
     let mut n = *u;

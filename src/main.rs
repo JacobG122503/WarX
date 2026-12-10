@@ -569,6 +569,7 @@ fn screenshot(args: &[String]) {
         "newtroops" => scenarios::new_troops_test(&mut game.world),
         "antitank" => scenarios::antitank_test(&mut game.world),
         "flash" => scenarios::flash_test(&mut game.world),
+        "zeus" => scenarios::zeus_test(&mut game.world),
         "heroes" => scenarios::heroes_test(&mut game.world),
         "barracks" => scenarios::barracks_test(&mut game.world),
         "formation" => scenarios::formation_test(&mut game.world),

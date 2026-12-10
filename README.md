@@ -160,6 +160,14 @@ Presets are stored in `~/Library/Application Support/WarX/presets/`.
     and emplacements take 600 damage per swing, and walls are cut straight through.
   - **Weaknesses:** heavy, repeated impacts crack plate. Rockets and tank shells are his
     counter, and so is a big enough rifle line.
+- **Zeus**: the god of thunder, striding on a storm cloud that carries him over walls.
+  - **Thunderbolts:** thrown up to 95 m, they explode on impact and then jump to up to 6 more enemies.
+  - **Storms:** every 13 seconds he can call one down on a thick crowd, and lightning strikes it for 5 seconds.
+  - **Thunderclap:** three or more enemies within 4 m get hurled back.
+  - **Riding the lightning:** with nobody around, he crosses the map 120 m at a time.
+  - **Weaknesses:** 5000 HP, armor and fast healing still give way to a couple of hundred rocket
+    soldiers, or a much bigger rifle army.
+    Lightning only heals him, and a Shardblade wounds him without taking his soul.
 
 All specials are click-only, with no hotkey.
 

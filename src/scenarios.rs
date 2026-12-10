@@ -73,7 +73,7 @@ pub fn preview_count(pv: &FormationPreview) -> usize {
 /// Place a formation for real. Returns the count spawned.
 pub fn place_formation(world: &mut World, pv: &FormationPreview) -> usize {
     let mut count = 0;
-    if pv.block == 0 || pv.kind.is_static() || matches!(pv.kind, Kind::Flash | Kind::Scout) {
+    if pv.block == 0 || pv.kind.is_static() || matches!(pv.kind, Kind::Flash | Kind::Scout | Kind::Zeus) {
         preview_positions(pv, |p| count += world.place(pv.kind, pv.team, p, pv.facing) as usize);
         return count;
     }
@@ -291,6 +291,18 @@ pub fn heroes_test(world: &mut World) {
     world.walls.paint_line(Vec2::new(m - 10.0, m - 30.0), Vec2::new(m - 10.0, m + 30.0), 1.0, crate::sim::Tile::Wall);
     fill_rect(world, Kind::Infantry, 1, Vec2::new(m, m - 20.0), Vec2::new(m + 12.0, m + 20.0), 1.6, -Vec2::X);
     fill_rect(world, Kind::Swordsman, 1, Vec2::new(m + 14.0, m - 10.0), Vec2::new(m + 18.0, m + 10.0), 1.6, -Vec2::X);
+    world.recount();
+}
+
+/// Zeus against an army with tanks, part of it behind a wall.
+pub fn zeus_test(world: &mut World) {
+    world.clear_all();
+    let m = MAP_SIZE * 0.5;
+    world.spawn(Kind::Zeus, 0, Vec2::new(m - 70.0, m), Vec2::X);
+    world.walls.paint_line(Vec2::new(m + 20.0, m - 30.0), Vec2::new(m + 20.0, m + 30.0), 1.0, crate::sim::Tile::Wall);
+    fill_rect(world, Kind::Infantry, 1, Vec2::new(m + 24.0, m - 30.0), Vec2::new(m + 44.0, m + 30.0), 1.6, -Vec2::X);
+    fill_rect(world, Kind::Swordsman, 1, Vec2::new(m, m - 30.0), Vec2::new(m + 12.0, m + 30.0), 1.6, -Vec2::X);
+    fill_rect(world, Kind::Tank, 1, Vec2::new(m + 52.0, m - 20.0), Vec2::new(m + 58.0, m + 20.0), 10.0, -Vec2::X);
     world.recount();
 }
 

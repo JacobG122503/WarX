@@ -21,6 +21,7 @@ pub enum Kind {
     Bomber = 14,
     Scout = 15,
     Flag = 16,
+    Zeus = 17,
 }
 
 pub struct Stats {
@@ -67,7 +68,7 @@ pub struct Stats {
     pub regen: f32,
 }
 
-pub const KIND_COUNT: usize = 17;
+pub const KIND_COUNT: usize = 18;
 
 pub static STATS: [Stats; KIND_COUNT] = [
     Stats {
@@ -515,6 +516,33 @@ pub static STATS: [Stats; KIND_COUNT] = [
         repair: 0.0,
         regen: 0.0,
     },
+    // The thunder god (see zeus.rs). `damage` and `splash` are what a
+    // thunderbolt does where it lands.
+    Stats {
+        name: "Zeus",
+        blurb: "God of thunder. Hurls bolts that jump from man to man, calls storms down on crowds, steps over walls and rides the lightning.",
+        hp: 5000.0,
+        speed: 5.0,
+        radius: 0.95,
+        range: 95.0,
+        acquire: 130.0,
+        damage: 420.0,
+        cooldown: 0.9,
+        burst: 1,
+        burst_interval: 0.0,
+        accuracy: 1.0,
+        armor: 0.7,
+        bullet_speed: 0.0,
+        melee: false,
+        heal: 0.0,
+        wall_damage: 0.0,
+        splash: 3.5,
+        pierce: 0.6,
+        min_range: 0.0,
+        indirect: true,
+        repair: 0.0,
+        regen: 35.0,
+    },
 ];
 
 impl Kind {
@@ -562,6 +590,7 @@ impl Kind {
         Kind::Flash,
         Kind::Reaper,
         Kind::Shardbearer,
+        Kind::Zeus,
     ];
 
     pub fn from_u8(v: u8) -> Option<Kind> {
@@ -601,7 +630,7 @@ impl Kind {
     /// Super-powered one-offs, listed under SPECIAL.
     #[inline]
     pub fn is_special(self) -> bool {
-        matches!(self, Kind::Flash | Kind::Reaper | Kind::Shardbearer)
+        matches!(self, Kind::Flash | Kind::Reaper | Kind::Shardbearer | Kind::Zeus)
     }
 
     /// Troops that fight on the front line, for support troops to stay behind.

@@ -170,6 +170,16 @@ fn fs_unit(in: UOut) -> @location(0) vec4<f32> {
         let ripple = 0.07 * sin(ff.x * 9.0 + ff.y * 4.0 + g.time * 6.0);
         let cape = max(length((ff - vec2<f32>(-0.35, ripple)) / vec2<f32>(0.85, 1.0)) - 0.9, ff.x - 0.05) * 0.85;
         col = over(col, team * 0.45, cov(cape, aa));
+    } else if (kind == 17u) {
+        // Zeus rides a storm cloud, flickering from within.
+        let ang = atan2(q.y, q.x);
+        let puff = 0.16 * sin(ang * 5.0 + g.time * 0.9) + 0.10 * sin(ang * 9.0 - g.time * 1.4);
+        let n = vnoise(q * 1.8 + vec2<f32>(g.time * 0.5, -g.time * 0.3));
+        let cloud = smoothstep(2.15 + puff, 1.0, length(q)) * (0.45 + 0.5 * n);
+        let spark = step(0.6, hash21(vec2<f32>(floor(g.time * 9.0), 5.0)));
+        let vein = abs(vnoise(q * 2.6 + vec2<f32>(floor(g.time * 9.0) * 3.7, 1.0)) - 0.5);
+        let lit = spark * smoothstep(0.05, 0.0, vein) * 0.8;
+        col = over(col, vec3<f32>(0.15, 0.16, 0.21) * (0.7 + 0.7 * n) + (team * 0.8 + vec3<f32>(0.6)) * lit, clamp(cloud, 0.0, 0.9));
     } else if (kind == 9u) {
         // Engineer's toolbox backpack.
         let pack = sd_box(f - vec2<f32>(-0.75, 0.0), vec2<f32>(0.26, 0.5)) - 0.06;
@@ -182,6 +192,11 @@ fn fs_unit(in: UOut) -> @location(0) vec4<f32> {
     if (kind == 12u) {
         // Polished plate rather than a team-colored uniform.
         bc = vec3<f32>(0.50, 0.53, 0.58) * shade;
+    } else if (kind == 17u) {
+        // A white robe with folds, and a sash of the team's color.
+        let fold = 0.93 + 0.07 * sin(f.y * 14.0 + f.x * 5.0);
+        bc = vec3<f32>(0.80, 0.78, 0.72) * shade * fold;
+        bc = mix(bc, team * shade, smoothstep(0.24, 0.19, abs(dot(f, vec2<f32>(0.6, 0.8)) + 0.05)));
     } else if (kind == 11u) {
         bc = mix(team, vec3<f32>(0.10, 0.10, 0.12), 0.55) * shade;
     }
@@ -382,6 +397,35 @@ fn fs_unit(in: UOut) -> @location(0) vec4<f32> {
             let pulse = 0.7 + 0.3 * sin(g.time * 5.0);
             col = vec4<f32>(col.rgb + vec3<f32>(0.9, 1.6, 2.6) * inside * pulse * (0.6 - hp) * 2.0, col.a);
         }
+    } else if (kind == 17u) {
+        // Zeus: bare arms, a thunderbolt blazing in the raised right hand,
+        // flowing white hair and beard under a gold laurel.
+        let throwing = clamp(flash, 0.0, 1.0);
+        let skin = vec3<f32>(0.55, 0.33, 0.20);
+        let hand = vec2<f32>(0.75 + 0.45 * throwing, 0.95 - 0.25 * throwing);
+        col = over(col, skin * 0.9, cov(sd_seg(f, vec2<f32>(0.05, 0.85), hand) - 0.17, aa));
+        col = over(col, skin * 0.9, cov(sd_seg(f, vec2<f32>(0.05, -0.85), vec2<f32>(0.6, -0.75)) - 0.17, aa));
+        let jig = 0.05 * sin(g.time * 47.0);
+        let p0 = hand + vec2<f32>(-1.0, 0.2);
+        let p1 = hand + vec2<f32>(-0.15, -0.14 + jig);
+        let p2 = hand + vec2<f32>(0.12, 0.16 - jig);
+        let p3 = hand + vec2<f32>(0.95, -0.1);
+        let bd = min(min(sd_seg(f, p0, p1), sd_seg(f, p1, p2)), sd_seg(f, p2, p3));
+        let blaze = 0.8 + 0.2 * sin(g.time * 31.0) + throwing * 0.5;
+        let gl = exp(-bd * bd * 60.0) * blaze;
+        let light = team * 1.2 + vec3<f32>(1.5, 1.4, 1.1);
+        col = vec4<f32>(col.rgb + light * gl * 0.22, max(col.a, min(gl, 1.0) * 0.35));
+        col = over(col, vec3<f32>(1.5, 1.35, 0.85) * (1.0 + 0.5 * throwing), cov(bd - 0.06, aa));
+        let hp_ = f - vec2<f32>(-0.02, 0.0);
+        let hl = clamp(dot(hp_ / 0.5, L), -1.0, 1.0);
+        let strands = 0.9 + 0.1 * sin(atan2(hp_.y, hp_.x) * 15.0);
+        let white = vec3<f32>(0.86, 0.86, 0.88) * (0.78 + 0.32 * hl) * strands;
+        let beard = length((hp_ - vec2<f32>(0.42, 0.0)) / vec2<f32>(1.25, 1.0)) - 0.27;
+        col = over(col, white * 0.92, cov(beard, aa));
+        col = over(col, white, cov(length((hp_ - vec2<f32>(-0.1, 0.0)) / vec2<f32>(1.15, 1.0)) - 0.5, aa));
+        let laurel = max(abs(length(hp_) - 0.4) - 0.06, hp_.x - 0.3);
+        let leaf = 0.75 + 0.35 * sin(atan2(hp_.y, hp_.x) * 18.0);
+        col = over(col, vec3<f32>(0.95, 0.66, 0.16) * leaf, cov(laurel, aa));
     } else if (kind == 15u) {
         // Scout: wide-brimmed hat, both hands holding binoculars up.
         for (var k = -1.0; k <= 1.0; k += 2.0) {
