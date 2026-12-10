@@ -2,3 +2,4 @@
 
 TODO
 - Maybe a friendly fire switch
+- When following add button to take over, then can attack people. Will be fun

@@ -70,8 +70,8 @@ pub(super) fn think(i: usize, c: &Ctx, ev: &mut Vec<Ev>) -> Unit {
     let valid = |t: u32| c.units.get(t as usize).is_some_and(|o| o.hp > 0.0 && o.team != u.team);
     let mut tgt = if valid(n.target) { n.target } else { NONE };
     // A new one for every bolt: the thicker the crowd the better.
-    if (tgt == NONE || n.retarget <= 0.0 || n.cooldown <= 0.0) && enemies != 0 {
-        n.retarget = 0.4;
+    if (tgt == NONE && n.idle == 0.0 || n.retarget <= 0.0 || tgt != NONE && n.cooldown <= 0.0) && enemies != 0 {
+        n.retarget = 0.15;
         hear(i, c, &mut n);
         let known = n.known();
         let mut checks = 0;
@@ -82,8 +82,9 @@ pub(super) fn think(i: usize, c: &Ctx, ev: &mut Vec<Ev>) -> Unit {
             let dice = ((j ^ spread).wrapping_mul(0x9E37_79B1) >> 24) as f32 / 32.0;
             (d2.sqrt() + thin * 2.5 + dice).powi(2)
         };
-        let (j, _) = c.tgrid.best_by(c.units, u.pos, s.acquire, enemies, false, cost, |j, _| {
-            if !may_engage(c, u, post, j) {
+        let sight = post.map_or(s.acquire, |flag| s.acquire.min(watch_reach(c, u, flag)));
+        let (j, _) = c.tgrid.best_by(c.units, u.pos, sight, enemies, false, cost, |j, d2| {
+            if !may_engage(c, u, post, j) || !worth_it(c, u, j, d2) {
                 return false;
             }
             if known & (1 << c.units[j as usize].team) != 0 {
@@ -93,6 +94,9 @@ pub(super) fn think(i: usize, c: &Ctx, ev: &mut Vec<Ev>) -> Unit {
             checks <= 5 && c.walls.los(u.pos, c.units[j as usize].pos)
         });
         tgt = j;
+        if j != NONE {
+            n.retarget = 0.4;
+        }
         if j != NONE && c.units[j as usize].kind != Kind::Scout {
             learn(&mut n, 1 << c.units[j as usize].team);
         }
@@ -129,7 +133,7 @@ pub(super) fn think(i: usize, c: &Ctx, ev: &mut Vec<Ev>) -> Unit {
         let goal = match post {
             Some(flag) if u.slot == NO_POST => Some((flag, 10.0)),
             Some(_) => Some((u.slot, 0.5)),
-            None => nearest_enemy_army(c.centroids, n.known() & enemies, u.pos).map(|p| (p, s.range * 0.6)),
+            None => nearest_enemy_army(c.centroids, n.known() & c.foes[u.team as usize], u.pos).map(|p| (p, s.range * 0.6)),
         };
         if let Some((to, near)) = goal {
             let delta = to - u.pos;

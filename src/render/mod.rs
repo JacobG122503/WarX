@@ -766,7 +766,8 @@ impl Renderer {
             flash: u.flash,
             hit: u.hit,
         }));
-        // Exclamation marks over troops that just heard (or carry) news. A
+        // Exclamation marks over troops that just heard (or carry) news, in
+        // the color of the team it's about. A
         // scout's stays readable however far out the camera is.
         self.units_scratch.par_extend(world.units.par_iter().filter(|u| u.alert > 0.0).filter_map(|u| {
             if u.pos.x < view_min.x || u.pos.y < view_min.y || u.pos.x > view_max.x || u.pos.y > view_max.y {
@@ -778,7 +779,7 @@ impl Renderer {
                 dir: [0.0, -1.0],
                 radius: if scout { 0.8 } else { 0.42 },
                 hp: if scout { 7.0 } else { 0.0 },
-                team: u.team as u32,
+                team: u.alert_team as u32,
                 kind_flags: MARK_KIND,
                 flash: u.alert,
                 hit: u.kind.stats().radius,

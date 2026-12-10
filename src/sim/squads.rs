@@ -114,7 +114,8 @@ pub struct Field<'a> {
     pub flow: &'a FlowFields,
     pub tgrid: &'a TargetGrid,
     pub centroids: &'a [Option<Vec2>; MAX_TEAMS],
-    pub present: u8,
+    /// Per team: the enemies it marches on.
+    pub foes: [u8; MAX_TEAMS],
     pub dt: f32,
     /// First tick of the battle: whoever is here now is full strength.
     pub muster: bool,
@@ -179,7 +180,7 @@ pub fn update(squads: &mut Vec<Squad>, f: &Field) {
             q.full = t.count;
         }
         q.count = t.count;
-        let enemies = f.present & !(1u8 << q.team);
+        let enemies = f.foes[q.team as usize];
         q.known = t.known & enemies;
         q.way = f.flow.way(q.team as usize, q.known, enemies, q.pos);
         q.fd = f.flow.dist_at(q.way.unwrap_or(q.team as usize), q.pos);

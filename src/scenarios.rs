@@ -427,6 +427,52 @@ pub fn siege_test(world: &mut World) {
     world.recount();
 }
 
+/// The heavy one: a packed advanced fort, and an army of 14,000 pushing in.
+pub fn big_siege_test(world: &mut World) {
+    world.clear_all();
+    let m = MAP_SIZE * 0.5;
+    world.place_fort(Fort::Advanced, Gate::Down, 5, Vec2::splat(m));
+    world.place_defend = true;
+    for (kind, a, b) in [
+        (Kind::Infantry, (-38.0, -40.0), (38.0, -12.0)),
+        (Kind::Infantry, (-38.0, -12.0), (-22.0, 30.0)),
+        (Kind::Infantry, (22.0, -12.0), (38.0, 30.0)),
+        (Kind::Heavy, (-38.0, 22.0), (38.0, 34.0)),
+        (Kind::Engineer, (-18.0, -10.0), (18.0, -4.0)),
+        (Kind::Rocket, (-18.0, -4.0), (18.0, 4.0)),
+    ] {
+        fill_rect(world, kind, 5, Vec2::new(m + a.0, m + a.1), Vec2::new(m + b.0, m + b.1), 1.3, Vec2::Y);
+    }
+    for x in [-28.0, 28.0] {
+        let p = Vec2::new(m + x, m - 46.0);
+        world.place_rate = 60.0;
+        world.place(Kind::Barracks, 5, p, Vec2::Y);
+        world.place(Kind::Infantry, 5, p, Vec2::Y);
+    }
+    for x in [-6.0, 0.0, 6.0] {
+        world.place(Kind::Flash, 5, Vec2::new(m + x, m + 50.0), Vec2::Y);
+    }
+    world.place_rate = World::new().place_rate;
+    world.place_defend = false;
+    // They only know what their scouts tell them.
+    world.place_intel = false;
+    for x in [-100.0, 0.0, 100.0] {
+        world.place(Kind::Scout, 1, Vec2::new(m + x, m + 94.0), -Vec2::Y);
+    }
+    for (kind, a, b, spacing) in [
+        (Kind::Infantry, (-120.0, 95.0), (120.0, 190.0), 1.5),
+        (Kind::Heavy, (-40.0, 85.0), (40.0, 93.0), 1.6),
+        (Kind::Medic, (-120.0, 192.0), (120.0, 198.0), 1.8),
+        (Kind::Sniper, (-120.0, 200.0), (120.0, 222.0), 1.6),
+        (Kind::Tank, (-70.0, 225.0), (70.0, 240.0), 7.0),
+    ] {
+        let (a, b) = (Vec2::new(m + a.0, m + a.1), Vec2::new(m + b.0, m + b.1));
+        place_formation(world, &FormationPreview { kind, team: 1, a, b, spacing, block: 10, facing: -Vec2::Y });
+    }
+    world.place_intel = true;
+    world.recount();
+}
+
 /// A walled-in corner with a flag, and a crowd coming in through the gap to
 /// defend it.
 pub fn guards_test(world: &mut World) {

@@ -36,7 +36,7 @@ The first build takes a minute or two. After that it's fast.
 | R | Reset the battle to the moment you pressed Start |
 | F | Fit the whole map in view |
 | Tab | Next team color |
-| H / J | Hide or show the tools menu / armies bar (also the arrow tabs on their edges) |
+| H / J | Hide or show the tools menu / armies bar |
 | M | Mute / unmute |
 
 The game opens zoomed in close enough to see individual soldiers. Press F to see the whole map.
@@ -65,10 +65,13 @@ Troops placed with **Intel** checked (the default) know where every enemy is and
 
 Troops placed without it stay where they are until they see an enemy or are told about one. Scouts
 always start without intel and go looking. When one spots an enemy army, an exclamation mark in
-its team's color appears over its head and it runs back to tell its own troops. Everyone within 12 m hears it, and troops who
+that army's color appears over its head and it runs back to tell its own troops. Everyone within 12 m hears it, and troops who
 know pass it on to others within 7 m, so the news spreads through a big army in seconds. They then
 attack the team that was found, and only that team. If the scout dies on the way back, the news is lost.
 Seeing an enemy scout doesn't reveal where its army is.
+
+Armies march on the enemy's troops, defenses and flags, never on its scouts. They shoot scouts that come
+within range but don't chase them, unless the enemy has nothing but scouts left.
 
 ## Presets
 
@@ -86,7 +89,7 @@ Presets are stored in `~/Library/Application Support/WarX/presets/`.
 - **Medic**: heals wounded allies from up to 6 m away, worst hurt first. It works a few metres behind
   the front line and backs off when enemies get through. Carries a weak pistol.
 - **Scout**: runs around the map with binoculars that see 220 m, keeping clear of enemies. See
-  [Intel](#intel). Enemies drop everything to kill a scout they can see.
+  [Intel](#intel). Enemies shoot a scout in range before anyone else, but don't chase it.
 - **Rocket Soldier**: anti-armor rockets that wreck tanks and nests, but are poor against infantry.
   Picks armored targets first.
 - **Engineer**: builds and repairs. It constantly weighs what's most useful: repairing a damaged

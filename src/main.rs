@@ -501,28 +501,33 @@ fn arg_value(args: &[String], name: &str) -> Option<String> {
 fn bench(args: &[String]) {
     let per_team: usize = arg_value(args, "--bench").and_then(|v| v.parse().ok()).unwrap_or(25_000);
     let mut world = sim::World::new();
-    scenarios::stress(&mut world, per_team);
+    match arg_value(args, "--preset") {
+        Some(name) => { presets::load(&name, &mut world).expect("load preset"); }
+        None if arg_value(args, "--scenario").as_deref() == Some("bigsiege") => scenarios::big_siege_test(&mut world),
+        None => { scenarios::stress(&mut world, per_team); }
+    }
     println!("bench: {} units, {} threads", world.units.len(), rayon::current_num_threads());
     let steps = arg_value(args, "--steps").and_then(|v| v.parse().ok()).unwrap_or(1800);
-    let mut total = 0.0;
-    let mut worst: f32 = 0.0;
+    let mut took: Vec<f32> = Vec::new();
     for i in 0..steps {
         world.step(1.0 / 60.0);
         world.fx.new_decals.clear();
         world.sounds.clear();
-        total += world.last_step_ms;
-        worst = worst.max(world.last_step_ms);
+        took.push(world.last_step_ms);
         if (i + 1) % 300 == 0 {
-            let alive: Vec<String> = (0..4).map(|t| world.team_total(t).to_string()).collect();
+            took.sort_by(f32::total_cmp);
+            let alive: Vec<String> = (0..sim::MAX_TEAMS).map(|t| world.team_total(t)).filter(|n| *n > 0).map(|n| n.to_string()).collect();
             println!(
-                "t={:>5.1}s  step avg {:>5.2} ms  worst {:>5.2} ms  alive [{}]  tracers {}  particles {}",
+                "t={:>5.1}s  step avg {:>5.2} ms  1 in 20 over {:>5.2} ms  worst {:>5.2} ms  alive [{}]  tracers {}  particles {}",
                 world.time,
-                total / (i + 1) as f32,
-                worst,
+                took.iter().sum::<f32>() / took.len() as f32,
+                took[took.len() * 19 / 20],
+                took[took.len() - 1],
                 alive.join(", "),
                 world.tracers.len(),
                 world.fx.particles.len()
             );
+            took.clear();
         }
     }
 }
@@ -579,6 +584,7 @@ fn screenshot(args: &[String]) {
         "fort3" => scenarios::fort_test(&mut game.world, crate::sim::forts::Fort::Citadel),
         "packed" => scenarios::packed_fort_test(&mut game.world),
         "fort2" => scenarios::fort_test(&mut game.world, crate::sim::forts::Fort::Advanced),
+        "bigsiege" => scenarios::big_siege_test(&mut game.world),
         "siege" => scenarios::siege_test(&mut game.world),
         "guards" => scenarios::guards_test(&mut game.world),
         "bombers" => scenarios::bombers_test(&mut game.world),

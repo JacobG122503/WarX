@@ -396,6 +396,51 @@ fn slider_row(ui: &mut egui::Ui, label: &str, slider: egui::Slider<'_>) {
     });
 }
 
+/// A label and a box to type into. Gives back what it says whenever that
+/// changes; once you're done typing it shows `value` again.
+fn text_box_row(ui: &mut egui::Ui, label: &str, value: &str, hint: &str) -> Option<String> {
+    let (r, _) = ui.allocate_exact_size(Vec2::new(52.0, 18.0), Sense::hover());
+    ui.painter().text(r.left_center(), egui::Align2::LEFT_CENTER, label, FontId::proportional(11.5), TEXT);
+    let id = egui::Id::new(("text box", label));
+    let (typed, fresh) = (id.with("typed"), id.with("fresh"));
+    let mut text = ui.data(|d| d.get_temp::<String>(typed)).filter(|_| ui.memory(|m| m.has_focus(id))).unwrap_or_else(|| value.to_string());
+    let te = egui::TextEdit::singleline(&mut text)
+        .id(id)
+        .hint_text(hint)
+        .desired_width(84.0)
+        .background_color(Color32::from_rgb(14, 15, 19))
+        .margin(Margin::symmetric(5, 2));
+    let out = ui
+        .scope(|ui| {
+            let v = ui.visuals_mut();
+            v.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(78, 83, 96));
+            v.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(130, 136, 152));
+            v.selection.stroke = Stroke::new(1.0_f32, ACCENT);
+            te.show(ui)
+        })
+        .inner;
+    let re = out.response;
+    // The first click takes hold of all of it, so typing replaces it.
+    if re.gained_focus() {
+        ui.data_mut(|d| d.insert_temp(fresh, true));
+    }
+    if !ui.input(|i| i.pointer.any_down()) && re.has_focus() && ui.data_mut(|d| d.remove_temp::<bool>(fresh)).is_some() {
+        let all = egui::text::CCursorRange::two(egui::text::CCursor::new(0), egui::text::CCursor::new(text.chars().count()));
+        let mut state = out.state;
+        state.cursor.set_char_range(Some(all));
+        state.store(ui.ctx(), id);
+        ui.ctx().request_repaint();
+    }
+    let changed = re.changed().then(|| text.clone());
+    ui.data_mut(|d| d.insert_temp(typed, text));
+    changed
+}
+
+/// Any number from zero up, however big.
+fn read_number(text: &str) -> Option<f64> {
+    text.replace([',', ' '], "").parse::<f64>().ok().filter(|v| *v >= 0.0)
+}
+
 fn segmented<T: PartialEq + Copy>(ui: &mut egui::Ui, value: &mut T, options: &[(T, &str)]) {
     let w = ui.available_width();
     let n = options.len() as f32;
@@ -543,30 +588,20 @@ fn speaker_button(ui: &mut egui::Ui, muted: bool) -> egui::Response {
 }
 
 pub fn draw(ctx: &egui::Context, game: &mut Game) {
-    // No text inputs anywhere: never let a clicked button keep keyboard focus,
-    // otherwise Space would both "press" it and fire the Start/Pause hotkey.
-    // The preset name box is the one exception.
-    let keep = game.text_focus_id;
-    ctx.memory_mut(|m| {
-        if let Some(id) = m.focused() {
-            if Some(id) != keep {
-                m.surrender_focus(id);
-            }
+    // Never let a clicked button keep keyboard focus, otherwise Space would
+    // both "press" it and fire the Start/Pause hotkey. Boxes to type into do
+    // keep it: unlike buttons and sliders, they can be both clicked and dragged.
+    if let Some(id) = ctx.memory(|m| m.focused()) {
+        if !ctx.read_response(id).is_some_and(|r| r.sense.senses_click() && r.sense.senses_drag()) {
+            ctx.memory_mut(|m| m.surrender_focus(id));
         }
-    });
+    }
     top_bar(ctx, game);
     if game.show_left {
         left_panel(ctx, game);
     }
     if game.show_right {
         army_panel(ctx, game);
-    }
-    let edge = ctx.available_rect();
-    if panel_tab(ctx, edge, false, game.show_left) {
-        game.show_left = !game.show_left;
-    }
-    if panel_tab(ctx, edge, true, game.show_right) {
-        game.show_right = !game.show_right;
     }
     tool_options(ctx, game);
     overlays(ctx, game);
@@ -583,35 +618,6 @@ pub fn draw(ctx: &egui::Context, game: &mut Game) {
         }
         game.fit_frames -= 1;
     }
-}
-
-/// Tab on the inner edge of a side panel (or the screen, once it's closed)
-/// that closes and opens it. Returns true when clicked.
-fn panel_tab(ctx: &egui::Context, map: Rect, right: bool, open: bool) -> bool {
-    let size = Vec2::new(16.0, 56.0);
-    let x = if right { map.right() - size.x } else { map.left() };
-    egui::Area::new(egui::Id::new(("panel_tab", right)))
-        .order(egui::Order::Foreground)
-        .fixed_pos(Pos2::new(x, map.center().y - size.y * 0.5))
-        .fade_in(false)
-        .show(ctx, |ui| {
-            let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
-            let r = 6;
-            let round = if right { CornerRadius { nw: r, sw: r, ne: 0, se: 0 } } else { CornerRadius { ne: r, se: r, nw: 0, sw: 0 } };
-            let p = ui.painter();
-            p.rect_filled(rect, round, if resp.hovered() { CARD_HOVER } else { PANEL_BG.to_opaque() });
-            // Points the way the panel will move.
-            let d = if right == open { 2.5 } else { -2.5 };
-            let c = rect.center();
-            let s = Stroke::new(2.0_f32, if resp.hovered() { Color32::WHITE } else { TEXT });
-            p.line_segment([c + Vec2::new(-d, -6.0), c + Vec2::new(d, 0.0)], s);
-            p.line_segment([c + Vec2::new(d, 0.0), c + Vec2::new(-d, 6.0)], s);
-            if resp.hovered() {
-                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-            }
-            resp.clicked()
-        })
-        .inner
 }
 
 fn top_bar(ctx: &egui::Context, game: &mut Game) {
@@ -661,7 +667,7 @@ fn top_bar(ctx: &egui::Context, game: &mut Game) {
                 ui.add_space(18.0);
                 ui.label(RichText::new("SPEED").size(12.5).family(semi()).color(TEXT_DIM));
                 ui.spacing_mut().item_spacing.x = 3.0;
-                for (s, l) in [(0.25, "¼×"), (0.5, "½×"), (1.0, "1×"), (2.0, "2×"), (4.0, "4×")] {
+                for (s, l) in [(1.0, "1×"), (2.0, "2×"), (4.0, "4×"), (10.0, "10×")] {
                     let sel = (game.speed - s).abs() < 1e-3;
                     let b = egui::Button::new(RichText::new(l).size(14.5).color(if sel { Color32::WHITE } else { TEXT }))
                         .fill(if sel { ACCENT.linear_multiply(0.4) } else { CARD_BG });
@@ -902,18 +908,23 @@ fn tool_options(ctx: &egui::Context, game: &mut Game) {
                     let Tool::Troop(kind) = game.tool else { return };
                     // The rest goes by the troop dropped into it.
                     if kind == Kind::Barracks {
-                        slider_row(ui, "Rate", egui::Slider::new(&mut game.barracks_rate, 0.1..=100.0).logarithmic(true).max_decimals(2).suffix(" / s"));
-                        game.barracks_rate = game.barracks_rate.max(0.0);
                         ui.horizontal(|ui| {
-                            visible_checkboxes(ui);
-                            let mut limited = game.barracks_cap != crate::sim::NONE;
-                            if ui.checkbox(&mut limited, "Limit").changed() {
-                                game.barracks_cap = if limited { 50 } else { crate::sim::NONE };
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            let rate = game.barracks_rate.to_string();
+                            if let Some(v) = text_box_row(ui, "Rate", &rate, "").and_then(|t| read_number(&t)) {
+                                game.barracks_rate = v as f32;
                             }
-                            if limited {
-                                ui.add(egui::DragValue::new(&mut game.barracks_cap));
-                            } else {
-                                ui.label(RichText::new("Unlimited").color(TEXT_DIM));
+                            ui.label("/ s");
+                        });
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            let cap = if game.barracks_cap == crate::sim::NONE { String::new() } else { game.barracks_cap.to_string() };
+                            if let Some(t) = text_box_row(ui, "Limit", &cap, "Unlimited") {
+                                if t.trim().is_empty() {
+                                    game.barracks_cap = crate::sim::NONE;
+                                } else if let Some(v) = read_number(&t) {
+                                    game.barracks_cap = v as u32;
+                                }
                             }
                         });
                         return;
@@ -961,7 +972,6 @@ fn presets_section(ui: &mut egui::Ui, game: &mut Game) {
             .margin(Margin::symmetric(8, 5))
             .desired_width(ui.available_width() - 64.0 - 16.0);
         let resp = ui.add_enabled(setup, te);
-        game.text_focus_id = Some(resp.id);
         let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
         let can = game.can_save_preset();
         let b = egui::Button::new(RichText::new("Save").size(14.5).family(semi()).color(Color32::WHITE))
@@ -1286,6 +1296,7 @@ fn overlays(ctx: &egui::Context, game: &mut Game) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use egui::{Event, Modifiers, PointerButton};
 
     #[test]
     fn side_panels_close_and_open() {
@@ -1312,14 +1323,89 @@ mod tests {
             // The buttons in the top bar.
             assert_eq!(click(&mut g, 28.0, 23.0), (false, true));
             assert_eq!(click(&mut g, w - 50.0, 23.0), (false, false));
-            // The tabs: at the edge of the screen now, then beside the panels.
-            let y = (46.0 + 800.0) * 0.5;
-            assert_eq!(click(&mut g, 8.0, y), (true, false));
-            assert_eq!(click(&mut g, w - 8.0, y), (true, true));
-            click(&mut g, w * 0.5, 23.0);
-            let free = (g.cam.free_min.x, g.cam.free_max.x);
-            assert_eq!(click(&mut g, free.0 + 8.0, y), (false, true));
-            assert_eq!(click(&mut g, free.1 - 8.0, y), (false, false));
+            assert_eq!(click(&mut g, 28.0, 23.0), (true, false));
+            assert_eq!(click(&mut g, w - 50.0, 23.0), (true, true));
         }
+    }
+
+    fn frame(ctx: &egui::Context, g: &mut Game, events: Vec<Event>) {
+        let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1400.0, 900.0))), events, ..Default::default() };
+        let _ = ctx.run(input, |ctx| draw(ctx, g));
+    }
+
+    fn click_at(ctx: &egui::Context, g: &mut Game, at: Pos2) {
+        let button = |pressed| Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+        for e in [vec![Event::PointerMoved(at)], vec![button(true)], vec![button(false)], vec![], vec![]] {
+            frame(ctx, g, e);
+        }
+    }
+
+    fn key(key: egui::Key) -> Vec<Event> {
+        vec![Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE }]
+    }
+
+    fn set_up(tool: Tool) -> (egui::Context, Game) {
+        let ctx = egui::Context::default();
+        setup_style(&ctx);
+        let mut g = Game::new(glam::Vec2::new(1400.0, 900.0));
+        g.tool = tool;
+        (0..3).for_each(|_| frame(&ctx, &mut g, vec![]));
+        (ctx, g)
+    }
+
+    #[test]
+    fn click_rate_or_limit_and_type_a_number() {
+        let (ctx, mut g) = set_up(Tool::Troop(Kind::Barracks));
+        let at = |label: &str| ctx.read_response(egui::Id::new(("text box", label))).unwrap().rect.center();
+        let (rate, limit) = (at("Rate"), at("Limit"));
+
+        click_at(&ctx, &mut g, rate);
+        assert!(ctx.wants_keyboard_input(), "hotkeys stay out of it");
+        for c in ["2", "5", "0", ".", "5"] {
+            frame(&ctx, &mut g, vec![Event::Text(c.into())]);
+        }
+        assert_eq!(g.barracks_rate, 250.5);
+        click_at(&ctx, &mut g, limit);
+        frame(&ctx, &mut g, vec![Event::Text("1000000".into())]);
+        assert_eq!((g.barracks_rate, g.barracks_cap), (250.5, 1_000_000));
+        // Nonsense changes nothing.
+        click_at(&ctx, &mut g, rate);
+        frame(&ctx, &mut g, vec![Event::Text("abc".into())]);
+        assert_eq!(g.barracks_rate, 250.5);
+        // Emptied: no limit. Enter lets go of the keyboard, and so does
+        // clicking somewhere else.
+        click_at(&ctx, &mut g, limit);
+        frame(&ctx, &mut g, key(egui::Key::Backspace));
+        assert_eq!(g.barracks_cap, crate::sim::NONE);
+        frame(&ctx, &mut g, key(egui::Key::Enter));
+        frame(&ctx, &mut g, vec![]);
+        assert!(!ctx.wants_keyboard_input());
+        click_at(&ctx, &mut g, rate);
+        assert!(ctx.wants_keyboard_input());
+        click_at(&ctx, &mut g, Pos2::new(700.0, 600.0));
+        assert!(!ctx.wants_keyboard_input());
+    }
+
+    #[test]
+    fn slider_numbers_can_be_typed_and_buttons_never_take_the_keyboard() {
+        let (ctx, mut g) = set_up(Tool::Troop(Kind::Infantry));
+        let mut typed = false;
+        let left = 262.0;
+        for y in (60..180).step_by(6) {
+            for x in (0..24).map(|k| left + 10.0 + k as f32 * 10.0) {
+                let (mode, tool) = (g.place_mode, g.tool);
+                click_at(&ctx, &mut g, Pos2::new(x, y as f32));
+                if ctx.wants_keyboard_input() {
+                    g.spacing = 1.0;
+                    frame(&ctx, &mut g, vec![Event::Text("7".into())]);
+                    frame(&ctx, &mut g, key(egui::Key::Enter));
+                    frame(&ctx, &mut g, vec![]);
+                    assert!(!ctx.wants_keyboard_input());
+                    typed |= g.spacing == 7.0;
+                }
+                (g.place_mode, g.tool) = (mode, tool);
+            }
+        }
+        assert!(typed, "no number box took what was typed");
     }
 }

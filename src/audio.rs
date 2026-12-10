@@ -732,18 +732,17 @@ impl Audio {
         })
     }
 
-    /// Feed this frame's sim sound events. `volume` is 0 (muted) ..= 1.
-    /// `time_scale` is the battle speed (0.25 .. 4): sounds play faster and
-    /// higher when sped up, slower and deeper in slow motion, and more of them
-    /// get through. Scaled less than the true speed so 4x doesn't turn shrill.
     /// The sounds of battle have died down.
     pub fn is_quiet(&self) -> bool {
         self.shots_per_sec < 0.05
     }
 
+    /// Feed this frame's sim sound events. `volume` is 0 (muted) ..= 1.
+    /// `time_scale` is the battle speed (1 ..= 10): sounds play faster and
+    /// higher when sped up, and more of them get through. Scaled less than the
+    /// true speed, and no further than at 4x, so it doesn't turn shrill.
     pub fn update(&mut self, events: &[SoundEvent], cam: &Camera, volume: f32, dt: f32, time_scale: f32) {
-        let time_scale = time_scale.clamp(0.1, 8.0);
-        self.speed_rate = time_scale.powf(0.6);
+        self.speed_rate = time_scale.min(4.0).powf(0.6);
         // Density of individual shots follows the same curve.
         let sdt = dt * self.speed_rate;
         if (volume - self.last_master).abs() > 1e-4 {

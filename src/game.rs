@@ -131,8 +131,6 @@ pub struct Game {
     pub presets: Vec<String>,
     /// Preset awaiting a second click to confirm deletion.
     pub pending_delete: Option<String>,
-    /// egui id of the preset name text box (allowed to keep keyboard focus).
-    pub text_focus_id: Option<egui::Id>,
     /// Setup-phase edit history: layouts before each edit / after each undo.
     undo_stack: Vec<Snapshot>,
     redo_stack: Vec<Snapshot>,
@@ -194,7 +192,6 @@ impl Game {
             preset_name: String::new(),
             presets: crate::presets::list(),
             pending_delete: None,
-            text_focus_id: None,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
             edit_start: None,
@@ -699,11 +696,7 @@ impl Game {
             self.since_update += frame_dt;
             self.owed = (self.owed + frame_dt).min(MAX_UPDATE);
             if self.owed >= UPDATE_EVERY {
-                if self.speed <= 1.0 {
-                    self.world.update(self.owed * self.speed, 1);
-                } else {
-                    self.world.update(self.owed, self.speed as usize);
-                }
+                self.world.update(self.owed, self.speed as usize);
                 self.update_len = self.owed;
                 self.owed = 0.0;
                 self.since_update = frame_dt;
@@ -898,11 +891,12 @@ mod tests {
     #[test]
     fn frames_between_updates_blend() {
         for (fps, updates_per_frame) in [(120.0, 0.5), (60.0, 1.0)] {
-            for speed in [0.25, 1.0, 4.0] {
+            for speed in [1.0, 4.0, 10.0] {
                 let mut g = Game::new(Vec2::new(1600.0, 1000.0));
                 g.world.spawn(Kind::Infantry, 0, Vec2::new(200.0, 500.0), Vec2::X);
                 g.world.spawn(Kind::Barracks, 1, Vec2::new(900.0, 500.0), Vec2::X);
                 g.speed = speed;
+                g.world.budget = std::time::Duration::MAX;
                 g.start_or_toggle();
                 for _ in 0..240 {
                     g.update(1.0 / fps);
@@ -916,7 +910,7 @@ mod tests {
                     assert!((now - x - step).abs() < step * 0.05, "{fps} fps at {speed}x: {} not {step}", now - x);
                     x = now;
                 }
-                let updates = (g.world.tick - t0) as f32 / speed.max(1.0);
+                let updates = (g.world.tick - t0) as f32 / speed;
                 assert_eq!(updates, 60.0 * updates_per_frame);
             }
         }
