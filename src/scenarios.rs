@@ -351,6 +351,40 @@ pub fn flag_test(world: &mut World) {
     world.recount();
 }
 
+/// Barracks behind a wall with one narrow breach, and formations outside.
+pub fn siege_test(world: &mut World) {
+    world.clear_all();
+    let m = MAP_SIZE * 0.5;
+    for (a, b) in [((0.0, -60.0), (0.0, -3.0)), ((0.0, 3.0), (0.0, 25.0)), ((0.0, 25.0), (-80.0, 25.0)), ((0.0, -60.0), (-80.0, -60.0)), ((-80.0, -60.0), (-80.0, 25.0))] {
+        world.walls.paint_line(Vec2::new(m + a.0, m + a.1), Vec2::new(m + b.0, m + b.1), 1.0, Tile::Wall);
+    }
+    for k in 0..5 {
+        let p = Vec2::new(m - 45.0 - (k % 2) as f32 * 8.0, m - 30.0 + k as f32 * 10.0);
+        world.place(Kind::Barracks, 0, p, Vec2::X);
+        world.place(Kind::Infantry, 0, p, Vec2::X);
+    }
+    fill_rect(world, Kind::Infantry, 0, Vec2::new(m - 36.0, m - 12.0), Vec2::new(m - 30.0, m + 12.0), 1.5, Vec2::X);
+    let (a, b) = (Vec2::new(m + 50.0, m - 60.0), Vec2::new(m + 130.0, m + 60.0));
+    place_formation(world, &FormationPreview { kind: Kind::Infantry, team: 2, a, b, spacing: 1.5, block: 8, facing: -Vec2::X });
+    world.recount();
+}
+
+/// A walled-in corner with a flag, and a crowd coming in through the gap to
+/// defend it.
+pub fn guards_test(world: &mut World) {
+    world.clear_all();
+    world.walls.paint_line(Vec2::new(48.0, 0.0), Vec2::new(48.0, 44.0), 1.0, Tile::Wall);
+    world.walls.paint_line(Vec2::new(0.0, 50.0), Vec2::new(44.0, 50.0), 1.0, Tile::Wall);
+    world.place(Kind::Flag, 0, Vec2::new(3.0, 3.0), Vec2::X);
+    world.place_defend = true;
+    fill_rect(world, Kind::Heavy, 0, Vec2::new(70.0, 70.0), Vec2::new(130.0, 110.0), 1.8, Vec2::X);
+    fill_rect(world, Kind::Infantry, 0, Vec2::new(70.0, 112.0), Vec2::new(130.0, 150.0), 1.8, Vec2::X);
+    fill_rect(world, Kind::Medic, 0, Vec2::new(132.0, 70.0), Vec2::new(144.0, 150.0), 2.4, Vec2::X);
+    world.place_defend = false;
+    world.place(Kind::Barracks, 1, Vec2::new(900.0, 900.0), -Vec2::X);
+    world.recount();
+}
+
 /// A big army without intel behind a wall, its scout, and enemies out of sight.
 pub fn scout_test(world: &mut World) {
     world.clear_all();

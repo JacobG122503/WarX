@@ -110,7 +110,7 @@ fn fs_unit(in: UOut) -> @location(0) vec4<f32> {
         let fade = smoothstep(0.0, 0.35, flash);
         var m = vec4<f32>(0.0);
         m = over(m, vec3<f32>(0.02, 0.015, 0.01), cov(d - 0.26, aa));
-        m = over(m, vec3<f32>(1.0, 0.72, 0.06), cov(d, aa));
+        m = over(m, mix(team, vec3<f32>(1.0), 0.12), cov(d, aa));
         return m * fade;
     }
 

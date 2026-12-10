@@ -348,6 +348,17 @@ fn tool_card(
 }
 
 /// "Label  [slider] value" that always fits the panel width.
+/// Boxes that show up when they're empty, too.
+fn visible_checkboxes(ui: &mut egui::Ui) {
+    let w = &mut ui.style_mut().visuals.widgets;
+    w.inactive.bg_fill = Color32::from_rgb(44, 49, 58);
+    for v in [&mut w.inactive, &mut w.hovered, &mut w.active] {
+        v.bg_stroke = Stroke::new(1.0_f32, TEXT_DIM);
+        v.corner_radius = CornerRadius::same(3);
+    }
+}
+
+/// The slider covers the usual values; the number beside it takes any.
 fn slider_row(ui: &mut egui::Ui, label: &str, slider: egui::Slider<'_>) {
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 6.0;
@@ -356,7 +367,7 @@ fn slider_row(ui: &mut egui::Ui, label: &str, slider: egui::Slider<'_>) {
         ui.spacing_mut().slider_width = (ui.available_width() - 52.0).max(40.0);
         // As tall as the value box, so slider and value line up.
         ui.spacing_mut().interact_size.y = 18.0;
-        ui.add(slider);
+        ui.add(slider.clamping(egui::SliderClamping::Never));
     });
 }
 
@@ -525,6 +536,13 @@ pub fn draw(ctx: &egui::Context, game: &mut Game) {
     if game.show_right {
         army_panel(ctx, game);
     }
+    let edge = ctx.available_rect();
+    if panel_tab(ctx, edge, false, game.show_left) {
+        game.show_left = !game.show_left;
+    }
+    if panel_tab(ctx, edge, true, game.show_right) {
+        game.show_right = !game.show_right;
+    }
     tool_options(ctx, game);
     overlays(ctx, game);
     // Free map area between the panels, so "fit" centers the map there.
@@ -540,6 +558,35 @@ pub fn draw(ctx: &egui::Context, game: &mut Game) {
         }
         game.fit_frames -= 1;
     }
+}
+
+/// Tab on the inner edge of a side panel (or the screen, once it's closed)
+/// that closes and opens it. Returns true when clicked.
+fn panel_tab(ctx: &egui::Context, map: Rect, right: bool, open: bool) -> bool {
+    let size = Vec2::new(16.0, 56.0);
+    let x = if right { map.right() - size.x } else { map.left() };
+    egui::Area::new(egui::Id::new(("panel_tab", right)))
+        .order(egui::Order::Foreground)
+        .fixed_pos(Pos2::new(x, map.center().y - size.y * 0.5))
+        .fade_in(false)
+        .show(ctx, |ui| {
+            let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+            let r = 6;
+            let round = if right { CornerRadius { nw: r, sw: r, ne: 0, se: 0 } } else { CornerRadius { ne: r, se: r, nw: 0, sw: 0 } };
+            let p = ui.painter();
+            p.rect_filled(rect, round, if resp.hovered() { CARD_HOVER } else { PANEL_BG.to_opaque() });
+            // Points the way the panel will move.
+            let d = if right == open { 2.5 } else { -2.5 };
+            let c = rect.center();
+            let s = Stroke::new(2.0_f32, if resp.hovered() { Color32::WHITE } else { TEXT });
+            p.line_segment([c + Vec2::new(-d, -6.0), c + Vec2::new(d, 0.0)], s);
+            p.line_segment([c + Vec2::new(d, 0.0), c + Vec2::new(-d, 6.0)], s);
+            if resp.hovered() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            resp.clicked()
+        })
+        .inner
 }
 
 fn top_bar(ctx: &egui::Context, game: &mut Game) {
@@ -613,7 +660,9 @@ fn top_bar(ctx: &egui::Context, game: &mut Game) {
                     ui.add_space(14.0);
                     let speaker = speaker_button(ui, game.muted).on_hover_text("Mute / unmute (M)");
                     ui.add_space(6.0);
-                    ui.label(RichText::new(format!("{} FPS", game.fps.round() as i32)).size(13.0).family(semi()).color(TEXT_DIM));
+                    if ui.available_width() > 60.0 {
+                        ui.label(RichText::new(format!("{} FPS", game.fps.round() as i32)).size(13.0).family(semi()).color(TEXT_DIM));
+                    }
                     if speaker.clicked() {
                         game.muted = !game.muted;
                     }
@@ -746,7 +795,7 @@ fn left_panel(ctx: &egui::Context, game: &mut Game) {
 fn troop_subtitle(kind: Kind) -> String {
     let s = kind.stats();
     if kind == Kind::Barracks {
-        format!("HP {}  ·  1 troop / s", s.hp as i32)
+        format!("HP {}  ·  turns out troops", s.hp as i32)
     } else if kind == Kind::Flag {
         format!("HP {}  ·  changes hands", fmt_num(s.hp as usize))
     } else if kind == Kind::Flash {
@@ -777,7 +826,7 @@ fn troop_subtitle(kind: Kind) -> String {
 /// Placement options for the selected tool, in a small window at the top left
 /// of the map, under the title bar. It goes away with the tool once something is placed.
 fn tool_options(ctx: &egui::Context, game: &mut Game) {
-    if !matches!(game.tool, Tool::Troop(_) | Tool::Defense(_)) || game.tool == Tool::Troop(Kind::Flag) {
+    if !matches!(game.tool, Tool::Troop(k) if k != Kind::Flag) && !matches!(game.tool, Tool::Defense(_)) {
         return;
     }
     let free = ctx.available_rect().shrink(10.0);
@@ -798,30 +847,45 @@ fn tool_options(ctx: &egui::Context, game: &mut Game) {
                     st.override_font_id = Some(FontId::proportional(11.5));
                     st.spacing.button_padding = Vec2::new(4.0, 1.0);
                     st.spacing.item_spacing.y = 3.0;
+                    // Only what would make no sense, or cover more than the map.
+                    let map = crate::sim::MAP_SIZE * 1.5;
+                    game.spacing = game.spacing.max(0.0).min(map);
+                    game.brush_radius = game.brush_radius.max(0.5).min(map);
+                    game.wall_radius = game.wall_radius.max(1.0).min(map);
+                    game.block = game.block.max(1);
                     if let Tool::Defense(_) = game.tool {
                         segmented(ui, &mut game.wall_line, &[(true, "Line"), (false, "Paint")]);
                         slider_row(ui, "Thickness", egui::Slider::new(&mut game.wall_radius, 1.0..=8.0).suffix(" m"));
                         return;
                     }
                     let Tool::Troop(kind) = game.tool else { return };
+                    // The rest goes by the troop dropped into it.
+                    if kind == Kind::Barracks {
+                        slider_row(ui, "Rate", egui::Slider::new(&mut game.barracks_rate, 0.1..=100.0).logarithmic(true).max_decimals(2).suffix(" / s"));
+                        game.barracks_rate = game.barracks_rate.max(0.0);
+                        ui.horizontal(|ui| {
+                            visible_checkboxes(ui);
+                            let mut limited = game.barracks_cap != crate::sim::NONE;
+                            if ui.checkbox(&mut limited, "Limit").changed() {
+                                game.barracks_cap = if limited { 50 } else { crate::sim::NONE };
+                            }
+                            if limited {
+                                ui.add(egui::DragValue::new(&mut game.barracks_cap));
+                            } else {
+                                ui.label(RichText::new("Unlimited").color(TEXT_DIM));
+                            }
+                        });
+                        return;
+                    }
                     // Scouts go and find out; everyone else can start with it.
                     if kind != Kind::Scout {
                         ui.horizontal(|ui| {
-                            // Boxes that show up when they're empty, too.
-                            let w = &mut ui.style_mut().visuals.widgets;
-                            w.inactive.bg_fill = Color32::from_rgb(44, 49, 58);
-                            for v in [&mut w.inactive, &mut w.hovered, &mut w.active] {
-                                v.bg_stroke = Stroke::new(1.0_f32, TEXT_DIM);
-                                v.corner_radius = CornerRadius::same(3);
-                            }
+                            visible_checkboxes(ui);
                             ui.checkbox(&mut game.intel, "Intel");
-                            if !kind.is_static() || kind == Kind::Barracks {
+                            if !kind.is_static() {
                                 ui.checkbox(&mut game.defend, "Defend");
                             }
                         });
-                    }
-                    if kind.is_building() {
-                        return;
                     }
                     segmented(
                         ui,
@@ -1162,5 +1226,46 @@ fn overlays(ctx: &egui::Context, game: &mut Game) {
                         });
                     });
             });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn side_panels_close_and_open() {
+        for w in [900.0f32, 1600.0] {
+            let ctx = egui::Context::default();
+            setup_style(&ctx);
+            let mut g = Game::new(glam::Vec2::new(w, 800.0));
+            let mut time = 0.0;
+            let mut frame = |g: &mut Game, events: Vec<egui::Event>| {
+                time += 0.02;
+                let screen_rect = Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(w, 800.0)));
+                let _ = ctx.run(egui::RawInput { screen_rect, time: Some(time), events, ..Default::default() }, |c| draw(c, g));
+            };
+            let mut click = |g: &mut Game, x: f32, y: f32| {
+                let pos = Pos2::new(x, y);
+                frame(g, vec![]);
+                frame(g, vec![egui::Event::PointerMoved(pos)]);
+                for pressed in [true, false] {
+                    let button = egui::PointerButton::Primary;
+                    frame(g, vec![egui::Event::PointerButton { pos, button, pressed, modifiers: Default::default() }]);
+                }
+                (g.show_left, g.show_right)
+            };
+            // The buttons in the top bar.
+            assert_eq!(click(&mut g, 28.0, 23.0), (false, true));
+            assert_eq!(click(&mut g, w - 50.0, 23.0), (false, false));
+            // The tabs: at the edge of the screen now, then beside the panels.
+            let y = (46.0 + 800.0) * 0.5;
+            assert_eq!(click(&mut g, 8.0, y), (true, false));
+            assert_eq!(click(&mut g, w - 8.0, y), (true, true));
+            click(&mut g, w * 0.5, 23.0);
+            let free = (g.cam.free_min.x, g.cam.free_max.x);
+            assert_eq!(click(&mut g, free.0 + 8.0, y), (false, true));
+            assert_eq!(click(&mut g, free.1 - 8.0, y), (false, false));
+        }
     }
 }

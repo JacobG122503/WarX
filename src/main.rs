@@ -288,8 +288,8 @@ impl App {
                 game.wall_radius = (game.wall_radius / 1.25).max(1.0);
             }
             KeyCode::BracketRight => {
-                game.brush_radius = (game.brush_radius * 1.25).min(60.0);
-                game.wall_radius = (game.wall_radius * 1.25).min(8.0);
+                game.brush_radius = (game.brush_radius * 1.25).min(sim::MAP_SIZE * 1.5);
+                game.wall_radius = (game.wall_radius * 1.25).min(sim::MAP_SIZE * 1.5);
             }
             _ => {}
         }
@@ -499,6 +499,8 @@ fn screenshot(args: &[String]) {
         "formation" => scenarios::formation_test(&mut game.world),
         "scouts" => scenarios::scout_test(&mut game.world),
         "flag" => scenarios::flag_test(&mut game.world),
+        "siege" => scenarios::siege_test(&mut game.world),
+        "guards" => scenarios::guards_test(&mut game.world),
         "bombers" => scenarios::bombers_test(&mut game.world),
         _ => game.load_demo(),
     }

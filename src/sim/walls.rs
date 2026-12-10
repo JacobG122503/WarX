@@ -139,8 +139,9 @@ impl Walls {
         let r = radius.max(CELL * 0.5);
         let (x0, y0) = Self::cell_of(center - Vec2::splat(r));
         let (x1, y1) = Self::cell_of(center + Vec2::splat(r));
-        for cy in y0..=y1 {
-            for cx in x0..=x1 {
+        let last = NAV_W as i32 - 1;
+        for cy in y0.max(0)..=y1.min(last) {
+            for cx in x0.max(0)..=x1.min(last) {
                 let c = Vec2::new((cx as f32 + 0.5) * CELL, (cy as f32 + 0.5) * CELL);
                 if c.distance_squared(center) <= r * r {
                     self.set_cell(cx, cy, t);

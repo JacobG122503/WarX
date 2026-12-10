@@ -2,8 +2,9 @@
 //!
 //! Every block has an anchor that walks the battlefield and each member steers
 //! for its own slot relative to the anchor. Blocks from one placement march as
-//! one army; a block breaks up only once it charges, is overrun or has lost
-//! most of its troops.
+//! one army; a block breaks up only once it charges, is overrun, has lost most
+//! of its troops, has to storm a gap it can't fit through, or is kept out of a
+//! fight by the blocks in front.
 
 use super::flow::{FlowFields, UNREACHABLE};
 use super::grid::TargetGrid;
@@ -25,6 +26,12 @@ const MIN_STRENGTH: f32 = 0.3;
 const MEDIC_FAN_OUT: f32 = 55.0;
 /// How close blocks of an army come to the one in front before they wait.
 const QUEUE_GAP: f32 = 2.0;
+/// Seconds a block stands behind another that is busy fighting before its
+/// troops go and join in on their own.
+const PATIENCE: f32 = 2.5;
+/// With enemies less than this far beyond weapon range, a block storms a gap
+/// too narrow for it instead of threading through and forming up again.
+const STORM: f32 = 45.0;
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Squad {
@@ -50,10 +57,14 @@ pub struct Squad {
     /// field that leads to them.
     pub known: u8,
     pub way: Option<usize>,
+    /// Any of its troops firing or fighting.
+    pub engaged: bool,
     /// Halted to fire (or to hold cover).
     pub halted: bool,
     /// A block behind is waiting for this one to make room.
     pub pressed: bool,
+    /// Seconds spent behind a block that is fighting.
+    pub stalled: f32,
     pub broken: bool,
 }
 
@@ -180,9 +191,12 @@ pub fn update(squads: &mut Vec<Squad>, f: &Field) {
             q.broken = t.count == 0
                 || n < q.full as f32 * MIN_STRENGTH
                 || t.contact as f32 >= (n * limit).max(1.0)
+                || q.stalled > PATIENCE
+                || (!q.halted && (q.fd as f32) < s.range + STORM && q.way.is_some_and(|w| narrow_ahead(q, w, f)))
                 || (q.kind == Kind::Medic
                     && (t.healing as f32 > n * 0.2 || (q.way.is_some() && (q.fd as f32) < MEDIC_FAN_OUT)));
         }
+        q.engaged = t.engaged > 0;
         let engaged = t.engaged as f32;
         let firing = if q.halted { engaged > n * 0.25 } else { engaged >= n * 0.5 };
         // With more of the army waiting behind, close in so they can fire too.
@@ -228,6 +242,23 @@ pub fn update(squads: &mut Vec<Squad>, f: &Field) {
     for w in waiting {
         squads[w as usize].pressed = true;
     }
+}
+
+/// Does the way to the enemy soon lead through a gap narrower than the block?
+fn narrow_ahead(q: &Squad, way: usize, f: &Field) -> bool {
+    let mut p = q.pos;
+    let steps = ((q.half.max_element() + 8.0) / 2.0) as i32;
+    for _ in 0..steps {
+        let Some(dir) = f.flow.dir(way, p, f.walls) else { return false };
+        p += dir * 2.0;
+        let side = Vec2::new(-dir.y, dir.x);
+        let half = side.abs().dot(q.half);
+        let open = |s: Vec2| (1..=(half * 2.0) as i32).take_while(|k| !blocks_move(f.walls.at(p + s * *k as f32))).count() as f32;
+        if open(side) + open(-side) < half * 1.6 {
+            return true;
+        }
+    }
+    false
 }
 
 /// One block's step. Also returns the block it is waiting behind, if any.
@@ -282,6 +313,13 @@ fn march(i: usize, q: &Squad, t: &Tally, g: &Group, squads: &[Squad], near: &Nea
             }
         }
     }
+
+    // Kept out of a fight, rather than just waiting its turn to march.
+    let busy = waiting != NONE && {
+        let o = &squads[waiting as usize];
+        o.halted || o.engaged
+    };
+    n.stalled = if busy && t.engaged == 0 { q.stalled + f.dt } else { (q.stalled - f.dt).max(0.0) };
 
     // Wheel and stop smoothly.
     let rate = if want == Vec2::ZERO { 5.0 } else { 2.5 };

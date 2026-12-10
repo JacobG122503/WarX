@@ -7,22 +7,25 @@
 //!   nav_w² tile bytes,
 //!   squad_count u32,
 //!   squad_count × { group u32, pos f32×2, facing f32×2, station f32×2,
-//!                   half f32×2, spacing f32, kind u8, team u8 }
+//!                   half f32×2, spacing f32, kind u8, team u8 },
+//!   barracks_count u32,
+//!   barracks_count × { unit u32, rate f32, limit u32 (u32::MAX: none) }
 //! Older files still load: version 1 units end after `kind`, version 2 units
-//! after `garrison`, and neither has squads.
+//! after `garrison`, neither has squads, and version 3 ends after those.
 
-use crate::sim::world::EMPTY_GARRISON;
+use crate::sim::world::{Unit, EMPTY_GARRISON};
 use crate::sim::squads::Squad;
 use crate::sim::{Kind, Tile, World, MAX_TEAMS, NAV_W, NONE};
 use glam::Vec2;
+use std::collections::HashMap;
 use std::fs;
 use std::io;
 use std::path::PathBuf;
 
 const MAGIC: &[u8; 4] = b"WARX";
-const VERSION: u32 = 3;
+const VERSION: u32 = 4;
 /// Bytes per unit, by version.
-const UNIT_SIZE: [usize; 3] = [18, 19, 32];
+const UNIT_SIZE: [usize; 4] = [18, 19, 32, 32];
 const SQUAD_SIZE: usize = 42;
 const EXT: &str = "warx";
 
@@ -78,7 +81,7 @@ pub fn exists(name: &str) -> bool {
 }
 
 pub fn save(name: &str, world: &World) -> io::Result<()> {
-    let mut buf = Vec::with_capacity(16 + world.units.len() * UNIT_SIZE[2] + NAV_W * NAV_W);
+    let mut buf = Vec::with_capacity(16 + world.units.len() * UNIT_SIZE[3] + NAV_W * NAV_W);
     buf.extend_from_slice(MAGIC);
     buf.extend_from_slice(&VERSION.to_le_bytes());
     buf.extend_from_slice(&(NAV_W as u32).to_le_bytes());
@@ -106,6 +109,13 @@ pub fn save(name: &str, world: &World) -> io::Result<()> {
         buf.extend_from_slice(&q.spacing.to_le_bytes());
         buf.push(q.kind as u8);
         buf.push(q.team);
+    }
+    let barracks: Vec<(usize, &Unit)> = world.units.iter().enumerate().filter(|(_, u)| u.kind == Kind::Barracks).collect();
+    buf.extend_from_slice(&(barracks.len() as u32).to_le_bytes());
+    for (i, u) in barracks {
+        buf.extend_from_slice(&(i as u32).to_le_bytes());
+        buf.extend_from_slice(&u.rate.to_le_bytes());
+        buf.extend_from_slice(&u.cap.to_le_bytes());
     }
     fs::create_dir_all(dir())?;
     // Write to a temp file then rename, so a crash never leaves half a preset.
@@ -176,6 +186,14 @@ pub fn load(name: &str, world: &mut World) -> io::Result<usize> {
             });
         }
     }
+    let mut barracks = HashMap::new();
+    if version >= 4 {
+        for _ in 0..u32_of(take(4)?) {
+            let b = take(12)?;
+            let rate = f32_of(&b[4..8]);
+            barracks.insert(u32_of(&b[0..4]) as usize, (if rate >= 0.0 { rate } else { 1.0 }, u32_of(&b[8..12])));
+        }
+    }
 
     world.clear_all();
     for (i, t) in tiles.iter().enumerate() {
@@ -185,11 +203,14 @@ pub fn load(name: &str, world: &mut World) -> io::Result<usize> {
     }
     let mut placed = 0;
     world.squads = squads;
-    for (pos, dir, team, kind, garrison, orders, squad, slot) in units {
+    for (i, (pos, dir, team, kind, garrison, orders, squad, slot)) in units.into_iter().enumerate() {
         if world.spawn(kind, team, pos, dir) {
             let u = world.units.last_mut().unwrap();
             u.omni = orders & 1 != 0 && kind != Kind::Scout;
             u.defend = orders & 2 != 0;
+            if let Some(&(rate, cap)) = barracks.get(&i) {
+                (u.rate, u.cap) = (rate, cap);
+            }
             if let Some(q) = world.squads.get_mut(squad as usize) {
                 u.squad = squad;
                 u.slot = slot;
@@ -227,6 +248,8 @@ mod tests {
             assert!(w.spawn(*k, (i % 8) as u8, Vec2::new(100.0 + i as f32 * 3.0, 200.0), Vec2::X));
         }
         w.units.iter_mut().find(|u| u.kind == Kind::Barracks).unwrap().garrison = Kind::Swordsman as u8;
+        let b = w.units.iter_mut().find(|u| u.kind == Kind::Barracks).unwrap();
+        (b.rate, b.cap) = (2.5, 40);
         w.units[2].omni = false;
         w.units[3].defend = true;
         let pv = crate::scenarios::FormationPreview {
@@ -251,6 +274,7 @@ mod tests {
         }
         for (a, b) in w.units.iter().zip(&w2.units) {
             assert_eq!((a.omni, a.defend, a.squad, a.slot), (b.omni, b.defend, b.squad, b.slot));
+            assert_eq!((a.rate, a.cap), (b.rate, b.cap));
         }
         assert!(!w.squads.is_empty());
         assert_eq!(format!("{:?}", w.squads), format!("{:?}", w2.squads));

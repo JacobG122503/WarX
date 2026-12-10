@@ -35,7 +35,7 @@ The first build takes a minute or two. After that it's fast.
 | R | Reset the battle to the moment you pressed Start |
 | F | Fit the whole map in view |
 | Tab | Next team color |
-| H / J | Hide or show the tools menu / armies bar |
+| H / J | Hide or show the tools menu / armies bar (also the arrow tabs on their edges) |
 | M | Mute / unmute |
 
 The game opens zoomed in close enough to see individual soldiers. Press F to see the whole map.
@@ -46,7 +46,8 @@ four placement modes:
 - **Formation**: drag a rectangle and it fills with separate square blocks of troops, like a marching
   army. The Block slider sets how many troops are on each side of a block. The blocks march in step,
   reform after going around walls and fire in their ranks. A block only breaks up when it charges,
-  is overrun or has lost 70% of its troops.
+  is overrun, has lost 70% of its troops, has to storm a gap it can't fit through, or has been stuck
+  behind a block that's fighting for a few seconds.
 - **Brush**: paint troops on as you drag.
 - **Single**: one troop per click.
 
@@ -62,8 +63,8 @@ wedges.
 Troops placed with **Intel** checked (the default) know where every enemy is and go after them.
 
 Troops placed without it stay where they are until they see an enemy or are told about one. Scouts
-always start without intel and go looking. When one spots an enemy army, an exclamation mark appears
-over its head and it runs back to tell its own troops. Everyone within 12 m hears it, and troops who
+always start without intel and go looking. When one spots an enemy army, an exclamation mark in
+its team's color appears over its head and it runs back to tell its own troops. Everyone within 12 m hears it, and troops who
 know pass it on to others within 7 m, so the news spreads through a big army in seconds. They then
 attack the team that was found, and only that team. If the scout dies on the way back, the news is lost.
 Seeing an enemy scout doesn't reveal where its army is.
@@ -105,14 +106,16 @@ Presets are stored in `~/Library/Application Support/WarX/presets/`.
 - **MG Nest**: fixed, fortified machine gun that fires long bursts.
 - **Mortar Nest**: fixed. Lobs shells over walls at long range, but can't hit anything closer than 28 m.
 - **Barracks** (B): click to build an empty barracks. Then pick any troop and drop it inside, in any
-  placement mode. The barracks takes that troop's type and team, and turns out one of them every
-  second of the battle until it is destroyed (4000 HP). Dropping a different troop in switches what it
+  placement mode. The barracks takes that troop's type and team, and turns them out until
+  it is destroyed (4000 HP). **Rate** is how many a second (1 by default); **Limit** is how many of its
+  own can be alive at once (unlimited by default), and it replaces losses. Both take any number. Placing a barracks on one
+  that's already there changes its rate and limit. Dropping a different troop in switches what it
   makes. An empty barracks makes nothing. Engineers repair barracks.
 - **Flag** (L): bringing a flag down (2500 HP) doesn't destroy it: it goes back up at full health in the
   attackers' color. Troops placed with **Defend** checked defend the nearest flag of their color. Ones
-  placed within 30 m of it hold their places; others go to it and spread out around it, and formations
-  keep their shape. Defenders go after enemies who come within 45 m of the flag or attack it, then
-  return. If it's captured they go to the next nearest, or fight like everyone else until their color
+  placed within 45 m of it hold their places; others go to it and scatter around it, farther out the
+  more of them there are, and formations keep their shape. Defenders go after enemies who come within
+  45 m of the flag or 20 m of their own spot, or who attack the flag, then return. If it's captured they go to the next nearest, or fight like everyone else until their color
   has a flag again. Barracks recruits defend if the troop dropped in had Defend checked. A team is still
   in the battle while it holds a flag.
 

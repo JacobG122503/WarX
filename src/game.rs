@@ -64,6 +64,10 @@ pub struct Game {
     pub intel: bool,
     /// Troops placed defend the nearest flag of their color.
     pub defend: bool,
+    /// Barracks placed turn out this many troops a second, and stop while this
+    /// many of them are alive (NONE: never).
+    pub barracks_rate: f32,
+    pub barracks_cap: u32,
     /// Troops along each side of a Formation-mode block.
     pub block: u32,
     pub brush_radius: f32,
@@ -136,6 +140,8 @@ impl Game {
             spacing: 1.3,
             intel: true,
             defend: false,
+            barracks_rate: 1.0,
+            barracks_cap: crate::sim::NONE,
             block: 8,
             brush_radius: 8.0,
             brush_rate: 30,
@@ -472,6 +478,8 @@ impl Game {
         }
         self.world.place_intel = self.intel;
         self.world.place_defend = self.defend;
+        self.world.place_rate = self.barracks_rate;
+        self.world.place_cap = self.barracks_cap;
         match self.tool {
             Tool::Troop(kind) if kind.is_building() || self.place_mode == PlaceMode::Single => {
                 let f = self.default_facing(p);
@@ -635,7 +643,7 @@ impl Game {
                 Tool::Troop(kind) if !kind.is_building() && self.place_mode == PlaceMode::Brush => {
                     let f = self.default_facing(p);
                     let r = self.brush_radius;
-                    for _ in 0..self.brush_rate {
+                    for _ in 0..self.brush_rate.min(crate::sim::MAX_UNITS as u32) {
                         let a = self.rng.f32() * std::f32::consts::TAU;
                         let rr = r * self.rng.f32().sqrt();
                         let q = p + Vec2::from_angle(a) * rr;
