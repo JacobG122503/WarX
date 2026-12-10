@@ -626,6 +626,18 @@ impl World {
                     self.sounds.push(SoundEvent { pos: u.pos, kind: SoundKind::Explosion });
                 }
                 self.blast(u.pos, s.splash, s.damage, u.team, s.pierce, direct, Hit::Vest);
+                for k in 0..5 {
+                    let (off, size) = if k == 0 { (0.0, 3.0) } else { (rr(&mut self.rng, 1.2, 3.2), rr(&mut self.rng, 1.0, 2.0)) };
+                    let dir = Vec2::from_angle(self.rng.f32() * std::f32::consts::TAU);
+                    self.fx.decal(Decal {
+                        pos: u.pos + dir * off,
+                        size,
+                        rot: self.rng.f32() * 6.28,
+                        color: blood(u.team, 0.40, 0.8),
+                        kind: 0,
+                        seed: self.rng.f32(),
+                    });
+                }
             }
             if !any {
                 break;
@@ -1129,7 +1141,7 @@ impl World {
         if mass {
             // Infinite mass punch: struck at near light speed, armor is irrelevant.
             self.damage_unit(t, IMP_DMG, su.team, dir, Hit::Speedster);
-            self.blast_fx(tu.pos, 2.5, 10);
+            self.blast_fx(tu.pos, 2.5, false);
             if self.sounds.len() < MAX_SOUND_EVENTS {
                 self.sounds.push(SoundEvent { pos: tu.pos, kind: SoundKind::Explosion });
             }
@@ -1497,10 +1509,12 @@ impl World {
                 }
             }
         }
-        self.blast_fx(at, radius, if hit == Hit::Vest { 2 } else { 10 });
+        self.blast_fx(at, radius, hit == Hit::Vest);
     }
 
-    fn blast_fx(&mut self, at: Vec2, radius: f32, smoke: usize) {
+    /// `clean`: hardly any smoke and no soot, so a wave of bombers leaves its
+    /// blood on the ground to see rather than a black field.
+    fn blast_fx(&mut self, at: Vec2, radius: f32, clean: bool) {
         self.fx.spawn(Particle {
             pos: at,
             vel: Vec2::ZERO,
@@ -1538,7 +1552,7 @@ impl World {
                 kind: PKind::Spark,
             });
         }
-        for _ in 0..smoke {
+        for _ in 0..if clean { 2 } else { 10 } {
             let a = self.rng.f32() * std::f32::consts::TAU;
             let sp = rr(&mut self.rng, 0.5, 3.5);
             let life = rr(&mut self.rng, 1.6, 3.0);
@@ -1553,6 +1567,9 @@ impl World {
                 color: [0.30, 0.28, 0.26, 0.55],
                 kind: PKind::Smoke,
             });
+        }
+        if clean {
+            return;
         }
         self.fx.decal(Decal {
             pos: at,
@@ -1575,7 +1592,7 @@ impl World {
             }
             self.losses[u.team as usize] += 1;
             if u.kind == Kind::Barracks {
-                self.blast_fx(u.pos, 5.0, 10);
+                self.blast_fx(u.pos, 5.0, false);
                 if self.sounds.len() < MAX_SOUND_EVENTS {
                     self.sounds.push(SoundEvent { pos: u.pos, kind: SoundKind::Explosion });
                 }
@@ -1593,7 +1610,7 @@ impl World {
                 continue;
             }
             if u.kind == Kind::Tank {
-                self.blast_fx(u.pos, 3.5, 10);
+                self.blast_fx(u.pos, 3.5, false);
                 if self.sounds.len() < MAX_SOUND_EVENTS {
                     self.sounds.push(SoundEvent { pos: u.pos, kind: SoundKind::Explosion });
                 }
@@ -2611,6 +2628,7 @@ mod tests {
         assert_eq!(w.kills[0] as usize, 10 - left);
         assert_eq!((w.losses[0], w.losses[1] as usize, w.kills[1]), (1, 10 - left, 0));
         assert!(w.units.iter().any(|u| u.kind == Kind::Medic), "own side is spared");
+        assert!(w.fx.new_decals.iter().all(|d| d.kind != 2), "bombers leave blood, not soot");
     }
 
     #[test]

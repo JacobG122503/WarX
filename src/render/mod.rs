@@ -134,6 +134,8 @@ pub struct Renderer {
     fx_alpha_pipe: wgpu::RenderPipeline,
     fx_add_pipe: wgpu::RenderPipeline,
     decal_pipe: wgpu::RenderPipeline,
+    /// For soot: slides in under existing blood instead of covering it.
+    decal_under_pipe: wgpu::RenderPipeline,
     down_pipe: wgpu::RenderPipeline,
     up_pipe: wgpu::RenderPipeline,
     composite_pipe: wgpu::RenderPipeline,
@@ -168,6 +170,16 @@ fn shader(device: &wgpu::Device, label: &str, src: &str, with_common: bool) -> w
         source: wgpu::ShaderSource::Wgsl(code.into()),
     })
 }
+
+/// Paint underneath what is already there (premultiplied destination-over).
+const UNDER: wgpu::BlendState = {
+    let c = wgpu::BlendComponent {
+        src_factor: wgpu::BlendFactor::OneMinusDstAlpha,
+        dst_factor: wgpu::BlendFactor::One,
+        operation: wgpu::BlendOperation::Add,
+    };
+    wgpu::BlendState { color: c, alpha: c }
+};
 
 const ADDITIVE: wgpu::BlendState = wgpu::BlendState {
     color: wgpu::BlendComponent {
@@ -384,7 +396,11 @@ impl Renderer {
             pipeline(device, "fx_add", &scene_layout, &fx_mod, "vs_fx", "fs_fx", &[fx_vb], HDR_FORMAT, Some(ADDITIVE));
         let decal_pipe = pipeline(
             device, "decal", &scene_layout, &decal_mod, "vs_decal", "fs_decal",
-            &[decal_vb], DECAL_FORMAT, premul,
+            &[decal_vb.clone()], DECAL_FORMAT, premul,
+        );
+        let decal_under_pipe = pipeline(
+            device, "decal_under", &scene_layout, &decal_mod, "vs_decal", "fs_decal",
+            &[decal_vb], DECAL_FORMAT, Some(UNDER),
         );
 
         let post_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -428,6 +444,7 @@ impl Renderer {
             fx_alpha_pipe,
             fx_add_pipe,
             decal_pipe,
+            decal_under_pipe,
             down_pipe,
             up_pipe,
             composite_pipe,
@@ -658,7 +675,11 @@ impl Renderer {
         }
         if !new_decals.is_empty() {
             self.decal_scratch.clear();
-            self.decal_scratch.extend(new_decals.iter().map(|d| DecalInstance {
+            // Soot (kind 2) first, then blood and bodies.
+            let soot = new_decals.iter().filter(|d| d.kind == 2);
+            let n_soot = soot.clone().count() as u32;
+            let rest = new_decals.iter().filter(|d| d.kind != 2);
+            self.decal_scratch.extend(soot.chain(rest).map(|d| DecalInstance {
                 pos: d.pos.to_array(),
                 size: d.size,
                 rot: d.rot,
@@ -678,10 +699,12 @@ impl Renderer {
                 timestamp_writes: None,
                 occlusion_query_set: None,
             });
-            pass.set_pipeline(&self.decal_pipe);
             pass.set_bind_group(0, &self.globals_bg, &[]);
             pass.set_vertex_buffer(0, self.decal_buf.buf.slice(..));
-            pass.draw(0..6, 0..self.decal_scratch.len() as u32);
+            pass.set_pipeline(&self.decal_under_pipe);
+            pass.draw(0..6, 0..n_soot);
+            pass.set_pipeline(&self.decal_pipe);
+            pass.draw(0..6, n_soot..self.decal_scratch.len() as u32);
         }
 
         // ---- unit instances
