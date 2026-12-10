@@ -19,7 +19,7 @@ The first build takes a minute or two. After that it's fast.
 | Two-finger trackpad swipe, right / middle drag, WASD, arrows | Move the map |
 | Pinch / mouse wheel / + − | Zoom (toward the cursor) |
 | Pick a troop or defense, then drag | Place it. The tool is put away afterwards |
-| Hold Shift while placing | Keep the tool selected to place more |
+| Hold Shift while placing | Keep the tool selected to place more. Letting go puts it away |
 | Esc, or click the selected card again | Put the tool away |
 | 1–7 | Infantry, Sniper, Swordsman, Heavy, Medic, Rocket Soldier, Engineer |
 | 8 / 9 / 0 | Tank, MG Nest, Mortar Nest |

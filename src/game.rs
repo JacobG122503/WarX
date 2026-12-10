@@ -94,7 +94,10 @@ pub struct Game {
     fps_frames: u32,
     fps_time: f32,
     /// Shift held: keep the tool selected after placing.
-    pub keep_tool: bool,
+    keep_tool: bool,
+    /// Something was placed with the current tool while Shift was held, so
+    /// letting go of Shift puts the tool away.
+    placed_kept: bool,
     /// Panning with the left button (no tool selected).
     left_panning: bool,
     /// Where (screen px) the current left press began: a press that barely
@@ -154,6 +157,7 @@ impl Game {
             fps_frames: 0,
             fps_time: 0.0,
             keep_tool: false,
+            placed_kept: false,
             left_panning: false,
             press_px: Vec2::ZERO,
             preset_name: String::new(),
@@ -189,14 +193,28 @@ impl Game {
     /// Pick a tool; picking the one already selected puts it away.
     pub fn select(&mut self, tool: Tool) {
         self.tool = if self.tool == tool { Tool::None } else { tool };
+        self.placed_kept = false;
         self.finish_edit();
         self.drag = None;
     }
 
     /// After a placement: back to "nothing selected" unless Shift is held.
     fn placed(&mut self) {
-        if !self.keep_tool {
+        if self.keep_tool {
+            self.placed_kept = true;
+        } else {
             self.tool = Tool::None;
+            self.placed_kept = false;
+        }
+    }
+
+    /// Shift pressed or released. Releasing it after placing something puts
+    /// the tool away; mid-drag, that waits for the drag to finish.
+    pub fn set_keep_tool(&mut self, held: bool) {
+        self.keep_tool = held;
+        if !held && self.placed_kept && self.drag.is_none() {
+            self.tool = Tool::None;
+            self.placed_kept = false;
         }
     }
 
@@ -717,6 +735,39 @@ mod tests {
         let mut g = game(Tool::Troop(Kind::Infantry), PlaceMode::Single);
         drag(&mut g, A, A);
         assert_eq!(g.world.units.len(), 1);
+    }
+
+    #[test]
+    fn releasing_shift_after_placing_puts_the_tool_away() {
+        let tool = Tool::Troop(Kind::Infantry);
+        let mut g = game(tool, PlaceMode::Single);
+        g.set_keep_tool(true);
+        for k in 0..3 {
+            drag(&mut g, A + k as f32 * 3.0, A + k as f32 * 3.0);
+            assert!(g.tool == tool, "kept while Shift is held");
+        }
+        g.set_keep_tool(false);
+        assert!(g.tool == Tool::None, "put away on release");
+        assert_eq!(g.world.units.len(), 3);
+
+        // Nothing placed yet: tapping Shift doesn't drop the tool.
+        g.select(tool);
+        g.set_keep_tool(true);
+        g.set_keep_tool(false);
+        assert!(g.tool == tool);
+
+        // Let go of Shift in the middle of a drag: the drag still places.
+        g.place_mode = PlaceMode::Box;
+        g.set_keep_tool(true);
+        drag(&mut g, A, B);
+        let n = g.world.units.len();
+        g.mouse_moved(g.cam.world_to_screen(A));
+        g.left_pressed();
+        g.mouse_moved(g.cam.world_to_screen(B));
+        g.set_keep_tool(false);
+        assert!(g.tool == tool, "not mid-drag");
+        g.left_released();
+        assert!(g.world.units.len() > n && g.tool == Tool::None);
     }
 
     #[test]

@@ -361,7 +361,7 @@ impl ApplicationHandler for App {
             WindowEvent::ModifiersChanged(m) => {
                 self.mods = m.state();
                 if let Some(g) = &mut self.game {
-                    g.keep_tool = m.state().shift_key();
+                    g.set_keep_tool(m.state().shift_key());
                 }
             }
             WindowEvent::KeyboardInput { event, .. } => {
