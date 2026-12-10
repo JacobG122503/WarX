@@ -1,6 +1,7 @@
 //! wgpu renderer: HDR scene (terrain, defenses, decals, troops, effects),
 //! bloom, and tonemapped composite onto the output target.
 
+mod ground;
 mod lightning;
 
 use crate::camera::Camera;
@@ -130,6 +131,8 @@ impl GrowBuffer {
 
 struct Targets {
     size: (u32, u32),
+    ground_view: wgpu::TextureView,
+    ground_bg: wgpu::BindGroup,
     hdr_view: wgpu::TextureView,
     bloom_views: Vec<wgpu::TextureView>,
     bloom_sizes: Vec<(u32, u32)>,
@@ -143,8 +146,12 @@ pub struct Renderer {
     pub format: wgpu::TextureFormat,
     globals_buf: wgpu::Buffer,
     globals_bg: wgpu::BindGroup,
-    ground_bg: wgpu::BindGroup,
+    /// What drawing the ground cache reads: everything but the cache itself.
+    terrain_bg: wgpu::BindGroup,
+    terrain_pipe: wgpu::RenderPipeline,
+    ground_bgl: wgpu::BindGroupLayout,
     ground_pipe: wgpu::RenderPipeline,
+    ground: ground::Cache,
     shadow_pipe: wgpu::RenderPipeline,
     unit_pipe: wgpu::RenderPipeline,
     fx_alpha_pipe: wgpu::RenderPipeline,
@@ -161,6 +168,7 @@ pub struct Renderer {
     decal_view: wgpu::TextureView,
     decals_need_clear: bool,
     wall_tex: wgpu::Texture,
+    wall_view: wgpu::TextureView,
     wall_version: u64,
     wall_hp_version: u64,
     wall_hp_time: f32,
@@ -175,6 +183,8 @@ pub struct Renderer {
     fx_scratch: Vec<FxInstance>,
     decal_scratch: Vec<DecalInstance>,
     pub bloom_intensity: f32,
+    /// Parts of the picture to leave out, for `--bench-draw` (bit each).
+    pub skip: u32,
 }
 
 fn shader(device: &wgpu::Device, label: &str, src: &str, with_common: bool) -> wgpu::ShaderModule {
@@ -349,11 +359,15 @@ impl Renderer {
 
         let ground_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("ground_bgl"),
+            entries: &[tex_entry(0, true), sampler_entry(1), tex_entry(2, false), tex_entry(3, false)],
+        });
+        let terrain_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("terrain_bgl"),
             entries: &[tex_entry(0, true), sampler_entry(1), tex_entry(2, false)],
         });
-        let ground_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("ground_bg"),
-            layout: &ground_bgl,
+        let terrain_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("terrain_bg"),
+            layout: &terrain_bgl,
             entries: &[
                 wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&decal_view) },
                 wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&sampler) },
@@ -369,6 +383,11 @@ impl Renderer {
         let ground_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("ground_layout"),
             bind_group_layouts: &[&globals_bgl, &ground_bgl],
+            push_constant_ranges: &[],
+        });
+        let terrain_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("terrain_layout"),
+            bind_group_layouts: &[&globals_bgl, &terrain_bgl],
             push_constant_ranges: &[],
         });
 
@@ -398,8 +417,10 @@ impl Renderer {
 
         let ground_pipe =
             pipeline(device, "ground", &ground_layout, &ground_mod, "vs_full", "fs_ground", &[], HDR_FORMAT, None);
+        let terrain_pipe =
+            pipeline(device, "terrain", &terrain_layout, &ground_mod, "vs_terrain", "fs_terrain", &[], HDR_FORMAT, None);
         let shadow_pipe = pipeline(
-            device, "unit_shadow", &scene_layout, &unit_mod, "vs_unit", "fs_shadow",
+            device, "unit_shadow", &scene_layout, &unit_mod, "vs_shadow", "fs_shadow",
             &[unit_vb.clone()], HDR_FORMAT, premul,
         );
         let unit_pipe = pipeline(
@@ -451,12 +472,15 @@ impl Renderer {
             pipeline(device, "composite", &comp_layout, &comp_mod, "vs_full", "fs_composite", &[], format, None);
 
         let vb = wgpu::BufferUsages::VERTEX;
-        let mut r = Self {
+        let r = Self {
             format,
             globals_buf,
             globals_bg,
-            ground_bg,
+            terrain_bg,
+            terrain_pipe,
+            ground_bgl,
             ground_pipe,
+            ground: ground::Cache::default(),
             shadow_pipe,
             unit_pipe,
             fx_alpha_pipe,
@@ -472,6 +496,7 @@ impl Renderer {
             decal_view,
             decals_need_clear: true,
             wall_tex,
+            wall_view,
             wall_version: 0,
             wall_hp_version: 0,
             wall_hp_time: 0.0,
@@ -485,27 +510,61 @@ impl Renderer {
             fx_scratch: Vec::new(),
             decal_scratch: Vec::new(),
             bloom_intensity: 0.7,
+            skip: 0,
         };
-        r.upload_walls_raw(queue);
+        r.upload_walls(queue, &ground::Cells { min: (0, 0), max: (NAV_W, NAV_W) });
         r
     }
 
-    fn upload_walls_raw(&mut self, queue: &wgpu::Queue) {
+    fn upload_walls(&self, queue: &wgpu::Queue, area: &ground::Cells) {
+        let (x, y) = area.min;
         queue.write_texture(
             wgpu::TexelCopyTextureInfo {
                 texture: &self.wall_tex,
                 mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
+                origin: wgpu::Origin3d { x: x as u32, y: y as u32, z: 0 },
                 aspect: wgpu::TextureAspect::All,
             },
             &self.wall_staging,
             wgpu::TexelCopyBufferLayout {
-                offset: 0,
+                offset: ((y * NAV_W + x) * 4) as u64,
                 bytes_per_row: Some(NAV_W as u32 * 4),
                 rows_per_image: Some(NAV_W as u32),
             },
-            wgpu::Extent3d { width: NAV_W as u32, height: NAV_W as u32, depth_or_array_layers: 1 },
+            wgpu::Extent3d {
+                width: (area.max.0 - x) as u32,
+                height: (area.max.1 - y) as u32,
+                depth_or_array_layers: 1,
+            },
         );
+    }
+
+    /// Bring the ground cache up to date: draws only what came into view or
+    /// changed since the last frame.
+    fn draw_terrain(&mut self, encoder: &mut wgpu::CommandEncoder) {
+        let t = self.targets.as_ref().unwrap();
+        let parts = self.ground.take_stale();
+        if parts.is_empty() {
+            return;
+        }
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("terrain"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &t.ground_view,
+                resolve_target: None,
+                ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+        });
+        pass.set_pipeline(&self.terrain_pipe);
+        pass.set_bind_group(0, &self.globals_bg, &[]);
+        pass.set_bind_group(1, &self.terrain_bg, &[]);
+        for p in parts {
+            pass.set_scissor_rect(p.x, p.y, p.w, p.h);
+            pass.draw(0..3, p.wrap..p.wrap + 1);
+        }
     }
 
     fn ensure_targets(&mut self, device: &wgpu::Device, size: (u32, u32)) {
@@ -526,6 +585,29 @@ impl Renderer {
             view_formats: &[],
         });
         let hdr_view = hdr.create_view(&Default::default());
+
+        let ground = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("ground_cache"),
+            size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: HDR_FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let ground_view = ground.create_view(&Default::default());
+        let ground_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("ground_bg"),
+            layout: &self.ground_bgl,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&self.decal_view) },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&self.sampler) },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&self.wall_view) },
+                wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&ground_view) },
+            ],
+        });
+        self.ground.forget();
 
         let bw = (w / 2).max(1);
         let bh = (h / 2).max(1);
@@ -613,6 +695,8 @@ impl Renderer {
 
         self.targets = Some(Targets {
             size,
+            ground_view,
+            ground_bg,
             hdr_view,
             bloom_views,
             bloom_sizes,
@@ -644,6 +728,10 @@ impl Renderer {
         grid_alpha: f32,
     ) {
         self.ensure_targets(device, size);
+        // Whole pixels, so that the ground can be reused as the camera moves.
+        let at = (cam.center.as_dvec2() * cam.zoom as f64).round();
+        let cam = &Camera { center: (at / cam.zoom as f64).as_vec2(), ..cam.clone() };
+        let corner = self.ground.look(at.as_i64vec2(), cam.zoom, grid_alpha, size);
 
         // ---- globals
         let mut team = [[0.0f32; 4]; 8];
@@ -657,7 +745,7 @@ impl Renderer {
             viewport: [size.0 as f32, size.1 as f32],
             map_size: MAP_SIZE,
             cell: CELL,
-            params: [grid_alpha, NAV_W as f32, 0.0, 0.0],
+            params: [grid_alpha, NAV_W as f32, corner.0 as f32, corner.1 as f32],
             team,
         };
         queue.write_buffer(&self.globals_buf, 0, bytemuck::bytes_of(&globals));
@@ -670,12 +758,13 @@ impl Renderer {
             self.wall_version = world.walls.version;
             self.wall_hp_version = world.walls.hp_version;
             self.wall_hp_time = time;
-            for i in 0..NAV_W * NAV_W {
-                self.wall_staging[i * 4] = world.walls.tile[i];
-                self.wall_staging[i * 4 + 1] = (world.walls.hp_frac(i) * 255.0) as u8;
+            let changed = ground::wall_changes(&mut self.wall_staging, &world.walls);
+            for area in &changed {
+                self.upload_walls(queue, area);
+                self.ground.walls_changed(area, cam);
             }
-            self.upload_walls_raw(queue);
         }
+        self.draw_terrain(encoder);
 
         // ---- decals
         if self.decals_need_clear {
@@ -882,17 +971,24 @@ impl Renderer {
                 occlusion_query_set: None,
             });
             pass.set_bind_group(0, &self.globals_bg, &[]);
-            pass.set_pipeline(&self.ground_pipe);
-            pass.set_bind_group(1, &self.ground_bg, &[]);
-            pass.draw(0..3, 0..1);
+            let draws = |part: u32| self.skip & (1 << part) == 0;
+            if draws(1) {
+                pass.set_pipeline(&self.ground_pipe);
+                pass.set_bind_group(1, &t.ground_bg, &[]);
+                pass.draw(0..3, 0..1);
+            }
             if n_units > 0 {
                 pass.set_vertex_buffer(0, self.unit_buf.buf.slice(..));
-                pass.set_pipeline(&self.shadow_pipe);
-                pass.draw(0..6, 0..n_units);
-                pass.set_pipeline(&self.unit_pipe);
-                pass.draw(0..6, 0..n_units);
+                if draws(2) {
+                    pass.set_pipeline(&self.shadow_pipe);
+                    pass.draw(0..6, 0..n_units);
+                }
+                if draws(3) {
+                    pass.set_pipeline(&self.unit_pipe);
+                    pass.draw(0..6, 0..n_units);
+                }
             }
-            if n_fx > 0 {
+            if n_fx > 0 && draws(4) {
                 pass.set_vertex_buffer(0, self.fx_buf.buf.slice(..));
                 if n_alpha > 0 {
                     pass.set_pipeline(&self.fx_alpha_pipe);
@@ -906,7 +1002,8 @@ impl Renderer {
         }
 
         // ---- bloom
-        for (l, bg) in t.down_bgs.iter().enumerate() {
+        let levels = if self.skip & (1 << 5) == 0 { t.bloom_views.len() } else { 0 };
+        for (l, bg) in t.down_bgs.iter().enumerate().take(levels) {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("bloom_down"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -922,7 +1019,7 @@ impl Renderer {
             pass.set_bind_group(0, bg, &[]);
             pass.draw(0..3, 0..1);
         }
-        for l in (1..t.bloom_views.len()).rev() {
+        for l in (1..levels).rev() {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("bloom_up"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {

@@ -1,8 +1,13 @@
-// Fullscreen terrain + persistent decals + defenses (walls, sandbags, wire).
+// Terrain and defenses (walls, sandbags, wire), and the persistent decals.
+//
+// Terrain and defenses rarely change, so `fs_terrain` draws them into a
+// screen-sized cache that wraps around: moving the camera only draws the
+// strips that came into view. `fs_ground` puts cache and decals together.
 
 @group(1) @binding(0) var decal_tex: texture_2d<f32>;
 @group(1) @binding(1) var lin_samp: sampler;
 @group(1) @binding(2) var wall_tex: texture_2d<f32>;
+@group(1) @binding(3) var cache_tex: texture_2d<f32>;
 
 struct FsOut {
     @builtin(position) pos: vec4<f32>,
@@ -14,6 +19,23 @@ fn vs_full(@builtin(vertex_index) vi: u32) -> FsOut {
     let y = f32(vi & 2u);
     var o: FsOut;
     o.pos = vec4<f32>(x * 2.0 - 1.0, y * 2.0 - 1.0, 0.0, 1.0);
+    return o;
+}
+
+struct TerrainOut {
+    @builtin(position) pos: vec4<f32>,
+    // Pixel on the screen this part of the cache stands for.
+    @location(0) screen: vec2<f32>,
+};
+
+// One instance per side of the cache's wrap-around: bit 0 across, bit 1 down.
+@vertex
+fn vs_terrain(@builtin(vertex_index) vi: u32, @builtin(instance_index) part: u32) -> TerrainOut {
+    let uv = vec2<f32>(f32((vi << 1u) & 2u), f32(vi & 2u));
+    let wrap = vec2<f32>(f32(part & 1u), f32(part >> 1u));
+    var o: TerrainOut;
+    o.pos = vec4<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, 0.0, 1.0);
+    o.screen = (uv + wrap) * g.viewport - g.params.zw;
     return o;
 }
 
@@ -29,8 +51,10 @@ fn tile_world(p: vec2<f32>) -> u32 {
     return tile_at(vec2<i32>(floor(p / g.cell)));
 }
 
-fn hash22(p: vec2<f32>) -> vec2<f32> {
-    return vec2<f32>(hash21(p), hash21(p + vec2<f32>(19.19, 7.37)));
+fn hash23(p: vec2<f32>) -> vec3<f32> {
+    var p3 = fract(vec3<f32>(p.x, p.y, p.x) * vec3<f32>(0.1031, 0.1030, 0.0973));
+    p3 = p3 + dot(p3, p3.yxz + 33.33);
+    return fract((p3.xxy + p3.yzz) * p3.zyx);
 }
 
 // Nearest scattered feature point: (distance in cell units, random id 0..1,
@@ -38,23 +62,23 @@ fn hash22(p: vec2<f32>) -> vec2<f32> {
 fn voronoi(p: vec2<f32>) -> vec4<f32> {
     let i = floor(p);
     let f = fract(p);
-    var best = 8.0;
+    var best = 64.0;
     var id = 0.0;
     var off = vec2<f32>(0.0);
     for (var y = -1; y <= 1; y = y + 1) {
         for (var x = -1; x <= 1; x = x + 1) {
             let o = vec2<f32>(f32(x), f32(y));
-            let h = hash22(i + o);
-            let dv = f - (o + 0.1 + h * 0.8);
-            let d = length(dv);
+            let h = hash23(i + o);
+            let dv = f - (o + 0.1 + h.xy * 0.8);
+            let d = dot(dv, dv);
             if (d < best) {
                 best = d;
-                id = hash21(i + o + vec2<f32>(3.1, 5.7));
+                id = h.z;
                 off = dv;
             }
         }
     }
-    return vec4<f32>(best, id, off);
+    return vec4<f32>(sqrt(best), id, off);
 }
 
 // Irregular blob around a feature: radius r wobbles with angle. `spikes`
@@ -71,8 +95,11 @@ fn terrain(p: vec2<f32>, px: f32) -> vec3<f32> {
     let n1 = vnoise(rot2(p, 0.5) * 0.011) * 0.65 + vnoise(rot2(p, 1.9) * 0.023) * 0.35;
     let n2 = vnoise(rot2(p, 1.1) * 0.043 + vec2<f32>(17.0, 3.0));
     let n3 = vnoise(rot2(p, 2.3) * 0.19 + vec2<f32>(3.0, 41.0));
-    let n4 = vnoise(rot2(p, 0.8) * 0.9 + vec2<f32>(9.0, 5.0));
     let f4 = 1.0 - smoothstep(0.25, 0.8, px * 0.9 * 4.0);
+    var n4 = 0.5;
+    if (f4 > 0.0) {
+        n4 = vnoise(rot2(p, 0.8) * 0.9 + vec2<f32>(9.0, 5.0));
+    }
 
     let grass_dark = vec3<f32>(0.072, 0.092, 0.046);
     let grass_light = vec3<f32>(0.094, 0.114, 0.056);
@@ -147,9 +174,11 @@ fn terrain(p: vec2<f32>, px: f32) -> vec3<f32> {
         }
     }
     // Dirt grain.
-    let n5 = vnoise(rot2(p, 2.9) * 3.1 + vec2<f32>(1.0, 77.0));
-    let f5 = 1.0 - smoothstep(0.25, 0.8, px * 3.1 * 4.0);
-    col = col * (1.0 + (n5 - 0.5) * 0.2 * f5 * dirt_mask);
+    let f5 = (1.0 - smoothstep(0.25, 0.8, px * 3.1 * 4.0)) * dirt_mask;
+    if (f5 > 0.0) {
+        let n5 = vnoise(rot2(p, 2.9) * 3.1 + vec2<f32>(1.0, 77.0));
+        col = col * (1.0 + (n5 - 0.5) * 0.2 * f5);
+    }
     return col;
 }
 
@@ -234,15 +263,17 @@ fn wire_overlay(p: vec2<f32>, col: vec3<f32>, px: f32) -> vec3<f32> {
     return mix(ground, metal, clamp(line * 0.85 + barb * 0.6, 0.0, 1.0));
 }
 
+// Color without decals, and how brightly decals lie on it: 0 where they can't
+// (wall tops, off the map).
 @fragment
-fn fs_ground(in: FsOut) -> @location(0) vec4<f32> {
-    let p = (in.pos.xy - g.viewport * 0.5) / g.zoom + g.center;
+fn fs_terrain(in: TerrainOut) -> @location(0) vec4<f32> {
+    let p = (in.screen - g.viewport * 0.5) / g.zoom + g.center;
     let px = 1.0 / g.zoom;
     let ms = g.map_size;
     if (p.x < 0.0 || p.y < 0.0 || p.x > ms || p.y > ms) {
         let d = max(max(-p.x, p.x - ms), max(-p.y, p.y - ms));
         let glow = exp(-d * 0.05) * 0.025;
-        return vec4<f32>(vec3<f32>(0.012, 0.014, 0.017) + vec3<f32>(glow * 0.7, glow * 0.8, glow), 1.0);
+        return vec4<f32>(vec3<f32>(0.012, 0.014, 0.017) + vec3<f32>(glow * 0.7, glow * 0.8, glow), 0.0);
     }
 
     var col = terrain(p, px);
@@ -256,10 +287,7 @@ fn fs_ground(in: FsOut) -> @location(0) vec4<f32> {
         col = mix(col, col * 1.6 + vec3<f32>(0.01), line * ga);
     }
 
-    // Persistent decals: blood, corpses, scorch.
-    let dc = textureSampleLevel(decal_tex, lin_samp, p / ms, 0.0);
-    col = col * (1.0 - dc.a) + dc.rgb;
-
+    var lit = 0.0;
     let cellp = p / g.cell;
     let ci = vec2<i32>(floor(cellp));
     let t = tile_at(ci);
@@ -289,7 +317,8 @@ fn fs_ground(in: FsOut) -> @location(0) vec4<f32> {
         if (tr == 1u || tr == 2u || tr == 4u) { ao = ao + 0.25; }
         if (tu == 1u || tu == 2u || tu == 4u) { ao = ao + 0.25; }
         if (td == 1u || td == 2u || td == 4u) { ao = ao + 0.25; }
-        col = col * (1.0 - sh * 0.5) * (1.0 - ao * 0.3);
+        lit = (1.0 - sh * 0.5) * (1.0 - ao * 0.3);
+        col = col * lit;
         if (t == 3u) {
             col = wire_overlay(p, col, px);
         }
@@ -297,5 +326,20 @@ fn fs_ground(in: FsOut) -> @location(0) vec4<f32> {
         col = wall_top(p, ci, t, fract(cellp), px);
     }
 
-    return vec4<f32>(col, 1.0);
+    return vec4<f32>(col, lit);
+}
+
+@fragment
+fn fs_ground(in: FsOut) -> @location(0) vec4<f32> {
+    let size = vec2<i32>(g.viewport);
+    var c = vec2<i32>(in.pos.xy) + vec2<i32>(g.params.zw);
+    c = select(c, c - size, c >= size);
+    let base = textureLoad(cache_tex, c, 0);
+    if (base.a <= 0.0) {
+        return vec4<f32>(base.rgb, 1.0);
+    }
+    // Persistent decals: blood, corpses, scorch.
+    let p = (in.pos.xy - g.viewport * 0.5) / g.zoom + g.center;
+    let dc = textureSampleLevel(decal_tex, lin_samp, p / g.map_size, 0.0);
+    return vec4<f32>(base.rgb * (1.0 - dc.a) + dc.rgb * base.a, 1.0);
 }

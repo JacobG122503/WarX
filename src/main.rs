@@ -503,6 +503,7 @@ fn bench(args: &[String]) {
     let mut world = sim::World::new();
     match arg_value(args, "--preset") {
         Some(name) => { presets::load(&name, &mut world).expect("load preset"); }
+        None if arg_value(args, "--scenario").as_deref() == Some("gods") => scenarios::gods_test(&mut world),
         None if arg_value(args, "--scenario").as_deref() == Some("bigsiege") => scenarios::big_siege_test(&mut world),
         None => { scenarios::stress(&mut world, per_team); }
     }
@@ -584,6 +585,7 @@ fn screenshot(args: &[String]) {
         "fort3" => scenarios::fort_test(&mut game.world, crate::sim::forts::Fort::Citadel),
         "packed" => scenarios::packed_fort_test(&mut game.world),
         "fort2" => scenarios::fort_test(&mut game.world, crate::sim::forts::Fort::Advanced),
+        "gods" => scenarios::gods_test(&mut game.world),
         "bigsiege" => scenarios::big_siege_test(&mut game.world),
         "siege" => scenarios::siege_test(&mut game.world),
         "guards" => scenarios::guards_test(&mut game.world),
@@ -669,6 +671,63 @@ fn screenshot(args: &[String]) {
     let jobs = ctx.tessellate(out.shapes, ppp);
     for (id, delta) in &textures {
         egui_renderer.update_texture(&device, &queue, *id, delta);
+    }
+
+    if let Some(frames) = arg_value(args, "--bench-draw").and_then(|v| v.parse::<usize>().ok()) {
+        let sd = egui_wgpu::ScreenDescriptor { size_in_pixels: [w, h], pixels_per_point: ppp };
+        // Each part left out in turn, then everything with the camera moving.
+        let parts = ["everything", "ground", "shadows", "units", "effects", "bloom", "interface", "panning", "zooming"];
+        let mut took = vec![Vec::new(); parts.len()];
+        for f in 0..frames {
+            renderer.skip = 0;
+            let mut warm = device.create_command_encoder(&Default::default());
+            renderer.render(&device, &queue, &mut warm, &view, (w, h), &game.world, &[], None, &game.cam, game.time, 0.0);
+            queue.submit(std::iter::once(warm.finish()));
+            device.poll(wgpu::Maintain::Wait);
+            for (k, times) in took.iter_mut().enumerate() {
+                let mut encoder = device.create_command_encoder(&Default::default());
+                renderer.skip = if k < 7 { 1 << k } else { 0 };
+                let mut cam = game.cam.clone();
+                if k == 7 {
+                    // From where the last frame was, so only this frame's move counts.
+                    cam.center.x += 15.0 / cam.zoom;
+                } else if k == 8 {
+                    cam.zoom *= 1.01;
+                }
+                let t0 = Instant::now();
+                renderer.render(&device, &queue, &mut encoder, &view, (w, h), &game.world, if f + k == 0 { &decals } else { &[] }, None, &cam, game.time, 0.0);
+                let cmds = egui_renderer.update_buffers(&device, &queue, &mut encoder, &jobs, &sd);
+                if k != 6 {
+                    let pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some("egui"),
+                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                            view: &view,
+                            resolve_target: None,
+                            ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
+                        })],
+                        depth_stencil_attachment: None,
+                        timestamp_writes: None,
+                        occlusion_query_set: None,
+                    });
+                    egui_renderer.render(&mut pass.forget_lifetime(), &jobs, &sd);
+                }
+                queue.submit(cmds.into_iter().chain(std::iter::once(encoder.finish())));
+                device.poll(wgpu::Maintain::Wait);
+                times.push(t0.elapsed().as_secs_f32() * 1000.0);
+            }
+        }
+        for t in &mut took {
+            t.sort_by(f32::total_cmp);
+        }
+        let mid = |t: &Vec<f32>| t[t.len() / 4];
+        println!("{w}x{h}, {} units, {} particles: {:.2} ms a frame", game.world.units.len(), game.world.fx.particles.len(), mid(&took[0]));
+        for (p, t) in parts.iter().zip(&took).take(7).skip(1) {
+            println!("  {p:<10} {:>6.2} ms", mid(&took[0]) - mid(t));
+        }
+        for (p, t) in parts.iter().zip(&took).skip(7) {
+            println!("  while {p}: {:.2} ms a frame", mid(t));
+        }
+        return;
     }
 
     let mut encoder = device.create_command_encoder(&Default::default());

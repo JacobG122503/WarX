@@ -15,7 +15,7 @@ use std::f32::consts::{PI, TAU};
 use std::sync::mpsc;
 
 const VARIANTS: usize = 3;
-const KINDS: usize = 14;
+const KINDS: usize = 15;
 /// Bank slots after the per-kind sounds: muffled far-away rifle shots.
 const DISTANT_BASE: usize = KINDS * VARIANTS;
 const DISTANT_VARIANTS: usize = 4;
@@ -49,8 +49,8 @@ pub struct Audio {
     speed_rate: f32,
     light_tokens: f32,
     distant_tokens: f32,
-    /// Rate-limit buckets for the big sounds, indexed by SoundKind.
-    heavy_tokens: [f32; KINDS],
+    /// Budgets of the kinds that have their own, indexed by SoundKind.
+    own_tokens: [f32; KINDS],
     scratch: Vec<u32>,
 }
 
@@ -443,6 +443,46 @@ fn synth_punch(sr: f32, seed: u32, size: f32) -> Vec<f32> {
     finish(out, sr)
 }
 
+/// Somebody going down: a dull body blow, a wet squelch, and drops landing.
+fn synth_splat(sr: f32, seed: u32) -> Vec<f32> {
+    let n = (0.55 * sr) as usize;
+    let mut rng = Rng(seed.wrapping_mul(3266489917).max(1));
+    let pitch = 1.0 + rng.next() * 0.15;
+    let mut out = vec![0.0f32; n];
+    let (mut lo, mut bp, mut blob, mut ph) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+    let a_blob = lp_coef(55.0, sr);
+    for (i, o) in out.iter_mut().enumerate() {
+        let t = i as f32 / sr;
+        let nz = rng.next();
+        let f = 70.0 * pitch * (1.0 + 1.2 * (-t / 0.012).exp());
+        ph += f / sr;
+        let thud = (ph * TAU).sin() * (-t / 0.05).exp() * 0.5;
+        // Squelch: noise through a resonance sliding down, coming in blobs.
+        blob += a_blob * (nz - blob);
+        let lumps = (blob.abs() * 14.0).min(1.6);
+        let fc = (320.0 + 1500.0 * (-t / 0.05).exp()) * pitch;
+        let f = 2.0 * (PI * fc / sr).sin();
+        let hp = nz - lo - 0.3 * bp;
+        bp += f * hp;
+        lo += f * bp;
+        let wet = bp * ((-t / 0.02).exp() * 0.4 + lumps * (t / 0.03).min(1.0) * (-t / 0.11).exp() * 1.3);
+        *o = (thud + wet) * (t / 0.001).min(1.0);
+    }
+    // Drops: tiny chirps, thinning out.
+    let mut at = 0.05;
+    for k in 0..9 {
+        at += 0.012 + 0.022 * (1.0 + rng.next()) * (1.0 + k as f32 * 0.2);
+        let (hz, gain) = ((650.0 + 350.0 * rng.next()) * pitch, 0.3 * 0.85f32.powi(k) * (0.7 + 0.3 * rng.next()));
+        let mut ph = 0.0f32;
+        for (i, o) in out.iter_mut().skip((at * sr) as usize).take((0.05 * sr) as usize).enumerate() {
+            let t = i as f32 / sr;
+            ph += hz * (1.0 + t * 28.0) / sr;
+            *o += (ph * TAU).sin() * (t / 0.002).min(1.0) * (-t / 0.009).exp() * gain;
+        }
+    }
+    finish(out, sr)
+}
+
 /// A thunderbolt striking close by: a tearing crack, then thunder rolling away.
 fn synth_thunder(sr: f32, seed: u32) -> Vec<f32> {
     let mut out = muffle(&synth_explosion(sr, seed ^ 0x5A5A), sr, 420.0, 0.8);
@@ -605,6 +645,7 @@ fn base_gain(kind: SoundKind) -> f32 {
         SoundKind::Cleave => 0.5,
         SoundKind::Slam => 0.75,
         SoundKind::Thunder => 1.0,
+        SoundKind::Splat => 0.36,
     }
 }
 
@@ -620,6 +661,15 @@ fn heavy_rate(kind: SoundKind) -> Option<f32> {
         SoundKind::Slam => Some(4.0),
         SoundKind::Thunder => Some(4.0),
         _ => None,
+    }
+}
+
+/// Most sounds of this kind started per second, for kinds with a budget of
+/// their own. Deaths have one so that gunfire can't drown them out.
+fn own_rate(kind: SoundKind) -> Option<f32> {
+    match kind {
+        SoundKind::Splat => Some(8.0),
+        _ => heavy_rate(kind),
     }
 }
 
@@ -681,7 +731,8 @@ fn build_bank(sr: f32) -> Vec<Vec<f32>> {
                 10 => synth_zap(sr, seed),
                 11 => synth_sword(sr, seed, 1.7),
                 12 => synth_punch(sr, seed, 2.6),
-                _ => synth_thunder(sr, seed),
+                13 => synth_thunder(sr, seed),
+                _ => synth_splat(sr, seed),
             });
         }
     }
@@ -727,7 +778,7 @@ impl Audio {
             speed_rate: 1.0,
             light_tokens: 0.0,
             distant_tokens: 0.0,
-            heavy_tokens: [1.0; KINDS],
+            own_tokens: [1.0; KINDS],
             scratch: Vec::new(),
         })
     }
@@ -760,9 +811,9 @@ impl Audio {
         let zoom_att = (cam.zoom / 22.0).clamp(0.12, 1.0);
         let audible = |p: Vec2| p.x >= lo.x && p.y >= lo.y && p.x <= hi.x && p.y <= hi.y;
 
-        for (k, t) in self.heavy_tokens.iter_mut().enumerate() {
+        for (k, t) in self.own_tokens.iter_mut().enumerate() {
             let kind = kind_of(k);
-            if let Some(r) = heavy_rate(kind) {
+            if let Some(r) = own_rate(kind) {
                 *t = (*t + r * sdt).min(2.0);
             }
         }
@@ -774,9 +825,10 @@ impl Audio {
             if !audible(e.pos) {
                 continue;
             }
-            count += 1;
-            if heavy_rate(e.kind).is_some() {
-                let t = &mut self.heavy_tokens[e.kind as usize];
+            // Only shots make it sound like a battle.
+            count += (e.kind != SoundKind::Splat) as usize;
+            if own_rate(e.kind).is_some() {
+                let t = &mut self.own_tokens[e.kind as usize];
                 if *t >= 1.0 {
                     *t -= 1.0;
                     self.play(e, a, b, center, size, zoom_att);
@@ -830,8 +882,8 @@ impl Audio {
         let pan = ((e.pos.x - center.x) / (size.x * 0.5).max(1.0)).clamp(-1.0, 1.0) * 0.8;
         let d = (e.pos - center) / (size * 0.5).max(Vec2::ONE);
         let dist_att = 1.0 / (1.0 + d.length_squared() * 0.4);
-        // Big booms carry: they're attenuated less when zoomed out.
-        let za = if heavy_rate(e.kind).is_some() { zoom_att.sqrt() } else { zoom_att };
+        // Big booms (and deaths) carry: they're attenuated less when zoomed out.
+        let za = if own_rate(e.kind).is_some() { zoom_att.sqrt() } else { zoom_att };
         let gain = base_gain(e.kind) * za * edge * dist_att;
         let variant = self.rng.usize(..VARIANTS);
         let rate = (0.93 + self.rng.f32() * 0.14) * self.speed_rate;
@@ -860,7 +912,8 @@ fn kind_of(k: usize) -> SoundKind {
         10 => SoundKind::Zap,
         11 => SoundKind::Cleave,
         12 => SoundKind::Slam,
-        _ => SoundKind::Thunder,
+        13 => SoundKind::Thunder,
+        _ => SoundKind::Splat,
     }
 }
 
@@ -868,7 +921,7 @@ fn kind_of(k: usize) -> SoundKind {
 pub fn export_bank(dir: &std::path::Path) -> std::io::Result<()> {
     let sr = 48_000.0;
     let bank = build_bank(sr);
-    let names = ["rifle", "sniper", "lmg", "pistol", "sword", "cannon", "explosion", "rocket", "mortar", "punch", "zap", "cleave", "slam", "thunder"];
+    let names = ["rifle", "sniper", "lmg", "pistol", "sword", "cannon", "explosion", "rocket", "mortar", "punch", "zap", "cleave", "slam", "thunder", "splat"];
     std::fs::create_dir_all(dir)?;
     for (i, s) in bank.iter().enumerate() {
         let name = if i < DISTANT_BASE {

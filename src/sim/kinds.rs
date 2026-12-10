@@ -520,7 +520,7 @@ pub static STATS: [Stats; KIND_COUNT] = [
     // thunderbolt does where it lands.
     Stats {
         name: "Zeus",
-        blurb: "God of thunder. Hurls bolts that jump from man to man, calls storms down on crowds, steps over walls and rides the lightning.",
+        blurb: "God of thunder. Hurls bolts that jump from man to man, calls storms down on crowds and rides the lightning over walls.",
         hp: 5000.0,
         speed: 5.0,
         radius: 0.95,

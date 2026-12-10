@@ -473,6 +473,29 @@ pub fn big_siege_test(world: &mut World) {
     world.recount();
 }
 
+/// Four of Zeus hold an advanced fort against 24,000, with 28,000 looking on.
+pub fn gods_test(world: &mut World) {
+    world.clear_all();
+    let m = MAP_SIZE * 0.5;
+    world.place_fort(Fort::Advanced, Gate::Down, 6, Vec2::new(m, 200.0));
+    world.place_defend = true;
+    for k in 0..4 {
+        world.place(Kind::Zeus, 6, Vec2::new(m - 8.0 + (k % 2) as f32 * 2.5, 196.0 + (k / 2) as f32 * 2.5), Vec2::Y);
+    }
+    world.place_defend = false;
+    world.place_intel = false;
+    for (kind, team, a, b) in [
+        (Kind::Heavy, 0, (-110.0, 290.0), (110.0, 420.0)),
+        (Kind::Rocket, 0, (-110.0, 425.0), (110.0, 490.0)),
+        (Kind::Sniper, 2, (-300.0, 660.0), (300.0, 740.0)),
+    ] {
+        let (a, b) = (Vec2::new(m + a.0, a.1), Vec2::new(m + b.0, b.1));
+        place_formation(world, &FormationPreview { kind, team, a, b, spacing: 1.2, block: 8, facing: -Vec2::Y });
+    }
+    world.place_intel = true;
+    world.recount();
+}
+
 /// A walled-in corner with a flag, and a crowd coming in through the gap to
 /// defend it.
 pub fn guards_test(world: &mut World) {

@@ -44,6 +44,12 @@ fn prefilter(c: vec3<f32>) -> vec3<f32> {
 fn fs_down(in: VOut) -> @location(0) vec4<f32> {
     let t = pp.texel;
     let uv = in.uv;
+    if (pp.mode > 0.5) {
+        // Full resolution in: a wide enough box is four taps.
+        let c = s(uv + t * vec2<f32>(-1.0, -1.0)) + s(uv + t * vec2<f32>(1.0, -1.0))
+            + s(uv + t * vec2<f32>(-1.0, 1.0)) + s(uv + t * vec2<f32>(1.0, 1.0));
+        return vec4<f32>(prefilter(c * 0.25), 1.0);
+    }
     let a = s(uv + t * vec2<f32>(-2.0, -2.0));
     let b = s(uv + t * vec2<f32>(0.0, -2.0));
     let c = s(uv + t * vec2<f32>(2.0, -2.0));
@@ -57,10 +63,7 @@ fn fs_down(in: VOut) -> @location(0) vec4<f32> {
     let k = s(uv + t * vec2<f32>(1.0, -1.0));
     let l = s(uv + t * vec2<f32>(-1.0, 1.0));
     let m = s(uv + t * vec2<f32>(1.0, 1.0));
-    var col = e * 0.125 + (a + c + gg + i) * 0.03125 + (b + d + f + h) * 0.0625 + (j + k + l + m) * 0.125;
-    if (pp.mode > 0.5) {
-        col = prefilter(col);
-    }
+    let col = e * 0.125 + (a + c + gg + i) * 0.03125 + (b + d + f + h) * 0.0625 + (j + k + l + m) * 0.125;
     return vec4<f32>(col, 1.0);
 }
 
@@ -68,8 +71,8 @@ fn fs_down(in: VOut) -> @location(0) vec4<f32> {
 fn fs_up(in: VOut) -> @location(0) vec4<f32> {
     let t = pp.texel;
     let uv = in.uv;
-    var col = s(uv) * 4.0;
-    col = col + (s(uv + t * vec2<f32>(-1.0, 0.0)) + s(uv + t * vec2<f32>(1.0, 0.0)) + s(uv + t * vec2<f32>(0.0, -1.0)) + s(uv + t * vec2<f32>(0.0, 1.0))) * 2.0;
-    col = col + s(uv + t * vec2<f32>(-1.0, -1.0)) + s(uv + t * vec2<f32>(1.0, -1.0)) + s(uv + t * vec2<f32>(-1.0, 1.0)) + s(uv + t * vec2<f32>(1.0, 1.0));
-    return vec4<f32>(col / 16.0 * pp.intensity, 1.0);
+    // A 3x3 tent out of four taps between the texels.
+    let col = s(uv + t * vec2<f32>(-0.5, -0.5)) + s(uv + t * vec2<f32>(0.5, -0.5))
+        + s(uv + t * vec2<f32>(-0.5, 0.5)) + s(uv + t * vec2<f32>(0.5, 0.5));
+    return vec4<f32>(col * 0.25 * pp.intensity, 1.0);
 }

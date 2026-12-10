@@ -23,13 +23,39 @@ struct UOut {
 
 const EXT: f32 = 2.6;
 const MIN_PX: f32 = 1.15;
+// Troops smaller than this are drawn as plain dots, on smaller squares.
+const DOT_PX: f32 = 3.0;
+const DOT_EXT: f32 = 1.65;
 // An exclamation mark over a troop's head.
 const MARK: u32 = 200u;
 // Flags stay big enough to spot from any distance.
 const FLAG: u32 = 16u;
 
+// Vehicles, nests, barracks and flags keep their shape at any size.
+fn plain_dot(kind_flags: u32) -> bool {
+    let kind = kind_flags & 255u;
+    let special = kind == FLAG || kind == 5u || kind == 7u || kind == 8u || kind == 13u;
+    return !special && ((kind_flags >> 8u) & 192u) == 0u;
+}
+
 @vertex
 fn vs_unit(@builtin(vertex_index) vi: u32, inst: UIn) -> UOut {
+    return unit_quad(vi, inst);
+}
+
+@vertex
+fn vs_shadow(@builtin(vertex_index) vi: u32, inst: UIn) -> UOut {
+    var o = unit_quad(vi, inst);
+    let kind = inst.kind_flags & 255u;
+    let ghost = ((inst.kind_flags >> 8u) & 128u) != 0u;
+    // Nothing to see: shadows fade out on small troops (barracks keep theirs).
+    if (ghost || kind == MARK || (o.misc.w <= 2.5 && kind != 13u)) {
+        o.clip = vec4<f32>(2.0, 2.0, 0.0, 1.0);
+    }
+    return o;
+}
+
+fn unit_quad(vi: u32, inst: UIn) -> UOut {
     let c = quad_corner(vi);
     let mark = (inst.kind_flags & 255u) == MARK;
     // Marks carry their smallest on-screen size in hp and the radius of the
@@ -38,8 +64,10 @@ fn vs_unit(@builtin(vertex_index) vi: u32, inst: UIn) -> UOut {
     let rr = rpx / g.zoom;
     var o: UOut;
     let lift = select(0.0, max(inst.hit, MIN_PX / g.zoom) + 1.9 * rr, mark);
-    o.clip = world_to_clip(inst.pos - vec2<f32>(0.0, lift) + c * EXT * rr);
-    o.q = c * EXT;
+    // Far away troops are plain dots (see fs_unit), airborne ones larger.
+    let ext = select(EXT, DOT_EXT, !mark && rpx < DOT_PX && plain_dot(inst.kind_flags));
+    o.clip = world_to_clip(inst.pos - vec2<f32>(0.0, lift) + c * ext * rr);
+    o.q = c * ext;
     o.dir = inst.dir;
     o.team = inst.team;
     o.kind_flags = inst.kind_flags;
@@ -141,7 +169,7 @@ fn fs_unit(in: UOut) -> @location(0) vec4<f32> {
     }
 
     // Far zoom: plain dot, bright so huge armies read as solid color masses.
-    if (rpx < 3.0) {
+    if (rpx < DOT_PX) {
         let a = cov(body_d, aa);
         let shade = 0.85 + 0.25 * clamp(-q.y, -1.0, 1.0);
         let c = mix(min(team * 1.1 * shade, vec3<f32>(0.9)), vec3<f32>(0.9), hit * 0.5);

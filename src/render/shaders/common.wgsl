@@ -7,7 +7,8 @@ struct Globals {
     viewport: vec2<f32>,
     map_size: f32,
     cell: f32,
-    // x: grid alpha, y: nav width (cells), z: unused, w: unused
+    // x: grid alpha, y: nav width (cells), zw: where the screen's top-left
+    // pixel sits in the ground cache, which wraps around
     params: vec4<f32>,
     team: array<vec4<f32>, 8>,
 };

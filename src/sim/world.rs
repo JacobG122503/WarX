@@ -4,7 +4,7 @@
 mod zeus;
 
 use super::forts::on_ground;
-use super::flow::{Extra, FlowFields, TO_EXPLORE, TO_FLAG, TO_REPORT, TO_TEAM, UNREACHABLE};
+use super::flow::{FlowFields, Goals, TO_EXPLORE, TO_FLAG, TO_REPORT, TO_TEAM, UNREACHABLE};
 use super::fx::{Decal, Fx, PKind, Particle, Tracer, MAX_TRACERS};
 use super::grid::{CollisionGrid, TargetGrid, Verdict};
 use super::kinds::{Kind, KIND_COUNT};
@@ -328,6 +328,8 @@ pub enum SoundKind {
     Slam = 12,
     /// A bolt of Zeus's striking.
     Thunder = 13,
+    /// Somebody going down.
+    Splat = 14,
 }
 
 /// Something audible happened at `pos` (drained by the audio system each frame).
@@ -1127,15 +1129,34 @@ impl World {
         self.stamp_barracks();
         self.count_attackers();
 
+        if self.tick == 1 {
+            self.flow.forget();
+        }
+        self.flow.tick();
         self.flow_timer -= dt;
         let walls_changed = self.walls.version != self.flow_walls_version;
         let want = self.tally_intel();
-        if self.flow_timer <= 0.0 || (walls_changed && self.flow_timer < 0.25) || want & !self.flow.ready != 0 {
+        let lacks = self.flow.lacks(want, self.present);
+        let due = self.flow_timer <= 0.0 || (walls_changed && self.flow_timer < 0.25);
+        if lacks || (due && !self.flow.busy()) {
             self.mark_goals(want);
-            let extra = Extra { want, report: &self.report_occ, explore: &self.explore_occ, flags: &self.flag_occ };
-            self.flow.compute(&self.walls, &self.cgrid.occ, self.present, &extra);
-            self.flow_timer = 0.35;
-            self.flow_walls_version = self.walls.version;
+            let goals = Goals {
+                want,
+                present: self.present,
+                tiles: &self.walls.tile,
+                occ: &self.cgrid.occ,
+                report: &self.report_occ,
+                explore: &self.explore_occ,
+                flags: &self.flag_occ,
+            };
+            if lacks {
+                self.flow.fill(&goals);
+            }
+            if due && !self.flow.busy() {
+                self.flow.refresh(&goals);
+                self.flow_timer = 0.35;
+                self.flow_walls_version = self.walls.version;
+            }
         }
 
         squads::update(
@@ -2483,6 +2504,9 @@ impl World {
                 });
                 continue;
             }
+            if self.sounds.len() < MAX_SOUND_EVENTS {
+                self.sounds.push(SoundEvent { pos: u.pos, kind: SoundKind::Splat });
+            }
             let tc = TEAM_COLORS[u.team as usize];
             let s = u.kind.stats();
             self.fx.decal(Decal {
@@ -2999,6 +3023,18 @@ pub fn nearest_enemy_army(centroids: &[Option<Vec2>; MAX_TEAMS], enemies: u8, p:
 #[inline]
 fn rr(rng: &mut fastrand::Rng, a: f32, b: f32) -> f32 {
     a + (b - a) * rng.f32()
+}
+
+/// `p`, or the nearest spot to it that's not in a barracks.
+fn outside_buildings(i: usize, c: &Ctx, p: Vec2, radius: f32) -> Vec2 {
+    let b = c.bmap[CollisionGrid::cell_index(p)];
+    if b == NONE || b as usize == i {
+        return p;
+    }
+    let bu = &c.units[b as usize];
+    let rr = bu.kind.stats().radius + radius;
+    let dv = p - bu.pos;
+    if dv.length_squared() < rr * rr { bu.pos + dv.try_normalize().unwrap_or(bu.dir) * rr } else { p }
 }
 
 fn sector_center(k: usize) -> Vec2 {
@@ -3856,19 +3892,7 @@ fn think(i: usize, c: &Ctx, ev: &mut Vec<Ev>) -> Unit {
     }
 
     // ---- buildings: solid, never pushed
-    let (bx, by) = Walls::cell_of(p);
-    if Walls::in_bounds(bx, by) {
-        let b = c.bmap[by as usize * NAV_W + bx as usize];
-        if b != NONE && b as usize != i {
-            let bu = &c.units[b as usize];
-            let rr = bu.kind.stats().radius + s.radius;
-            let dv = p - bu.pos;
-            if dv.length_squared() < rr * rr {
-                let out = dv.try_normalize().unwrap_or_else(|| bu.dir);
-                p = bu.pos + out * rr;
-            }
-        }
-    }
+    p = outside_buildings(i, c, p, s.radius);
 
     // ---- walls
     let (p2, hit) = c.walls.collide(u.pos, p, s.radius);
@@ -4684,6 +4708,20 @@ mod tests {
         w.units.pop();
         run(&mut w, 0.5);
         assert!(w.tracers.is_empty() && w.units[0].intel == 0);
+    }
+
+    #[test]
+    fn the_dying_are_heard_where_they_fall() {
+        let mut w = World::new();
+        w.spawn(Kind::Sniper, 0, Vec2::new(300.0, 300.0), Vec2::X);
+        w.spawn(Kind::Infantry, 1, Vec2::new(390.0, 300.0), -Vec2::X);
+        w.spawn(Kind::Tank, 1, Vec2::new(900.0, 900.0), -Vec2::X);
+        for k in [1, 2] {
+            w.units[k].hp = 0.0;
+        }
+        w.process_deaths();
+        let splats: Vec<Vec2> = w.sounds.iter().filter(|s| s.kind == SoundKind::Splat).map(|s| s.pos).collect();
+        assert_eq!(splats, [Vec2::new(390.0, 300.0)], "people only, not tanks");
     }
 
     #[test]

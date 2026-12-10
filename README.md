@@ -163,11 +163,12 @@ Presets are stored in `~/Library/Application Support/WarX/presets/`.
     and emplacements take 600 damage per swing, and walls are cut straight through.
   - **Weaknesses:** heavy, repeated impacts crack plate. Rockets and tank shells are his
     counter, and so is a big enough rifle line.
-- **Zeus**: the god of thunder, striding on a storm cloud that carries him over walls.
+- **Zeus**: the god of thunder, striding on a storm cloud.
   - **Thunderbolts:** thrown up to 95 m, they explode on impact and then jump to up to 6 more enemies.
   - **Storms:** every 13 seconds he can call one down on a thick crowd, and lightning strikes it for 5 seconds.
   - **Thunderclap:** three or more enemies within 4 m get hurled back.
-  - **Riding the lightning:** with nobody around, he crosses the map 120 m at a time.
+  - **Riding the lightning:** with nobody around, he crosses the map up to 120 m at a time. Walls stop him on
+    foot, so when there's no short way around he rides over them.
   - **Weaknesses:** 5000 HP, armor and fast healing still give way to a couple of hundred rocket
     soldiers, or a much bigger rifle army.
     Lightning only heals him, and a Shardblade wounds him without taking his soul.
@@ -193,6 +194,7 @@ Troops that are fully walled off wait at the wall facing the enemy. They never b
 ```sh
 cargo run --release -- --bench 25000          # headless sim benchmark (4 teams x 25k)
 cargo run --release -- --shot out.png --scenario demo --seconds 30 --paused 1
+cargo run --release -- --shot out.png --bench-draw 40          # time drawing a frame, and each part of it
 cargo run --release -- --export-sounds sounds/                # write every synthesized sound as a WAV
 ```
 
@@ -202,6 +204,6 @@ cargo run --release -- --export-sounds sounds/                # write every synt
 - `src/render/`: wgpu renderer and WGSL shaders. Covers terrain, decals, troops, effects and bloom.
 - `src/ui.rs`: egui interface.
 - `src/game.rs`: tools, battle phases, input handling.
-- `src/audio.rs`: procedural gunfire and battle ambience (cpal).
+- `src/audio.rs`: procedural gunfire, deaths and battle ambience (cpal).
 - `src/presets.rs`: saving and loading layouts.
 - `TODO.txt`: ideas for later.

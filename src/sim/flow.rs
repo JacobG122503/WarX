@@ -5,6 +5,7 @@ use super::walls::{blocks_move, Walls};
 use super::{CELL, MAX_TEAMS, NAV_W};
 use glam::Vec2;
 use rayon::prelude::*;
+use std::sync::{mpsc, Mutex};
 
 pub const UNREACHABLE: u16 = u16::MAX;
 
@@ -21,11 +22,21 @@ pub struct FlowFields {
     pub dist: Vec<Vec<u16>>,
     /// Extra fields that are up to date (bit per field).
     pub ready: u64,
+    /// Teams present when the fields were last computed.
+    present: u8,
+    job: Option<Job>,
+    /// Kept for the next background job.
+    spare: Option<(Map, Vec<Vec<u16>>)>,
 }
 
-/// Which extra fields to compute, and what they lead to.
-pub struct Extra<'a> {
+/// What the fields are computed from.
+pub struct Goals<'a> {
+    /// Which extra fields are needed (bit per field).
     pub want: u64,
+    pub present: u8,
+    pub tiles: &'a [u8],
+    /// Per nav cell: teams with troops there.
+    pub occ: &'a [u8],
     /// Per nav cell: teams with troops there who lack news their scouts have.
     pub report: &'a [u8],
     /// Per nav cell: teams for whom this is unscouted ground.
@@ -34,6 +45,30 @@ pub struct Extra<'a> {
     pub flags: &'a [u8],
 }
 
+/// A background job's own copy of the maps in `Goals`.
+#[derive(Default)]
+struct Map {
+    tiles: Vec<u8>,
+    occ: Vec<u8>,
+    report: Vec<u8>,
+    explore: Vec<u8>,
+    flags: Vec<u8>,
+}
+
+/// Fields being computed on other threads while the battle goes on.
+struct Job {
+    /// In a mutex only so that fields can be shared between threads.
+    done: Mutex<mpsc::Receiver<(Map, Vec<Vec<u16>>)>>,
+    /// Which fields it computes.
+    fields: u64,
+    /// Steps until its fields are used. Always the same number, so that a
+    /// battle plays out the same however fast the computer is.
+    steps: u32,
+}
+
+/// How many steps a background job gets.
+const JOB_STEPS: u32 = 4;
+
 const ORTH: u32 = 2;
 const DIAG: u32 = 3;
 const WIRE_MULT: u32 = 4;
@@ -41,31 +76,81 @@ const NB: usize = 16;
 
 impl FlowFields {
     pub fn new() -> Self {
-        Self { dist: (0..FIELDS).map(|i| if i < MAX_TEAMS { vec![UNREACHABLE; NAV_W * NAV_W] } else { Vec::new() }).collect(), ready: 0 }
+        Self {
+            dist: (0..FIELDS).map(|i| if i < MAX_TEAMS { vec![UNREACHABLE; NAV_W * NAV_W] } else { Vec::new() }).collect(),
+            ready: 0,
+            present: 0,
+            job: None,
+            spare: None,
+        }
     }
 
-    /// Recompute fields for every team present. `occ` is the per-cell team mask.
-    pub fn compute(&mut self, walls: &Walls, occ: &[u8], present: u8, extra: &Extra) {
-        self.dist.par_iter_mut().enumerate().for_each(|(i, d)| {
-            let bit = 1u8 << (i % MAX_TEAMS);
-            if i < MAX_TEAMS {
-                if present & bit != 0 {
-                    dial(d, walls, occ, present & !bit);
-                }
-            } else if extra.want & (1 << i) != 0 {
-                if d.is_empty() {
-                    d.resize(NAV_W * NAV_W, UNREACHABLE);
-                }
-                let goals = match i - i % MAX_TEAMS {
-                    TO_TEAM => occ,
-                    TO_REPORT => extra.report,
-                    TO_EXPLORE => extra.explore,
-                    _ => extra.flags,
-                };
-                dial(d, walls, goals, bit);
-            }
+    /// A new battle: nothing computed so far counts.
+    pub fn forget(&mut self) {
+        (self.ready, self.present, self.job) = (0, 0, None);
+    }
+
+    /// A step went by: use the background job's fields if it's time.
+    pub fn tick(&mut self) {
+        let Some(job) = &mut self.job else { return };
+        job.steps -= 1;
+        if job.steps > 0 {
+            return;
+        }
+        let job = self.job.take().unwrap();
+        // A lost job (it panicked) just leaves the old fields in use.
+        let Ok((map, mut fields)) = job.done.into_inner().unwrap().recv() else { return };
+        for (i, f) in fields.iter_mut().enumerate().filter(|(i, _)| job.fields & (1 << i) != 0) {
+            std::mem::swap(f, &mut self.dist[i]);
+        }
+        self.spare = Some((map, fields));
+    }
+
+    pub fn busy(&self) -> bool {
+        self.job.is_some()
+    }
+
+    /// Extra fields in `want` that can't be followed yet, or teams new to the battle.
+    pub fn lacks(&self, want: u64, present: u8) -> bool {
+        want & !self.ready != 0 || present & !self.present != 0
+    }
+
+    /// Compute the fields these goals call for that aren't there yet, now.
+    pub fn fill(&mut self, g: &Goals) {
+        // A job under way is about fields that are there already.
+        let fields = wanted(g) & !(self.ready | self.present as u64);
+        self.dist.par_iter_mut().enumerate().filter(|(i, _)| fields & (1 << i) != 0).for_each(|(i, d)| field(i, d, g));
+        self.ready |= g.want;
+        self.present |= g.present;
+    }
+
+    /// Compute every field again in the background; `tick` picks them up.
+    pub fn refresh(&mut self, g: &Goals) {
+        let fields = wanted(g);
+        self.ready = g.want;
+        self.present = g.present;
+        let (mut map, mut dist) = self.spare.take().unwrap_or_else(|| (Map::default(), vec![Vec::new(); FIELDS]));
+        let copies = [
+            (&mut map.tiles, g.tiles, true),
+            (&mut map.occ, g.occ, true),
+            (&mut map.report, g.report, (g.want >> TO_REPORT) & 0xFF != 0),
+            (&mut map.explore, g.explore, (g.want >> TO_EXPLORE) & 0xFF != 0),
+            (&mut map.flags, g.flags, (g.want >> TO_FLAG) & 0xFF != 0),
+        ];
+        for (to, from, _) in copies.into_iter().filter(|c| c.2) {
+            to.clear();
+            to.extend_from_slice(from);
+        }
+        let (want, present) = (g.want, g.present);
+        let (send, done) = mpsc::channel();
+        rayon::spawn(move || {
+            let m = &map;
+            let g = Goals { want, present, tiles: &m.tiles, occ: &m.occ, report: &m.report, explore: &m.explore, flags: &m.flags };
+            dist.par_iter_mut().enumerate().filter(|(i, _)| fields & (1 << i) != 0).for_each(|(i, d)| field(i, d, &g));
+            // Nobody is waiting if the battle was thrown away meanwhile.
+            let _ = send.send((map, dist));
         });
-        self.ready = extra.want;
+        self.job = Some(Job { done: Mutex::new(done), fields, steps: JOB_STEPS });
     }
 
     /// The field a troop of `team` follows to the nearest enemy it knows of:
@@ -147,7 +232,26 @@ impl FlowFields {
     }
 }
 
-fn dial(d: &mut [u16], walls: &Walls, occ: &[u8], enemies: u8) {
+/// Every field the goals call for: one per team present, and the extra ones.
+fn wanted(g: &Goals) -> u64 {
+    g.want | g.present as u64
+}
+
+/// Compute field `i`.
+fn field(i: usize, d: &mut Vec<u16>, g: &Goals) {
+    d.resize(NAV_W * NAV_W, UNREACHABLE);
+    let bit = 1u8 << (i % MAX_TEAMS);
+    let (to, teams) = match i - i % MAX_TEAMS {
+        0 => (g.occ, g.present & !bit),
+        TO_TEAM => (g.occ, bit),
+        TO_REPORT => (g.report, bit),
+        TO_EXPLORE => (g.explore, bit),
+        _ => (g.flags, bit),
+    };
+    dial(d, g.tiles, to, teams);
+}
+
+fn dial(d: &mut [u16], tiles: &[u8], occ: &[u8], enemies: u8) {
     d.fill(UNREACHABLE);
     let mut buckets: [Vec<u32>; NB] = Default::default();
     let mut pending = 0usize;
@@ -176,14 +280,14 @@ fn dial(d: &mut [u16], walls: &Walls, occ: &[u8], enemies: u8) {
                     continue;
                 }
                 let ni = (ny * w + nx) as usize;
-                let t = walls.tile[ni];
+                let t = tiles[ni];
                 if blocks_move(t) {
                     continue;
                 }
                 let diag = dx != 0 && dy != 0;
                 if diag
-                    && (blocks_move(walls.tile[(cy * w + nx) as usize])
-                        || blocks_move(walls.tile[(ny * w + cx) as usize]))
+                    && (blocks_move(tiles[(cy * w + nx) as usize])
+                        || blocks_move(tiles[(ny * w + cx) as usize]))
                 {
                     continue;
                 }

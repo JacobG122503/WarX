@@ -1,7 +1,7 @@
-//! Zeus: a giant on a storm cloud who steps over walls and throws thunderbolts
+//! Zeus: a giant on a storm cloud who throws thunderbolts
 //! that explode and jump from man to man. He calls storms down on crowds, throws
 //! back whoever gets close with a thunderclap, and rides the lightning to fights
-//! far away. Lightning heals him.
+//! far away and over walls. Lightning heals him.
 
 use super::*;
 
@@ -31,6 +31,12 @@ const CLAP_COOLDOWN: f32 = 2.5;
 /// With nobody around for this long he rides the lightning, this far at a time.
 const RIDE_IDLE: f32 = 1.5;
 const RIDE_MAX: f32 = 120.0;
+/// After a ride he throws nothing, and rides nowhere, for this long.
+const RIDE_REST: f32 = 0.8;
+/// He walks around a wall if that takes him at most this many times the
+/// straight distance, and a few steps. Otherwise he rides over it.
+const DETOUR: f32 = 1.3;
+const DETOUR_STEPS: f32 = 10.0;
 
 /// Lightning striking around `pos` for a while.
 pub(super) struct Storm {
@@ -44,6 +50,32 @@ pub(super) struct Storm {
 fn bolt_color(team: u8) -> [f32; 3] {
     let c = team_lightning(team);
     [c[0] * 0.5 + 0.35, c[1] * 0.5 + 0.35, c[2] * 0.5 + 0.45]
+}
+
+/// The way for him to walk to within `near` of something `d` away along `dir`:
+/// straight there, or around what's in between. None if neither will do.
+fn path(c: &Ctx, u: &Unit, way: Option<usize>, dir: Vec2, d: f32, near: f32) -> Option<Vec2> {
+    if squads::walkable(c.walls, u.pos, u.pos + dir * (d - near)) {
+        return Some(dir);
+    }
+    let way = way?;
+    let walk = c.flow.dist_at(way, u.pos);
+    if walk == UNREACHABLE || walk as f32 > d * DETOUR + DETOUR_STEPS {
+        return None;
+    }
+    c.flow.dir(way, u.pos, c.walls)
+}
+
+/// Open ground at `p`, or as close to it as there is.
+fn landing(i: usize, c: &Ctx, p: Vec2, radius: f32) -> Option<Vec2> {
+    let open = |q: &Vec2| {
+        let room = Vec2::splat(radius + 0.5);
+        q.cmpge(room).all()
+            && q.cmple(Vec2::splat(super::super::MAP_SIZE) - room).all()
+            && c.walls.collide(*q, *q, radius + 0.2).1.is_none()
+            && outside_buildings(i, c, *q, radius) == *q
+    };
+    (0..500).map(|k| p + Vec2::from_angle(k as f32 * 2.399_963) * 0.9 * (k as f32).sqrt()).find(open)
 }
 
 /// `special`: seconds until he can call the next storm. `idle`: how long
@@ -104,7 +136,14 @@ pub(super) fn think(i: usize, c: &Ctx, ev: &mut Vec<Ev>) -> Unit {
     n.target = tgt;
 
     let edge = |p: Vec2| p.clamp(Vec2::splat(s.radius), Vec2::splat(super::super::MAP_SIZE - s.radius));
+    let known = n.known() & c.foes[u.team as usize];
+    let way = match post {
+        Some(_) => Some(TO_FLAG + u.team as usize).filter(|w| c.flow.ready & (1 << w) != 0),
+        None => c.flow.way(u.team as usize, known, c.foes[u.team as usize], u.pos),
+    };
     let mut desired = Vec2::ZERO;
+    // Where the lightning should take him, if anywhere.
+    let mut ride = None;
     if tgt != NONE {
         n.idle = 0.0;
         let tu = &c.units[tgt as usize];
@@ -126,14 +165,19 @@ pub(super) fn think(i: usize, c: &Ctx, ev: &mut Vec<Ev>) -> Unit {
         }
         // Strides on while he throws, up to a comfortable distance.
         if d > s.range * 0.45 {
-            desired = delta / d * s.speed * if d <= s.range { 0.6 } else { 1.0 };
+            match path(c, u, way, delta / d, d, s.range * 0.45) {
+                Some(dir) => desired = dir * s.speed * if d <= s.range { 0.6 } else { 1.0 },
+                // In range he can stay where he is and throw over the wall.
+                None if d > s.range => ride = Some(u.pos + delta / d * (d - s.range * 0.6)),
+                None => {}
+            }
         }
     } else {
         n.idle += dt;
         let goal = match post {
             Some(flag) if u.slot == NO_POST => Some((flag, 10.0)),
             Some(_) => Some((u.slot, 0.5)),
-            None => nearest_enemy_army(c.centroids, n.known() & c.foes[u.team as usize], u.pos).map(|p| (p, s.range * 0.6)),
+            None => nearest_enemy_army(c.centroids, known, u.pos).map(|p| (p, s.range * 0.6)),
         };
         if let Some((to, near)) = goal {
             let delta = to - u.pos;
@@ -141,18 +185,23 @@ pub(super) fn think(i: usize, c: &Ctx, ev: &mut Vec<Ev>) -> Unit {
             if d > near {
                 let dir = delta / d;
                 n.dir = dir;
-                desired = dir * s.speed * ((d - near) / 2.0).min(1.0);
-                if n.idle > RIDE_IDLE && d - near > 25.0 {
-                    n.idle = 0.0;
-                    n.pos = edge(u.pos + dir * (d - near).min(RIDE_MAX));
-                    n.vel = Vec2::ZERO;
-                    n.was = Look { pos: n.pos, ..n.was };
-                    n.flash = 1.0;
-                    ev.push(Ev::Ride { from: u.pos, to: n.pos, team: u.team });
-                    return n;
+                let path = path(c, u, way, dir, d, near);
+                desired = path.unwrap_or(Vec2::ZERO) * s.speed * ((d - near) / 2.0).min(1.0);
+                if n.idle > RIDE_IDLE && (d - near > 25.0 || path.is_none()) {
+                    ride = Some(u.pos + dir * (d - near).min(RIDE_MAX));
                 }
             }
         }
+    }
+    if let Some(to) = ride.filter(|_| n.cooldown <= 0.0).and_then(|p| landing(i, c, edge(p), s.radius)) {
+        n.idle = 0.0;
+        n.cooldown = RIDE_REST;
+        n.pos = to;
+        n.vel = Vec2::ZERO;
+        n.was = Look { pos: n.pos, ..n.was };
+        n.flash = 1.0;
+        ev.push(Ev::Ride { from: u.pos, to, team: u.team });
+        return n;
     }
 
     if n.rate <= 0.0 && enemies != 0 {
@@ -175,7 +224,8 @@ pub(super) fn think(i: usize, c: &Ctx, ev: &mut Vec<Ev>) -> Unit {
     }
 
     n.vel = u.vel.lerp(desired, 1.0 - (-dt * 6.0).exp());
-    n.pos = edge(u.pos + n.vel * dt);
+    let p = outside_buildings(i, c, edge(u.pos + n.vel * dt), s.radius);
+    n.pos = c.walls.collide(u.pos, p, s.radius).0;
     n
 }
 
@@ -426,6 +476,66 @@ mod tests {
         w.spawn(Kind::Shardbearer, 1, Vec2::new(302.0, 300.0), -Vec2::X);
         run(&mut w, 2.0);
         zeus(&w);
+    }
+
+    /// Runs the battle, checking he's never in a wall. Returns how often he
+    /// rode the lightning.
+    fn rides(w: &mut World, secs: f32) -> usize {
+        let mut rides = 0;
+        for _ in 0..(secs * 60.0) as usize {
+            let from = zeus(w).pos;
+            w.step(1.0 / 60.0);
+            let to = zeus(w).pos;
+            assert!(!blocks_move(w.walls.at(to)), "in a wall at {to}");
+            if from.distance(to) > 1.0 {
+                rides += 1;
+            } else {
+                assert!(squads::walkable(&w.walls, from, to));
+            }
+        }
+        rides
+    }
+
+    #[test]
+    fn walls_stop_him_unless_he_rides_over_them() {
+        // Shut in with no enemy in range: he rides out.
+        let mut w = World::new();
+        for (a, b) in [((280.0, 280.0), (320.0, 280.0)), ((320.0, 280.0), (320.0, 320.0)), ((320.0, 320.0), (280.0, 320.0)), ((280.0, 320.0), (280.0, 280.0))] {
+            w.walls.paint_line(Vec2::from(a), Vec2::from(b), 1.0, crate::sim::Tile::Wall);
+        }
+        w.spawn(Kind::Zeus, 0, Vec2::new(300.0, 300.0), Vec2::X);
+        w.spawn(Kind::Barracks, 1, Vec2::new(420.0, 300.0), -Vec2::X);
+        assert!(rides(&mut w, 8.0) >= 1);
+        assert!(zeus(&w).pos.x > 321.0);
+
+        // Enemies in range over the wall: he throws from where he is.
+        let mut w = World::new();
+        w.walls.paint_line(Vec2::new(340.0, 100.0), Vec2::new(340.0, 500.0), 1.0, crate::sim::Tile::Wall);
+        w.spawn(Kind::Zeus, 0, Vec2::new(300.0, 300.0), Vec2::X);
+        w.spawn(Kind::Barracks, 1, Vec2::new(380.0, 300.0), -Vec2::X);
+        w.units[1].hp = 1e6;
+        assert_eq!(rides(&mut w, 8.0), 0);
+        assert!(zeus(&w).pos.x < 340.0 && w.units[1].hp < 1e6);
+
+        // A short way around: he walks it.
+        let mut w = World::new();
+        w.walls.paint_line(Vec2::new(306.0, 292.0), Vec2::new(306.0, 308.0), 1.0, crate::sim::Tile::Wall);
+        w.spawn(Kind::Zeus, 0, Vec2::new(300.0, 300.0), Vec2::X);
+        w.spawn(Kind::Barracks, 1, Vec2::new(410.0, 300.0), -Vec2::X);
+        w.units[1].hp = 1e6;
+        assert_eq!(rides(&mut w, 12.0), 0);
+        assert!(zeus(&w).pos.x > 320.0);
+    }
+
+    #[test]
+    fn he_gets_into_a_citadel_and_takes_the_flag() {
+        let mut w = World::new();
+        w.place_fort(crate::sim::forts::Fort::Citadel, crate::sim::forts::Gate::Down, 1, Vec2::splat(512.0));
+        w.remove_units(|u| u.kind != Kind::Flag);
+        w.spawn(Kind::Zeus, 0, Vec2::new(512.0, 960.0), -Vec2::Y);
+        // The flag is all there is, and it keeps its garrison out of this.
+        let n = rides(&mut w, 60.0);
+        assert!(n >= 1 && w.team_total(1) == 0, "{n} rides, at {}", zeus(&w).pos);
     }
 
     #[test]
