@@ -717,6 +717,9 @@ impl Renderer {
             if u.pos.x < view_min.x || u.pos.y < view_min.y || u.pos.x > view_max.x || u.pos.y > view_max.y {
                 return None;
             }
+            if u.kind == crate::sim::Kind::Flag {
+                return None;
+            }
             let s = u.kind.stats();
             Some(UnitInstance {
                 pos: u.pos.to_array(),
@@ -728,6 +731,17 @@ impl Renderer {
                 flash: u.flash,
                 hit: u.hit,
             })
+        }));
+        // Flags fly above the crowd around them.
+        self.units_scratch.extend(world.flags().map(|u| UnitInstance {
+            pos: u.pos.to_array(),
+            dir: u.dir.to_array(),
+            radius: u.kind.stats().radius,
+            hp: (u.hp / u.kind.stats().hp).clamp(0.0, 1.0),
+            team: u.team as u32,
+            kind_flags: u.kind as u32,
+            flash: u.flash,
+            hit: u.hit,
         }));
         // Exclamation marks over troops that just heard (or carry) news. A
         // scout's stays readable however far out the camera is.

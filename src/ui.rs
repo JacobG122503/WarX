@@ -3,6 +3,7 @@
 
 use crate::game::{fmt_num, Game, Phase, PlaceMode, Tool};
 use crate::scenarios;
+use crate::sim::world::GUARD_RADIUS;
 use crate::sim::{Kind, Tile, MAX_TEAMS, TEAM_COLORS, TEAM_NAMES};
 use egui::{
     Align2, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Margin, Pos2, Rect, RichText, Sense,
@@ -110,6 +111,18 @@ fn paint_kind_icon(p: &egui::Painter, c: Pos2, r: f32, kind: Kind, team: Color32
         p.rect_filled(Rect::from_center_size(Pos2::new(body.max.x - r * 0.1, c.y), Vec2::new(r * 0.3, r * 0.7)), 1.0, Color32::from_rgb(30, 24, 18));
         return;
     }
+    if kind == Kind::Flag {
+        let foot = c + Vec2::new(-r * 0.7, r * 1.25);
+        let top = c + Vec2::new(-r * 0.7, -r * 1.25);
+        p.add(egui::Shape::convex_polygon(
+            vec![top, top + Vec2::new(r * 1.9, r * 0.2), top + Vec2::new(r * 1.9, r * 1.35), top + Vec2::new(0.0, r * 1.25)],
+            team,
+            Stroke::new(1.0_f32, team.linear_multiply(0.5)),
+        ));
+        p.line_segment([foot, top], Stroke::new(r * 0.26, Color32::from_rgb(190, 184, 170)));
+        p.circle_filled(foot, r * 0.32, Color32::from_rgb(90, 84, 74));
+        return;
+    }
     if kind.is_static() {
         // Sandbag ring with the weapon inside.
         let bag = Color32::from_rgb(120, 98, 60);
@@ -141,7 +154,7 @@ fn paint_kind_icon(p: &egui::Painter, c: Pos2, r: f32, kind: Kind, team: Color32
     p.circle_filled(c, r, team);
     p.circle_stroke(c, r, Stroke::new(1.0_f32, team.linear_multiply(0.4)));
     match kind {
-        Kind::Barracks => {}
+        Kind::Barracks | Kind::Flag => {}
         Kind::Scout => {
             // Wide-brimmed hat and binoculars held out in front.
             for y in [-0.24, 0.24] {
@@ -709,6 +722,7 @@ fn left_panel(ctx: &egui::Context, game: &mut Game) {
                 ("N", "scout"),
                 ("K", "suicide bomber"),
                 ("B", "barracks"),
+                ("L", "flag"),
                 ("X", "eraser"),
                 ("Click a troop", "follow it"),
                 ("T", "convert team"),
@@ -734,6 +748,8 @@ fn troop_subtitle(kind: Kind) -> String {
     let s = kind.stats();
     if kind == Kind::Barracks {
         format!("HP {}  ·  1 troop / s", s.hp as i32)
+    } else if kind == Kind::Flag {
+        format!("HP {}  ·  changes hands", fmt_num(s.hp as usize))
     } else if kind == Kind::Flash {
         format!("HP {}  ·  Mach {:.0}  ·  heals {}/s", s.hp as i32, s.speed / 343.0, s.regen as i32)
     } else if kind == Kind::Reaper {
@@ -762,7 +778,7 @@ fn troop_subtitle(kind: Kind) -> String {
 /// Placement options for the selected tool, in a small window at the top left
 /// of the map, under the title bar. It goes away with the tool once something is placed.
 fn tool_options(ctx: &egui::Context, game: &mut Game) {
-    if !matches!(game.tool, Tool::Troop(_) | Tool::Defense(_)) {
+    if !matches!(game.tool, Tool::Troop(_) | Tool::Defense(_)) || game.tool == Tool::Troop(Kind::Flag) {
         return;
     }
     let free = ctx.available_rect().shrink(10.0);
@@ -1040,6 +1056,17 @@ fn overlays(ctx: &egui::Context, game: &mut Game) {
 
     // Labels on the map itself stay clear of the side panels.
     let map_painter = painter.with_clip_rect(ctx.available_rect());
+    // How far each flag's guards are picked from, while placing troops.
+    if let Tool::Troop(kind) = game.tool {
+        let r = GUARD_RADIUS * zoom_pt;
+        for u in game.world.flags() {
+            let at = to_pt(game.cam.world_to_screen(u.pos));
+            map_painter.circle_stroke(at, r, Stroke::new(1.5_f32, team_color32(u.team as usize).linear_multiply(0.7)));
+        }
+        if kind == Kind::Flag && !game.pointer_over_ui {
+            map_painter.circle_stroke(to_pt(game.cam.world_to_screen(game.mouse_world)), r, Stroke::new(1.5_f32, team_c.linear_multiply(0.7)));
+        }
+    }
     // Barracks: what each one trains, once zoomed in enough to read it.
     if zoom_pt > 2.5 {
         for &b in game.world.barracks_indices() {

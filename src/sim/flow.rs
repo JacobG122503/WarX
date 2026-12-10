@@ -9,25 +9,29 @@ use rayon::prelude::*;
 pub const UNREACHABLE: u16 = u16::MAX;
 
 /// Extra fields, after the one per team: the way to one particular team, to a
-/// team's own troops still waiting for news, and to ground it hasn't scouted.
+/// team's own troops still waiting for news, to ground it hasn't scouted, and
+/// to its own flags.
 pub const TO_TEAM: usize = MAX_TEAMS;
 pub const TO_REPORT: usize = MAX_TEAMS * 2;
 pub const TO_EXPLORE: usize = MAX_TEAMS * 3;
-const FIELDS: usize = MAX_TEAMS * 4;
+pub const TO_FLAG: usize = MAX_TEAMS * 4;
+const FIELDS: usize = MAX_TEAMS * 5;
 
 pub struct FlowFields {
     pub dist: Vec<Vec<u16>>,
     /// Extra fields that are up to date (bit per field).
-    pub ready: u32,
+    pub ready: u64,
 }
 
 /// Which extra fields to compute, and what they lead to.
 pub struct Extra<'a> {
-    pub want: u32,
+    pub want: u64,
     /// Per nav cell: teams with troops there who lack news their scouts have.
     pub report: &'a [u8],
     /// Per nav cell: teams for whom this is unscouted ground.
     pub explore: &'a [u8],
+    /// Per nav cell: teams with a flag there.
+    pub flags: &'a [u8],
 }
 
 const ORTH: u32 = 2;
@@ -55,7 +59,8 @@ impl FlowFields {
                 let goals = match i - i % MAX_TEAMS {
                     TO_TEAM => occ,
                     TO_REPORT => extra.report,
-                    _ => extra.explore,
+                    TO_EXPLORE => extra.explore,
+                    _ => extra.flags,
                 };
                 dial(d, walls, goals, bit);
             }

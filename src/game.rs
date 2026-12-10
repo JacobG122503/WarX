@@ -661,8 +661,8 @@ impl Game {
             if self.world.present.count_ones() >= 2 {
                 self.winner_armed = true;
             }
-            if self.winner.is_none() && self.winner_armed && self.initial_teams >= 2 && self.world.present.count_ones() <= 1 {
-                let w = if self.world.present == 0 { None } else { Some(self.world.present.trailing_zeros() as u8) };
+            if self.winner.is_none() && self.winner_armed && self.initial_teams >= 2 && (self.world.present.count_ones() <= 1 || self.world.only_flags()) {
+                let w = if self.world.present.count_ones() != 1 { None } else { Some(self.world.present.trailing_zeros() as u8) };
                 self.winner = Some(w);
             }
         } else {

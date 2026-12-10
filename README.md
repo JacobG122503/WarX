@@ -27,6 +27,7 @@ The first build takes a minute or two. After that it's fast.
 | N | Scout |
 | K | Suicide Bomber |
 | B | Barracks |
+| L | Flag |
 | T | Convert Team: drag a box over troops to switch them to the selected team |
 | ⌘Z / Shift+⌘Z (Ctrl+Z / Ctrl+Y) | Undo / redo edits made before the battle |
 | Q / E | Box / Brush placement |
@@ -107,6 +108,12 @@ Presets are stored in `~/Library/Application Support/WarX/presets/`.
   placement mode. The barracks takes that troop's type and team, and turns out one of them every
   second of the battle until it is destroyed (4000 HP). Dropping a different troop in switches what it
   makes. An empty barracks makes nothing. Engineers repair barracks.
+- **Flag** (L): any troops of its color within 30 m guard it, including barracks recruits, troops passing
+  by and whoever just captured it. Troops you place there hold their places; the rest spread out around
+  the flag. Guards go after enemies who come within 45 m of the flag or attack it, and then return. A ring shows
+  the 30 m while you place troops. Bringing a flag down (2500 HP) doesn't destroy it: it goes back up at
+  full health in the attackers' color. Surviving guards try to win it back. A team is still in the
+  battle while it holds a flag.
 
 ### Special
 

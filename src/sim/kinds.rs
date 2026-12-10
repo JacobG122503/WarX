@@ -20,6 +20,7 @@ pub enum Kind {
     Barracks = 13,
     Bomber = 14,
     Scout = 15,
+    Flag = 16,
 }
 
 pub struct Stats {
@@ -66,7 +67,7 @@ pub struct Stats {
     pub regen: f32,
 }
 
-pub const KIND_COUNT: usize = 16;
+pub const KIND_COUNT: usize = 17;
 
 pub static STATS: [Stats; KIND_COUNT] = [
     Stats {
@@ -488,6 +489,32 @@ pub static STATS: [Stats; KIND_COUNT] = [
         repair: 0.0,
         regen: 0.0,
     },
+    // Never destroyed: at 0 HP it goes over to whoever did it, at full health.
+    Stats {
+        name: "Flag",
+        blurb: "Troops placed near it guard it. Knocked down, it goes back up in the attackers' color.",
+        hp: 2500.0,
+        speed: 0.0,
+        radius: 0.9,
+        range: 0.0,
+        acquire: 0.0,
+        damage: 0.0,
+        cooldown: 1.0,
+        burst: 1,
+        burst_interval: 0.0,
+        accuracy: 0.0,
+        armor: 0.0,
+        bullet_speed: 0.0,
+        melee: false,
+        heal: 0.0,
+        wall_damage: 0.0,
+        splash: 0.0,
+        pierce: 0.0,
+        min_range: 0.0,
+        indirect: false,
+        repair: 0.0,
+        regen: 0.0,
+    },
 ];
 
 impl Kind {
@@ -511,6 +538,7 @@ impl Kind {
             Kind::Bomber => "K".into(),
             Kind::Scout => "N".into(),
             Kind::Barracks => "B".into(),
+            Kind::Flag => "L".into(),
             _ => Self::DIGITS.iter().position(|k| *k == self).map(|i| ((i + 1) % 10).to_string()).unwrap_or_default(),
         }
     }
@@ -530,6 +558,7 @@ impl Kind {
         Kind::MgNest,
         Kind::MortarNest,
         Kind::Barracks,
+        Kind::Flag,
         Kind::Flash,
         Kind::Reaper,
         Kind::Shardbearer,
@@ -542,19 +571,19 @@ impl Kind {
     /// Emplacements that never move.
     #[inline]
     pub fn is_static(self) -> bool {
-        matches!(self, Kind::MgNest | Kind::MortarNest | Kind::Barracks)
+        matches!(self, Kind::MgNest | Kind::MortarNest | Kind::Barracks | Kind::Flag)
     }
 
     /// Vehicles, emplacements and buildings: repaired by engineers, not healed by medics.
     #[inline]
     pub fn is_machine(self) -> bool {
-        matches!(self, Kind::Tank | Kind::MgNest | Kind::MortarNest | Kind::Barracks)
+        matches!(self, Kind::Tank | Kind::MgNest | Kind::MortarNest | Kind::Barracks | Kind::Flag)
     }
 
     /// Buildings (placed one at a time).
     #[inline]
     pub fn is_building(self) -> bool {
-        self == Kind::Barracks
+        matches!(self, Kind::Barracks | Kind::Flag)
     }
 
     /// What a barracks can be filled with: anything that walks.

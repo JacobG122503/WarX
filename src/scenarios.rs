@@ -1,7 +1,7 @@
 //! Preset battles and placement helpers.
 
 use crate::sim::squads::Squad;
-use crate::sim::{Kind, Tile, World, MAP_SIZE};
+use crate::sim::{Kind, Tile, World, MAP_SIZE, NONE};
 use std::collections::HashMap;
 use glam::Vec2;
 
@@ -85,6 +85,10 @@ pub fn place_formation(world: &mut World, pv: &FormationPreview) -> usize {
             return;
         }
         count += 1;
+        if world.units.last().unwrap().flag != NONE {
+            // Guarding a flag: it stands where it was put.
+            return;
+        }
         let id = *blocks.entry((center.x.to_bits(), center.y.to_bits())).or_insert_with(|| {
             world.squads.push(Squad {
                 kind: pv.kind,
@@ -332,6 +336,17 @@ pub fn formation_test(world: &mut World) {
     block(Kind::Infantry, 0, -120.0, -85.0, Vec2::X);
     block(Kind::Medic, 0, -128.0, -125.0, Vec2::X);
     fill_rect(world, Kind::Infantry, 1, Vec2::new(m + 50.0, m - 45.0), Vec2::new(m + 75.0, m + 45.0), 1.4, -Vec2::X);
+    world.recount();
+}
+
+/// Riflemen guarding a flag against a bigger force.
+pub fn flag_test(world: &mut World) {
+    world.clear_all();
+    let m = MAP_SIZE * 0.5;
+    world.place(Kind::Flag, 0, Vec2::new(m, m), Vec2::X);
+    fill_rect(world, Kind::Infantry, 0, Vec2::new(m - 12.0, m - 12.0), Vec2::new(m + 12.0, m + 12.0), 2.4, Vec2::X);
+    fill_rect(world, Kind::Swordsman, 1, Vec2::new(m + 70.0, m - 20.0), Vec2::new(m + 80.0, m + 20.0), 1.5, -Vec2::X);
+    fill_rect(world, Kind::Infantry, 1, Vec2::new(m + 85.0, m - 20.0), Vec2::new(m + 95.0, m + 20.0), 1.5, -Vec2::X);
     world.recount();
 }
 

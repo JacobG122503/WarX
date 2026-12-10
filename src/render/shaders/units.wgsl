@@ -25,6 +25,8 @@ const EXT: f32 = 2.6;
 const MIN_PX: f32 = 1.15;
 // An exclamation mark over a troop's head.
 const MARK: u32 = 200u;
+// Flags stay big enough to spot from any distance.
+const FLAG: u32 = 16u;
 
 @vertex
 fn vs_unit(@builtin(vertex_index) vi: u32, inst: UIn) -> UOut {
@@ -32,7 +34,7 @@ fn vs_unit(@builtin(vertex_index) vi: u32, inst: UIn) -> UOut {
     let mark = (inst.kind_flags & 255u) == MARK;
     // Marks carry their smallest on-screen size in hp and the radius of the
     // troop underneath in hit, and float just above it.
-    let rpx = max(inst.radius * g.zoom, select(MIN_PX, inst.hp, mark));
+    let rpx = max(inst.radius * g.zoom, select(select(MIN_PX, 5.0, (inst.kind_flags & 255u) == FLAG), inst.hp, mark));
     let rr = rpx / g.zoom;
     var o: UOut;
     let lift = select(0.0, max(inst.hit, MIN_PX / g.zoom) + 1.9 * rr, mark);
@@ -110,6 +112,11 @@ fn fs_unit(in: UOut) -> @location(0) vec4<f32> {
         m = over(m, vec3<f32>(0.02, 0.015, 0.01), cov(d - 0.26, aa));
         m = over(m, vec3<f32>(1.0, 0.72, 0.06), cov(d, aa));
         return m * fade;
+    }
+
+    if (kind == FLAG) {
+        // The bar sits under the base, clear of the cloth.
+        return health_bar(draw_flag(in.q, team, flash, hit, aa), in.q - vec2<f32>(0.0, 3.5), rpx, hp, aa);
     }
 
     // Placement preview: faint outline where the troop will stand.
@@ -433,6 +440,38 @@ fn fs_unit(in: UOut) -> @location(0) vec4<f32> {
     }
 
     return health_bar(col, q, rpx, hp, aa);
+}
+
+// Stone base, a pole and a cloth waving in the wind. `flash` is 1 the moment
+// it changes hands: the new color runs up the pole.
+fn draw_flag(q: vec2<f32>, team: vec3<f32>, flash: f32, hit: f32, aa: f32) -> vec4<f32> {
+    var col = vec4<f32>(0.0);
+    // Shadow of the pole and cloth on the ground.
+    let sh = sd_box(q - vec2<f32>(1.35, 0.1), vec2<f32>(0.85, 0.42));
+    col = over(col, vec3<f32>(0.0), (1.0 - smoothstep(-0.1, 0.3, sh)) * 0.28);
+    let base = q - vec2<f32>(0.0, 0.35);
+    let L = normalize(vec2<f32>(-0.6, -0.8));
+    col = over(col, vec3<f32>(0.10, 0.095, 0.085), cov(length(base) - 0.72, aa));
+    col = over(col, vec3<f32>(0.30, 0.28, 0.25) * (0.85 + 0.3 * clamp(dot(base, L), -1.0, 1.0)), cov(length(base) - 0.6, aa));
+    col = over(col, team * 0.8, cov(abs(length(base) - 0.43) - 0.06, aa));
+    // Cloth.
+    let drop = flash * flash * 1.4;
+    let c = q - vec2<f32>(0.0, -2.3 + drop);
+    let u = clamp(c.x / 2.1, 0.0, 1.0);
+    let wave = sin(c.x * 3.4 - g.time * 5.0) * 0.16 * u + 0.06 * u;
+    let y = c.y - wave;
+    let cloth = max(max(-c.x, c.x - 2.1), max(-y, y - 1.3));
+    let fold = cos(c.x * 3.4 - g.time * 5.0) * 0.22 * u;
+    var cc = min(team * (1.05 + fold), vec3<f32>(1.0));
+    cc = mix(cc, vec3<f32>(1.0), hit * 0.35);
+    col = over(col, team * 0.22, cov(cloth - 0.07, aa));
+    col = over(col, cc, cov(cloth, aa));
+    // Pole with a gold finial.
+    let pole = sd_box(q - vec2<f32>(0.0, -1.0), vec2<f32>(0.075, 1.4));
+    col = over(col, vec3<f32>(0.05, 0.045, 0.04), cov(pole - 0.05, aa));
+    col = over(col, vec3<f32>(0.62, 0.58, 0.50), cov(pole, aa));
+    col = over(col, vec3<f32>(0.95, 0.62, 0.12), cov(length(q - vec2<f32>(0.0, -2.42)) - 0.13, aa));
+    return col;
 }
 
 fn draw_tank(fwd: vec2<f32>, q_in: vec2<f32>, team: vec3<f32>, flash: f32, hit: f32, aa_in: f32) -> vec4<f32> {
