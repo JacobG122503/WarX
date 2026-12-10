@@ -572,7 +572,15 @@ fn screenshot(args: &[String]) {
     let mut encoder = device.create_command_encoder(&Default::default());
     let preview = arg_value(args, "--preview").map(|v| {
         let n: Vec<f32> = v.split(',').filter_map(|s| s.parse().ok()).collect();
-        scenarios::FormationPreview::boxed(Kind::Infantry, 2, Vec2::new(n[0], n[1]), Vec2::new(n[2], n[3]), 1.3, Vec2::X)
+        scenarios::FormationPreview {
+            kind: Kind::Infantry,
+            team: 2,
+            a: Vec2::new(n[0], n[1]),
+            b: Vec2::new(n[2], n[3]),
+            spacing: 1.3,
+            block: if game.place_mode == PlaceMode::Formation { game.block } else { 0 },
+            facing: Vec2::X,
+        }
     });
     renderer.render(&device, &queue, &mut encoder, &view, (w, h), &game.world, &decals, preview, &game.cam, game.time, 0.0);
     let sd = egui_wgpu::ScreenDescriptor { size_in_pixels: [w, h], pixels_per_point: ppp };

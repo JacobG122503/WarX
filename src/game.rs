@@ -21,7 +21,7 @@ pub enum Tool {
 pub enum PlaceMode {
     /// Drag a rectangle; fill it with a grid of troops.
     Box,
-    /// Drag the front line; troops form up in ranks behind it, facing the enemy.
+    /// Drag a rectangle; fill it with separate square blocks of troops.
     Formation,
     Brush,
     Single,
@@ -60,8 +60,8 @@ pub struct Game {
     pub place_mode: PlaceMode,
     pub wall_line: bool,
     pub spacing: f32,
-    /// Depth of a Formation-mode battle line.
-    pub ranks: u32,
+    /// Troops along each side of a Formation-mode block.
+    pub block: u32,
     pub brush_radius: f32,
     pub brush_rate: u32,
     pub wall_radius: f32,
@@ -127,7 +127,7 @@ impl Game {
             place_mode: PlaceMode::Box,
             wall_line: true,
             spacing: 1.3,
-            ranks: 4,
+            block: 8,
             brush_radius: 8.0,
             brush_rate: 30,
             wall_radius: 1.2,
@@ -367,19 +367,17 @@ impl Game {
     pub fn formation_preview(&self) -> Option<scenarios::FormationPreview> {
         let d = self.drag?;
         let (a, b) = (d.start, self.mouse_world);
-        match self.tool {
-            Tool::Troop(kind) if !kind.is_building() && a.distance(b) >= 0.5 => match self.place_mode {
-                PlaceMode::Box => {
-                    Some(scenarios::FormationPreview::boxed(kind, self.team, a, b, self.spacing, self.default_facing((a + b) * 0.5)))
-                }
-                PlaceMode::Formation => {
-                    let facing = scenarios::line_facing(a, b, self.default_facing((a + b) * 0.5));
-                    Some(scenarios::FormationPreview { kind, team: self.team, a, b, spacing: self.spacing, ranks: self.ranks.max(1), facing })
-                }
-                _ => None,
-            },
-            _ => None,
+        let Tool::Troop(kind) = self.tool else { return None };
+        if kind.is_building() || a.distance(b) < 0.5 {
+            return None;
         }
+        let block = match self.place_mode {
+            PlaceMode::Box => 0,
+            PlaceMode::Formation => self.block.max(1),
+            _ => return None,
+        };
+        let facing = self.default_facing((a + b) * 0.5);
+        Some(scenarios::FormationPreview { kind, team: self.team, a, b, spacing: self.spacing, block, facing })
     }
 
     /// The unit the camera is following, if any.

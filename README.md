@@ -41,8 +41,8 @@ Picking a troop or defense opens its placement options in a small window at the 
 four placement modes:
 
 - **Box** (default): drag a rectangle and it fills with a grid of troops.
-- **Formation**: drag the front line. Troops form up in staggered ranks behind it (set how many with
-  the Ranks slider), facing the enemy.
+- **Formation**: drag a rectangle and it fills with separate square blocks of troops, like a marching
+  army. The Block slider sets how many troops are on each side of a block.
 - **Brush**: paint troops on as you drag.
 - **Single**: one troop per click.
 

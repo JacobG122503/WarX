@@ -3,9 +3,9 @@
 use crate::sim::{Kind, Tile, World, MAP_SIZE};
 use glam::Vec2;
 
-/// A formation the player is currently dragging out: a filled box from
-/// corner `a` to corner `b` (ranks == 0), or a battle line whose front runs
-/// from `a` to `b`, `ranks` deep, facing `facing`.
+/// Troops the player is currently dragging out: the rectangle from corner `a`
+/// to corner `b`, filled evenly (`block` == 0) or with separate square blocks
+/// about `block` troops on a side, like companies on parade.
 #[derive(Clone, Copy)]
 pub struct FormationPreview {
     pub kind: Kind,
@@ -13,60 +13,52 @@ pub struct FormationPreview {
     pub a: Vec2,
     pub b: Vec2,
     pub spacing: f32,
-    pub ranks: u32,
+    pub block: u32,
     pub facing: Vec2,
 }
 
-impl FormationPreview {
-    pub fn boxed(kind: Kind, team: u8, a: Vec2, b: Vec2, spacing: f32, facing: Vec2) -> Self {
-        Self { kind, team, a, b, spacing, ranks: 0, facing }
-    }
+/// Lanes between blocks, in multiples of the troop spacing.
+const LANE: f32 = 3.5;
+
+/// Troop offsets along one side of a blocked formation `len` meters long. The
+/// side is split into equal blocks of about `block` troops, and any slack goes
+/// into the lanes so the formation ends exactly where the drag does.
+fn block_axis(len: f32, sp: f32, block: u32) -> Vec<f32> {
+    let lane = sp * LANE;
+    let side = (block.max(1) - 1) as f32 * sp;
+    let blocks = ((len + lane) / (side + lane)).round().max(1.0);
+    let room = ((len - (blocks - 1.0) * lane) / blocks).max(0.0);
+    let per = (room / sp + 1e-3).floor() + 1.0;
+    let width = (per - 1.0) * sp;
+    let step = if blocks > 1.0 { width + (len - blocks * width) / (blocks - 1.0) } else { 0.0 };
+    (0..blocks as u32).flat_map(|b| (0..per as u32).map(move |k| b as f32 * step + k as f32 * sp)).collect()
 }
 
-/// Which way a battle line from `a` to `b` faces: square to the line, on the
-/// side `toward` points to.
-pub fn line_facing(a: Vec2, b: Vec2, toward: Vec2) -> Vec2 {
-    let Some(t) = (b - a).try_normalize() else { return toward };
-    let nrm = Vec2::new(-t.y, t.x);
-    if nrm.dot(toward) >= 0.0 {
-        nrm
-    } else {
-        -nrm
-    }
-}
-
-/// Every position of a formation (box or ranks), in a deterministic order.
+/// Every position of a dragged-out formation, in a deterministic order.
 pub fn preview_positions(pv: &FormationPreview, mut f: impl FnMut(Vec2)) {
-    if pv.ranks == 0 {
+    if pv.block == 0 {
         formation_positions(pv.kind, pv.a, pv.b, pv.spacing, f);
         return;
     }
+    let mn = pv.a.min(pv.b);
+    let size = pv.a.max(pv.b) - mn;
     let sp = pv.spacing.max(min_spacing(pv.kind));
-    let len = pv.a.distance(pv.b);
-    let t = (pv.b - pv.a).try_normalize().unwrap_or(Vec2::new(-pv.facing.y, pv.facing.x));
-    let mut rng = fastrand::Rng::with_seed((pv.a.x * 7.0 + pv.a.y * 13.0 + sp * 17.0) as u64);
-    for r in 0..pv.ranks {
-        // Odd ranks sit in the gaps of the rank in front (staggered).
-        let off = if r % 2 == 1 { sp * 0.5 } else { 0.0 };
-        if off > len && r > 0 {
-            continue;
-        }
-        let n = ((len - off).max(0.0) / sp).floor() as u32 + 1;
-        for k in 0..n {
-            let jitter = Vec2::new(rng.f32() - 0.5, rng.f32() - 0.5) * sp * 0.1;
-            f(pv.a + t * (off + k as f32 * sp) - pv.facing * (r as f32 * sp) + jitter);
+    let xs = block_axis(size.x, sp, pv.block);
+    for y in block_axis(size.y, sp, pv.block) {
+        for x in &xs {
+            f(mn + Vec2::new(*x, y));
         }
     }
 }
 
 /// How many troops a formation would place (for the drag label).
 pub fn preview_count(pv: &FormationPreview) -> usize {
-    if pv.ranks == 0 {
+    if pv.block == 0 {
         return rect_count(pv.kind, pv.a, pv.b, pv.spacing);
     }
-    let mut n = 0;
-    preview_positions(pv, |_| n += 1);
-    n
+    let size = (pv.a - pv.b).abs();
+    let sp = pv.spacing.max(min_spacing(pv.kind));
+    block_axis(size.x, sp, pv.block).len() * block_axis(size.y, sp, pv.block).len()
 }
 
 /// Place a formation for real. Returns the count spawned.
@@ -279,10 +271,10 @@ pub fn barracks_test(world: &mut World) {
     let pv = FormationPreview {
         kind: Kind::Swordsman,
         team: 1,
-        a: Vec2::new(m + 25.0, m - 25.0),
-        b: Vec2::new(m + 25.0, m + 25.0),
-        spacing: 1.4,
-        ranks: 3,
+        a: Vec2::new(m + 18.0, m - 25.0),
+        b: Vec2::new(m + 32.0, m + 25.0),
+        spacing: 1.3,
+        block: 5,
         facing: -Vec2::X,
     };
     place_formation(world, &pv);

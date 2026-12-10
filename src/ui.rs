@@ -330,11 +330,11 @@ fn tool_card(
 fn slider_row(ui: &mut egui::Ui, label: &str, slider: egui::Slider<'_>) {
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 6.0;
-        let (r, _) = ui.allocate_exact_size(Vec2::new(64.0, 28.0), Sense::hover());
-        ui.painter().text(r.left_center(), egui::Align2::LEFT_CENTER, label, FontId::proportional(13.5), TEXT);
-        ui.spacing_mut().slider_width = (ui.available_width() - 70.0).max(40.0);
+        let (r, _) = ui.allocate_exact_size(Vec2::new(52.0, 18.0), Sense::hover());
+        ui.painter().text(r.left_center(), egui::Align2::LEFT_CENTER, label, FontId::proportional(11.5), TEXT);
+        ui.spacing_mut().slider_width = (ui.available_width() - 52.0).max(40.0);
         // As tall as the value box, so slider and value line up.
-        ui.spacing_mut().interact_size.y = 28.0;
+        ui.spacing_mut().interact_size.y = 18.0;
         ui.add(slider);
     });
 }
@@ -342,14 +342,14 @@ fn slider_row(ui: &mut egui::Ui, label: &str, slider: egui::Slider<'_>) {
 fn segmented<T: PartialEq + Copy>(ui: &mut egui::Ui, value: &mut T, options: &[(T, &str)]) {
     let w = ui.available_width();
     let n = options.len() as f32;
-    let bw = (w - (n - 1.0) * 4.0) / n;
+    let bw = (w - (n - 1.0) * 3.0) / n;
     ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 4.0;
+        ui.spacing_mut().item_spacing.x = 3.0;
         for (v, label) in options {
             let sel = *value == *v;
-            let text = RichText::new(*label).size(14.0).color(if sel { Color32::WHITE } else { TEXT });
+            let text = RichText::new(*label).size(11.5).color(if sel { Color32::WHITE } else { TEXT });
             let b = egui::Button::new(text).fill(if sel { ACCENT.linear_multiply(0.35) } else { CARD_BG });
-            if ui.add_sized([bw, 30.0], b).clicked() {
+            if ui.add_sized([bw, 19.0], b).clicked() {
                 *value = *v;
             }
         }
@@ -750,11 +750,9 @@ fn troop_subtitle(kind: Kind) -> String {
 /// Placement options for the selected tool, in a small window at the top left
 /// of the map, under the title bar. It goes away with the tool once something is placed.
 fn tool_options(ctx: &egui::Context, game: &mut Game) {
-    let title = match game.tool {
-        Tool::Troop(k) if !k.is_building() => k.name(),
-        Tool::Defense(t) => t.name(),
-        _ => return,
-    };
+    if !matches!(game.tool, Tool::Troop(k) if !k.is_building()) && !matches!(game.tool, Tool::Defense(_)) {
+        return;
+    }
     let free = ctx.available_rect().shrink(10.0);
     egui::Area::new(egui::Id::new("tool_options"))
         .order(egui::Order::Foreground)
@@ -765,12 +763,14 @@ fn tool_options(ctx: &egui::Context, game: &mut Game) {
             egui::Frame::default()
                 .fill(PANEL_BG.to_opaque())
                 .stroke(Stroke::new(1.0_f32, Color32::from_rgb(60, 64, 74)))
-                .corner_radius(CornerRadius::same(8))
-                .inner_margin(Margin::same(12))
+                .corner_radius(CornerRadius::same(6))
+                .inner_margin(Margin::same(6))
                 .show(ui, |ui| {
-                    ui.set_width(330.0);
-                    ui.label(RichText::new(title).size(15.0).family(semi()).color(TEXT));
-                    ui.add_space(2.0);
+                    ui.set_width(216.0);
+                    let st = ui.style_mut();
+                    st.override_font_id = Some(FontId::proportional(11.5));
+                    st.spacing.button_padding = Vec2::new(4.0, 1.0);
+                    st.spacing.item_spacing.y = 3.0;
                     if let Tool::Defense(_) = game.tool {
                         segmented(ui, &mut game.wall_line, &[(true, "Line"), (false, "Paint")]);
                         slider_row(ui, "Thickness", egui::Slider::new(&mut game.wall_radius, 1.0..=8.0).suffix(" m"));
@@ -786,7 +786,7 @@ fn tool_options(ctx: &egui::Context, game: &mut Game) {
                             slider_row(ui, "Spacing", egui::Slider::new(&mut game.spacing, 1.0..=5.0).suffix(" m"));
                         }
                         PlaceMode::Formation => {
-                            slider_row(ui, "Ranks", egui::Slider::new(&mut game.ranks, 1..=30));
+                            slider_row(ui, "Block", egui::Slider::new(&mut game.block, 2..=30));
                             slider_row(ui, "Spacing", egui::Slider::new(&mut game.spacing, 1.0..=5.0).suffix(" m"));
                         }
                         PlaceMode::Brush => {
@@ -969,34 +969,15 @@ fn overlays(ctx: &egui::Context, game: &mut Game) {
                 painter.circle_stroke(mp, (kind.stats().radius * zoom_pt).max(4.0), Stroke::new(1.5_f32, team_c));
             }
             Tool::Troop(kind) => match game.place_mode {
-                PlaceMode::Box => {
+                PlaceMode::Box | PlaceMode::Formation => {
                     if let Some(d) = game.drag {
                         let a = to_pt(game.cam.world_to_screen(d.start));
                         let r = Rect::from_two_pos(a, mp);
                         painter.rect_filled(r, 2.0, team_c.linear_multiply(0.12));
                         painter.rect_stroke(r, 2.0, Stroke::new(1.5_f32, team_c), egui::StrokeKind::Inside);
-                        let n = scenarios::rect_count(kind, d.start, mw, game.spacing);
+                        let n = game.formation_preview().map_or(1, |pv| scenarios::preview_count(&pv));
                         let label = format!("{} {}", fmt_num(n), kind.name());
                         painter.text(r.center_top() - Vec2::new(0.0, 6.0), Align2::CENTER_BOTTOM, label, FontId::new(16.0, semi()), Color32::WHITE);
-                    } else {
-                        painter.circle_stroke(mp, (kind.stats().radius * zoom_pt).max(3.0), Stroke::new(1.5_f32, team_c));
-                    }
-                }
-                PlaceMode::Formation => {
-                    if let Some(pv) = game.formation_preview() {
-                        // The front line, and an arrow showing which way it faces.
-                        let a = to_pt(game.cam.world_to_screen(pv.a));
-                        painter.line_segment([a, mp], Stroke::new(2.0_f32, team_c));
-                        let mid = to_pt(game.cam.world_to_screen((pv.a + pv.b) * 0.5));
-                        let f = Vec2::new(pv.facing.x, pv.facing.y);
-                        let tip = mid + f * 26.0;
-                        let side = Vec2::new(-f.y, f.x);
-                        painter.line_segment([mid, tip], Stroke::new(2.0_f32, team_c));
-                        painter.line_segment([tip, tip - f * 8.0 + side * 6.0], Stroke::new(2.0_f32, team_c));
-                        painter.line_segment([tip, tip - f * 8.0 - side * 6.0], Stroke::new(2.0_f32, team_c));
-                        let n = scenarios::preview_count(&pv);
-                        let label = format!("{} {}  ·  {} deep", fmt_num(n), kind.name(), pv.ranks);
-                        painter.text(mp + Vec2::new(12.0, -12.0), Align2::LEFT_BOTTOM, label, FontId::new(16.0, semi()), Color32::WHITE);
                     } else {
                         painter.circle_stroke(mp, (kind.stats().radius * zoom_pt).max(3.0), Stroke::new(1.5_f32, team_c));
                     }

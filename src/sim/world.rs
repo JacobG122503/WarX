@@ -2694,21 +2694,34 @@ mod tests {
     }
 
     #[test]
-    fn formation_line_faces_the_enemy_in_ranks() {
-        use crate::scenarios::{line_facing, preview_count, preview_positions, FormationPreview};
-        let (a, b) = (Vec2::new(100.0, 100.0), Vec2::new(100.0, 120.0));
-        // Enemy to the east: the line faces +x and the ranks stack to the west.
-        let facing = line_facing(a, b, Vec2::X);
-        assert!((facing - Vec2::X).length() < 1e-4);
-        let pv = FormationPreview { kind: Kind::Infantry, team: 0, a, b, spacing: 2.0, ranks: 3, facing };
-        let mut pts = Vec::new();
-        preview_positions(&pv, |p| pts.push(p));
-        assert_eq!(pts.len(), preview_count(&pv));
-        assert_eq!(pts.len(), 11 + 10 + 11);
-        assert!(pts.iter().all(|p| p.x <= 100.5 && p.x >= 95.5 && p.y >= 99.5 && p.y <= 120.5));
-        let mut w = World::new();
-        assert_eq!(crate::scenarios::place_formation(&mut w, &pv), 32);
-        assert!(w.units.iter().all(|u| u.dir == Vec2::X));
+    fn formation_fills_the_drag_with_equal_blocks() {
+        use crate::scenarios::{place_formation, preview_count, preview_positions, FormationPreview};
+        for (size, block) in [(Vec2::new(40.0, 25.0), 8), (Vec2::new(63.0, 7.0), 5), (Vec2::new(3.0, 2.0), 10), (Vec2::new(90.0, 90.0), 12)] {
+            let a = Vec2::new(200.0, 200.0);
+            // Dragged up and to the left: the corners' order doesn't matter.
+            let pv = FormationPreview { kind: Kind::Infantry, team: 0, a: a + size, b: a, spacing: 1.3, block, facing: Vec2::X };
+            let mut pts = Vec::new();
+            preview_positions(&pv, |p| pts.push(p));
+            assert_eq!(pts.len(), preview_count(&pv));
+            assert!(pts.iter().all(|p| p.cmpge(a - 0.01).all() && p.cmple(a + size + 0.01).all()), "stays inside the drag");
+            // Along the top row: runs of equal length with clear lanes between.
+            let row: Vec<f32> = pts.iter().filter(|p| (p.y - pts[0].y).abs() < 1e-3).map(|p| p.x).collect();
+            let mut runs = vec![1];
+            for w in row.windows(2) {
+                if w[1] - w[0] > 1.3 * 2.0 {
+                    runs.push(1);
+                } else {
+                    *runs.last_mut().unwrap() += 1;
+                }
+            }
+            assert!(runs.iter().all(|r| *r == runs[0]), "uneven blocks {runs:?}");
+            if size.x > 35.0 {
+                assert!(runs.len() >= 3, "{runs:?}");
+                assert!((row.last().unwrap() - (a.x + size.x)).abs() < 0.01, "reaches the far edge");
+            }
+            let mut w = World::new();
+            assert_eq!(place_formation(&mut w, &pv), pts.len());
+        }
     }
 
     #[test]
