@@ -63,7 +63,8 @@ wedges.
 
 Troops placed with **Intel** checked (the default) know where every enemy is and go after them.
 
-Troops placed without it stay where they are until they see an enemy or are told about one. Scouts
+Troops placed without it stay where they are until they see an enemy, come under fire or are told about one. Shots
+landing within 4 m tell them where that team is, even from out of sight. Scouts
 always start without intel and go looking. When one spots an enemy army, an exclamation mark in
 that army's color appears over its head and it runs back to tell its own troops. Everyone within 12 m hears it, and troops who
 know pass it on to others within 7 m, so the news spreads through a big army in seconds. They then

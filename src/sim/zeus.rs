@@ -196,6 +196,7 @@ impl World {
                 len: 0.0,
                 splash: 0.0,
                 pierce: 0.0,
+                scout: false,
                 style: 4,
             });
         }

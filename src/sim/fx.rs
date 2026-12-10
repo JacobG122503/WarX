@@ -66,6 +66,8 @@ pub struct Tracer {
     pub splash: f32,
     /// Fraction of armor the explosion ignores.
     pub pierce: f32,
+    /// Shot by a scout: says nothing about where its army is.
+    pub scout: bool,
     /// 0 bullet, 1 rocket (smoke trail), 2 mortar shell (arcs).
     pub style: u8,
 }

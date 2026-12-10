@@ -236,6 +236,8 @@ impl Taken {
     }
 }
 
+/// Shots landing this close tell troops where they're coming from.
+const NEAR_MISS: f32 = 4.0;
 /// How far a scout's shouting carries, and word passed on between troops.
 const YELL: f32 = 12.0;
 const PASS_ON: f32 = 7.0;
@@ -1504,6 +1506,7 @@ impl World {
                         len: 0.0,
                         splash: 0.0,
                         pierce: 0.0,
+                        scout: false,
                         style: 3,
                     });
                 }
@@ -1758,6 +1761,7 @@ impl World {
                 len,
                 splash: st.splash,
                 pierce: st.pierce,
+                scout: su.kind == Kind::Scout,
                 style,
             });
         }
@@ -2005,6 +2009,7 @@ impl World {
                 len: 0.0,
                 splash: 0.0,
                 pierce: 0.0,
+                scout: false,
                 style: 3,
             });
         }
@@ -2200,6 +2205,9 @@ impl World {
             if trs[i].t >= trs[i].dur {
                 let tr = trs.swap_remove(i);
                 let dir = (tr.to - tr.from).normalize_or_zero();
+                if tr.style < 3 && !tr.scout {
+                    self.under_fire(tr.to, NEAR_MISS, tr.team);
+                }
                 if tr.style >= 3 {
                     // Lightning (speedster trail / thrown bolt): purely visual.
                 } else if tr.splash > 0.0 {
@@ -2256,6 +2264,26 @@ impl World {
         self.tracers = trs;
     }
 
+    /// A shot or blast from `team` came down at `at`: troops there who didn't
+    /// know where that team is do now, and pass it on.
+    fn under_fire(&mut self, at: Vec2, radius: f32, team: u8) {
+        let unaware = |t: usize| t != team as usize && self.ignorant[t] & (1 << team) != 0;
+        if !(0..MAX_TEAMS).any(unaware) {
+            return;
+        }
+        let ((x0, y0), (x1, y1)) = (Walls::cell_of(at - radius), Walls::cell_of(at + radius));
+        for y in y0.max(0)..=y1.min(NAV_W as i32 - 1) {
+            for x in x0.max(0)..=x1.min(NAV_W as i32 - 1) {
+                for &j in self.cgrid.cell(y as usize * NAV_W + x as usize) {
+                    let Some(u) = self.units.get_mut(j as usize) else { continue };
+                    if u.team != team && u.pos.distance_squared(at) < radius * radius {
+                        learn(u, 1 << team);
+                    }
+                }
+            }
+        }
+    }
+
     /// Shell impact: damages enemy troops and defenses in a radius.
     /// `direct`: the unit the shot hit squarely (takes full damage), or NONE.
     fn explode(&mut self, at: Vec2, radius: f32, dmg: f32, team: u8, pierce: f32, direct: u32) {
@@ -2268,6 +2296,7 @@ impl World {
     /// An explosion's damage and visuals without its sound.
     #[allow(clippy::too_many_arguments)]
     fn blast(&mut self, at: Vec2, radius: f32, dmg: f32, team: u8, pierce: f32, direct: u32, hit: Hit) {
+        self.under_fire(at, radius + NEAR_MISS, team);
         // Troops: the collision grid still indexes this tick's units.
         let r2 = radius * radius;
         let (cx, cy) = Walls::cell_of(at);
@@ -4623,6 +4652,38 @@ mod tests {
         w.spawn(Kind::Barracks, 2, Vec2::new(700.0, 505.0), -Vec2::X);
         run(&mut w, 10.0);
         assert!(w.units.iter().filter(|u| u.team == 0).all(|u| u.pos.x > 525.0));
+    }
+
+    #[test]
+    fn troops_under_fire_from_out_of_sight_go_after_the_shooters() {
+        for (kind, away) in [(Kind::MgNest, 62.0), (Kind::MortarNest, 120.0), (Kind::Zeus, 80.0)] {
+            let mut w = World::new();
+            w.place_intel = false;
+            block_army(&mut w, Kind::Infantry, 0, Vec2::new(300.0, 480.0), Vec2::new(325.0, 520.0), 8);
+            // Too far from the others to hear about it.
+            w.spawn(Kind::Infantry, 0, Vec2::new(200.0, 800.0), Vec2::X);
+            w.place_intel = true;
+            let x = 325.0 + away;
+            w.spawn(kind, 1, Vec2::new(x, 500.0), -Vec2::X);
+            let start: Vec<Vec2> = w.squads.iter().map(|q| q.pos).collect();
+            run(&mut w, 12.0);
+            assert!(w.squads.iter().zip(&start).all(|(q, p)| q.broken || q.pos.x > p.x + 5.0), "{kind:?}: still standing there");
+            let loner = w.units.iter().find(|u| u.team == 0 && u.pos.y > 700.0).unwrap();
+            assert!(loner.intel == 0 && loner.pos.x < 201.0);
+        }
+        // A scout's pistol gives nothing away.
+        let mut w = World::new();
+        w.place_intel = false;
+        w.spawn(Kind::Tank, 0, Vec2::new(300.0, 300.0), Vec2::X);
+        w.spawn(Kind::Barracks, 1, Vec2::new(900.0, 900.0), -Vec2::X);
+        w.step(1.0 / 60.0);
+        w.spawn(Kind::Scout, 1, Vec2::new(312.0, 300.0), -Vec2::X);
+        w.recount();
+        w.fire(2, 0);
+        assert_eq!(w.tracers.len(), 1);
+        w.units.pop();
+        run(&mut w, 0.5);
+        assert!(w.tracers.is_empty() && w.units[0].intel == 0);
     }
 
     #[test]
