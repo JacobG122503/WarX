@@ -45,6 +45,15 @@ fn fs_shadow(in: UOut) -> @location(0) vec4<f32> {
         return vec4<f32>(0.0);
     }
     let rpx = in.misc.w;
+    if ((in.kind_flags & 255u) == 13u) {
+        // Barracks: a long boxy shadow cast down-right.
+        let fwd = in.dir;
+        let rt = vec2<f32>(-fwd.y, fwd.x);
+        let sq = in.q - vec2<f32>(0.22, 0.3);
+        let f = vec2<f32>(dot(sq, fwd), dot(sq, rt));
+        let d = sd_box(f, vec2<f32>(0.8, 0.98));
+        return vec4<f32>(0.0, 0.0, 0.0, (1.0 - smoothstep(-0.05, 0.25, d)) * 0.45);
+    }
     // Airborne units cast a smaller, fainter shadow further away.
     let air = ((in.kind_flags >> 8u) & 64u) != 0u;
     let off = select(vec2<f32>(0.32, 0.45), vec2<f32>(0.9, 1.25), air);
@@ -95,6 +104,10 @@ fn fs_unit(in: UOut) -> @location(0) vec4<f32> {
     }
     if (kind == 7u || kind == 8u) {
         return health_bar(draw_nest(in.dir, q, team, flash, hit, aa, kind), q, rpx, hp, aa);
+    }
+    if (kind == 13u) {
+        let filled = (in.kind_flags & 65536u) != 0u;
+        return health_bar(draw_barracks(in.dir, q, team, flash, hit, hp, aa, filled), q, rpx, hp, aa);
     }
 
     // Far zoom: plain dot, bright so huge armies read as solid color masses.
@@ -339,6 +352,28 @@ fn fs_unit(in: UOut) -> @location(0) vec4<f32> {
             let pulse = 0.7 + 0.3 * sin(g.time * 5.0);
             col = vec4<f32>(col.rgb + vec3<f32>(0.9, 1.6, 2.6) * inside * pulse * (0.6 - hp) * 2.0, col.a);
         }
+    } else if (kind == 14u) {
+        // Suicide bomber: sticks of explosive strapped across the chest with a
+        // blinking light, dark balaclava.
+        for (var k = -1; k <= 1; k = k + 1) {
+            let sp = f - vec2<f32>(0.62, f32(k) * 0.38);
+            let stick = sd_box(sp, vec2<f32>(0.36, 0.12)) - 0.03;
+            col = over(col, vec3<f32>(0.52, 0.36, 0.16) * (0.85 + 0.3 * clamp(dot(q, L), -1.0, 1.0)), cov(stick, aa));
+            col = over(col, vec3<f32>(0.30, 0.05, 0.03), cov(sd_box(sp - vec2<f32>(0.34, 0.0), vec2<f32>(0.04, 0.12)) - 0.02, aa));
+        }
+        let strap = sd_box(f - vec2<f32>(0.52, 0.0), vec2<f32>(0.05, 0.62));
+        col = over(col, gunmetal, cov(strap, aa));
+        let wire = abs(length(f - vec2<f32>(0.2, 0.0)) - 0.62) - 0.025;
+        col = over(col, vec3<f32>(0.45, 0.03, 0.02), cov(max(wire, -f.x), aa));
+        let hp_ = f - vec2<f32>(-0.18, 0.0);
+        let hl = clamp(dot(hp_ / 0.45, L), -1.0, 1.0);
+        col = over(col, vec3<f32>(0.045, 0.042, 0.04) * (0.8 + 0.7 * hl), cov(length(hp_) - 0.45, aa));
+        col = over(col, team * 0.95, cov(abs(length(hp_) - 0.36) - 0.04, aa));
+        let blink = step(0.5, fract(g.time * 4.0 + hash21(vec2<f32>(f32(in.team), 3.0))));
+        let lp = f - vec2<f32>(0.55, 0.0);
+        col = over(col, vec3<f32>(0.25, 0.02, 0.01) + vec3<f32>(1.3, 0.05, 0.02) * blink, cov(length(lp) - 0.09, aa));
+        let gl = exp(-dot(lp, lp) * 22.0) * blink * 0.18;
+        col = vec4<f32>(col.rgb + vec3<f32>(2.2, 0.2, 0.08) * gl, max(col.a, min(gl, 1.0)));
     } else {
         // Medic: pistol, white helmet with red cross, green aura while healing.
         let healing = (flags & 4u) != 0u;
@@ -461,6 +496,55 @@ fn draw_nest(fwd: vec2<f32>, q: vec2<f32>, team: vec3<f32>, flash: f32, hit: f32
             col = over(col, mix(team * 0.55, vec3<f32>(0.10, 0.11, 0.07), 0.3), cov(length(cp) - 0.14, aa));
         }
         col = muzzle_glow(col, f, vec2<f32>(0.62, 0.0), flash, 0.7);
+    }
+    return col;
+}
+
+// Barracks: a long hut with a gabled roof (ridge along its facing), a door at
+// the front, a team banner when filled. Empty ones are unpainted and shut.
+fn draw_barracks(fwd: vec2<f32>, q: vec2<f32>, team: vec3<f32>, flash: f32, hit: f32, hp: f32, aa: f32, filled: bool) -> vec4<f32> {
+    let rt = vec2<f32>(-fwd.y, fwd.x);
+    let f = vec2<f32>(dot(q, fwd), dot(q, rt));
+    let L = normalize(vec2<f32>(-0.6, -0.8));
+    var col = vec4<f32>(0.0);
+
+    // Foundation slab.
+    let slab = sd_box(f, vec2<f32>(0.86, 1.04)) - 0.02;
+    col = over(col, vec3<f32>(0.16, 0.155, 0.14), cov(slab, aa));
+
+    // Roof: two planes meeting at the ridge, lit differently.
+    let roof_d = sd_box(f, vec2<f32>(0.8, 0.98)) - 0.03;
+    let plane_n = select(-rt, rt, f.y > 0.0);
+    let lit = 0.78 + 0.32 * dot(plane_n, L);
+    let base = select(vec3<f32>(0.30, 0.29, 0.27), mix(team, vec3<f32>(0.22, 0.20, 0.17), 0.35), filled);
+    // Corrugated sheet lines across each plane.
+    let ribs = 0.92 + 0.08 * smoothstep(0.3, 0.5, abs(fract(f.x * 6.0) - 0.5));
+    var roof = base * lit * ribs;
+    // Damage: darker scorched patches as it is shot up.
+    let burn = smoothstep(0.65, 0.1, hp) * (0.5 + 0.5 * sin(f.x * 9.0 + f.y * 7.0));
+    roof = roof * (1.0 - burn * 0.45);
+    roof = mix(roof, vec3<f32>(1.0, 0.95, 0.9), hit * 0.35);
+    col = over(col, roof, cov(roof_d, aa));
+    // Ridge cap and eaves.
+    col = over(col, base * 0.55, cov(abs(f.y) - 0.04, aa) * cov(roof_d, aa));
+    col = over(col, base * 0.5, cov(abs(roof_d + 0.03) - 0.025, aa));
+
+    // Door at the front gable; it glows when a recruit marches out.
+    let door = sd_box(f - vec2<f32>(0.83, 0.0), vec2<f32>(0.05, 0.22));
+    let door_c = select(vec3<f32>(0.10, 0.08, 0.06), vec3<f32>(0.06, 0.05, 0.04) + vec3<f32>(1.6, 1.1, 0.5) * flash, filled);
+    col = over(col, door_c, cov(door, aa));
+
+    if (filled) {
+        // Team banner on a pole at the back corner.
+        let pole = f - vec2<f32>(-0.62, -0.78);
+        col = over(col, vec3<f32>(0.08, 0.08, 0.08), cov(length(pole) - 0.05, aa));
+        let flag = sd_box(pole - vec2<f32>(-0.16, 0.0), vec2<f32>(0.14, 0.09));
+        col = over(col, min(team * 1.35 + vec3<f32>(0.05), vec3<f32>(1.0)), cov(flag, aa));
+    } else {
+        // Boarded-up X across the door of an empty barracks.
+        let x1 = sd_seg(f, vec2<f32>(0.80, -0.2), vec2<f32>(0.86, 0.2)) - 0.015;
+        let x2 = sd_seg(f, vec2<f32>(0.80, 0.2), vec2<f32>(0.86, -0.2)) - 0.015;
+        col = over(col, vec3<f32>(0.45, 0.36, 0.22), cov(min(x1, x2), aa));
     }
     return col;
 }

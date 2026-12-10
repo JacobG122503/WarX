@@ -185,6 +185,22 @@ fn wall_top(p: vec2<f32>, ci: vec2<i32>, t: u32, f: vec2<f32>, px: f32) -> vec3<
         let crack_n = abs(vnoise(p * 1.9 + vec2<f32>(4.0, 9.0)) - 0.5);
         let crack = 1.0 - smoothstep(0.0, 0.03 + dmg * 0.05, crack_n);
         c = c * (1.0 - crack * smoothstep(0.1, 0.8, dmg) * 0.7 * fine);
+    } else if (t == 4u) {
+        // Half wall: poured concrete blocks with a lighter cap and seams.
+        let fine = 1.0 - smoothstep(0.1, 0.4, px * 4.0);
+        let n = vnoise(p * 2.3) * 0.5 + vnoise(p * 7.0) * 0.5 * fine;
+        let block = hash21(vec2<f32>(ci) + vec2<f32>(3.0, 1.0)) * 0.05;
+        c = vec3<f32>(0.36, 0.355, 0.335) * (0.86 + n * 0.16 + block);
+        // Rebar-free formwork seams every 2 m along both axes.
+        let sx = abs(fract(p.x * 0.5) - 0.5);
+        let sy = abs(fract(p.y * 0.5) - 0.5);
+        let seam = (1.0 - smoothstep(0.0, 0.03, 0.5 - max(sx, sy))) * fine;
+        c = c * (1.0 - seam * 0.25);
+        c = c + vec3<f32>(e.x * 0.12);
+        c = c * (1.0 - e.y * 0.40);
+        let crack_n = abs(vnoise(p * 2.2 + vec2<f32>(7.0, 2.0)) - 0.5);
+        let crack = 1.0 - smoothstep(0.0, 0.03 + dmg * 0.05, crack_n);
+        c = c * (1.0 - crack * smoothstep(0.1, 0.8, dmg) * 0.7 * fine);
     } else {
         // Sandbags: staggered rows of soft rectangles.
         let fine = 1.0 - smoothstep(0.06, 0.22, px);
@@ -257,6 +273,8 @@ fn fs_ground(in: FsOut) -> @location(0) vec4<f32> {
             let tt = tile_world(p - L * dist);
             if (tt == 1u) {
                 sh = max(sh, 1.0 - f32(k - 1) * 0.13);
+            } else if (tt == 4u && k <= 4) {
+                sh = max(sh, 0.85 - f32(k - 1) * 0.2);
             } else if (tt == 2u && k <= 3) {
                 sh = max(sh, 0.75 - f32(k - 1) * 0.22);
             }
@@ -267,10 +285,10 @@ fn fs_ground(in: FsOut) -> @location(0) vec4<f32> {
         let tr = tile_world(p + vec2<f32>(o, 0.0));
         let tu = tile_world(p + vec2<f32>(0.0, -o));
         let td = tile_world(p + vec2<f32>(0.0, o));
-        if (tl == 1u || tl == 2u) { ao = ao + 0.25; }
-        if (tr == 1u || tr == 2u) { ao = ao + 0.25; }
-        if (tu == 1u || tu == 2u) { ao = ao + 0.25; }
-        if (td == 1u || td == 2u) { ao = ao + 0.25; }
+        if (tl == 1u || tl == 2u || tl == 4u) { ao = ao + 0.25; }
+        if (tr == 1u || tr == 2u || tr == 4u) { ao = ao + 0.25; }
+        if (tu == 1u || tu == 2u || tu == 4u) { ao = ao + 0.25; }
+        if (td == 1u || td == 2u || td == 4u) { ao = ao + 0.25; }
         col = col * (1.0 - sh * 0.5) * (1.0 - ao * 0.3);
         if (t == 3u) {
             col = wire_overlay(p, col, px);

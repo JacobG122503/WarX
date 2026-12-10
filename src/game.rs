@@ -19,6 +19,9 @@ pub enum Tool {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum PlaceMode {
+    /// Drag a rectangle; fill it with a grid of troops.
+    Box,
+    /// Drag the front line; troops form up in ranks behind it, facing the enemy.
     Formation,
     Brush,
     Single,
@@ -57,6 +60,8 @@ pub struct Game {
     pub place_mode: PlaceMode,
     pub wall_line: bool,
     pub spacing: f32,
+    /// Depth of a Formation-mode battle line.
+    pub ranks: u32,
     pub brush_radius: f32,
     pub brush_rate: u32,
     pub wall_radius: f32,
@@ -92,6 +97,9 @@ pub struct Game {
     pub keep_tool: bool,
     /// Panning with the left button (no tool selected).
     left_panning: bool,
+    /// Where (screen px) the current left press began: a press that barely
+    /// moves with no tool selected is a click, which picks a unit to follow.
+    press_px: Vec2,
     /// Name typed in the "save preset" box.
     pub preset_name: String,
     /// Saved preset names on disk.
@@ -103,11 +111,9 @@ pub struct Game {
     /// Setup-phase edit history: layouts before each edit / after each undo.
     undo_stack: Vec<Snapshot>,
     redo_stack: Vec<Snapshot>,
-    /// (troop count, walls version) when the current mouse edit began, to
-    /// drop history entries for clicks that changed nothing.
+    /// (troop count, walls version, world rev) when the current mouse edit
+    /// began, to drop history entries for clicks that changed nothing.
     edit_start: Option<(usize, u64, u64)>,
-    /// Bumped by edits that change neither unit count nor walls (team conversion).
-    edit_rev: u64,
     rng: fastrand::Rng,
 }
 
@@ -118,9 +124,10 @@ impl Game {
             cam: Camera::new(viewport),
             tool: Tool::None,
             team: 0,
-            place_mode: PlaceMode::Formation,
+            place_mode: PlaceMode::Box,
             wall_line: true,
             spacing: 1.3,
+            ranks: 4,
             brush_radius: 8.0,
             brush_rate: 30,
             wall_radius: 1.2,
@@ -148,6 +155,7 @@ impl Game {
             fps_time: 0.0,
             keep_tool: false,
             left_panning: false,
+            press_px: Vec2::ZERO,
             preset_name: String::new(),
             presets: crate::presets::list(),
             pending_delete: None,
@@ -155,7 +163,6 @@ impl Game {
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
             edit_start: None,
-            edit_rev: 0,
             rng: fastrand::Rng::new(),
         }
     }
@@ -359,11 +366,52 @@ impl Game {
     /// The formation box being dragged right now, if any (for the ghost preview).
     pub fn formation_preview(&self) -> Option<scenarios::FormationPreview> {
         let d = self.drag?;
+        let (a, b) = (d.start, self.mouse_world);
         match self.tool {
-            Tool::Troop(kind) if self.place_mode == PlaceMode::Formation && d.start.distance(self.mouse_world) >= 0.5 => {
-                Some(scenarios::FormationPreview { kind, team: self.team, a: d.start, b: self.mouse_world, spacing: self.spacing })
-            }
+            Tool::Troop(kind) if !kind.is_building() && a.distance(b) >= 0.5 => match self.place_mode {
+                PlaceMode::Box => {
+                    Some(scenarios::FormationPreview::boxed(kind, self.team, a, b, self.spacing, self.default_facing((a + b) * 0.5)))
+                }
+                PlaceMode::Formation => {
+                    let facing = scenarios::line_facing(a, b, self.default_facing((a + b) * 0.5));
+                    Some(scenarios::FormationPreview { kind, team: self.team, a, b, spacing: self.spacing, ranks: self.ranks.max(1), facing })
+                }
+                _ => None,
+            },
             _ => None,
+        }
+    }
+
+    /// The unit the camera is following, if any.
+    pub fn followed(&self) -> Option<&crate::sim::world::Unit> {
+        let f = self.world.follow;
+        (f != crate::sim::NONE).then(|| self.world.units.get(f as usize)).flatten()
+    }
+
+    pub fn stop_following(&mut self) {
+        self.world.follow = crate::sim::NONE;
+    }
+
+    /// Follow the unit under the cursor (a click with nothing selected).
+    fn pick_follow(&mut self, p: Vec2) {
+        let slack = 8.0 / self.cam.zoom;
+        let mut best = None;
+        let mut bd = f32::MAX;
+        for (i, u) in self.world.units.iter().enumerate() {
+            let r = u.kind.stats().radius + slack;
+            let d = u.pos.distance_squared(p);
+            if d < r * r && d < bd {
+                bd = d;
+                best = Some(i);
+            }
+        }
+        match best {
+            Some(i) => {
+                self.world.follow = i as u32;
+                let u = self.world.units[i];
+                self.toast(format!("Following {} {}", crate::sim::TEAM_NAMES[u.team as usize], u.kind.name()));
+            }
+            None => self.stop_following(),
         }
     }
 
@@ -372,6 +420,9 @@ impl Game {
     pub fn mouse_moved(&mut self, px: Vec2) {
         if self.panning {
             let d = px - self.mouse_px;
+            if d != Vec2::ZERO && (px - self.press_px).length() > 4.0 {
+                self.stop_following();
+            }
             self.cam.pan_pixels(d);
         }
         self.mouse_px = px;
@@ -380,6 +431,7 @@ impl Game {
 
     pub fn left_pressed(&mut self) {
         let p = self.mouse_world;
+        self.press_px = self.mouse_px;
         if self.tool == Tool::None {
             self.left_panning = true;
             self.panning = true;
@@ -394,12 +446,12 @@ impl Game {
         if self.phase == Phase::Setup {
             // Remember the layout; dropped again on release if nothing changed.
             self.push_undo(self.world.snapshot());
-            self.edit_start = Some((self.world.units.len(), self.world.walls.version, self.edit_rev));
+            self.edit_start = Some((self.world.units.len(), self.world.walls.version, self.world.rev));
         }
         match self.tool {
-            Tool::Troop(kind) if self.place_mode == PlaceMode::Single => {
+            Tool::Troop(kind) if kind.is_building() || self.place_mode == PlaceMode::Single => {
                 let f = self.default_facing(p);
-                self.world.spawn(kind, self.team, p, f);
+                self.world.place(kind, self.team, p, f);
             }
             Tool::Defense(t) if !self.wall_line => self.world.walls.paint(p, self.wall_radius, t),
             _ => {}
@@ -410,16 +462,21 @@ impl Game {
         if self.left_panning {
             self.left_panning = false;
             self.panning = false;
+            if (self.mouse_px - self.press_px).length() <= 4.0 {
+                self.pick_follow(self.mouse_world);
+            }
         }
         let Some(d) = self.drag.take() else { return };
         let end = self.mouse_world;
+        let rev = self.edit_start.map(|e| e.2);
         match self.tool {
-            Tool::Troop(kind) if self.place_mode == PlaceMode::Formation => {
-                let f = self.default_facing((d.start + end) * 0.5);
-                let n = if d.start.distance(end) < 0.5 {
-                    self.world.spawn(kind, self.team, end, f) as usize
-                } else {
-                    scenarios::fill_rect(&mut self.world, kind, self.team, d.start, end, self.spacing, f)
+            Tool::Troop(kind) if !kind.is_building() && matches!(self.place_mode, PlaceMode::Box | PlaceMode::Formation) => {
+                let n = match self.formation_preview() {
+                    Some(pv) => scenarios::place_formation(&mut self.world, &pv),
+                    None => {
+                        let f = self.default_facing(end);
+                        self.world.place(kind, self.team, end, f) as usize
+                    }
                 };
                 if n > 1 {
                     self.toast(format!("+{} {}", fmt_num(n), kind.name()));
@@ -445,11 +502,15 @@ impl Game {
                 };
                 let n = self.world.convert_rect(a, b, self.team);
                 if n > 0 {
-                    self.edit_rev += 1;
                     self.toast(format!("{} → {}", fmt_num(n), crate::sim::TEAM_NAMES[self.team as usize]));
                 }
             }
             _ => {}
+        }
+        if let (Tool::Troop(kind), Some(r)) = (self.tool, rev) {
+            if self.world.rev != r && kind.can_garrison() {
+                self.toast(format!("Barracks will turn out {} every second", kind.name()));
+            }
         }
         self.finish_edit();
         self.placed();
@@ -458,7 +519,7 @@ impl Game {
     /// Close the history entry opened when the current mouse edit began.
     fn finish_edit(&mut self) {
         if let Some(start) = self.edit_start.take() {
-            if start == (self.world.units.len(), self.world.walls.version, self.edit_rev) {
+            if start == (self.world.units.len(), self.world.walls.version, self.world.rev) {
                 self.undo_stack.pop();
             } else {
                 self.redo_stack.clear();
@@ -536,6 +597,7 @@ impl Game {
             pan.x -= 1.0;
         }
         if pan != Vec2::ZERO {
+            self.stop_following();
             self.cam.pan_pixels(pan * 900.0 * dt);
             self.mouse_world = self.cam.screen_to_world(self.mouse_px);
         }
@@ -544,14 +606,14 @@ impl Game {
         if let Some(mut d) = self.drag {
             let p = self.mouse_world;
             match self.tool {
-                Tool::Troop(kind) if self.place_mode == PlaceMode::Brush => {
+                Tool::Troop(kind) if !kind.is_building() && self.place_mode == PlaceMode::Brush => {
                     let f = self.default_facing(p);
                     let r = self.brush_radius;
                     for _ in 0..self.brush_rate {
                         let a = self.rng.f32() * std::f32::consts::TAU;
                         let rr = r * self.rng.f32().sqrt();
                         let q = p + Vec2::from_angle(a) * rr;
-                        self.world.spawn(kind, self.team, q, f);
+                        self.world.place(kind, self.team, q, f);
                     }
                 }
                 Tool::Defense(t) if !self.wall_line => {
@@ -564,6 +626,7 @@ impl Game {
         }
 
         // Simulation.
+        let following = self.world.follow != crate::sim::NONE;
         if self.phase == Phase::Running {
             let frame_dt = dt.min(1.0 / 30.0);
             if self.speed <= 1.0 {
@@ -582,6 +645,20 @@ impl Game {
             }
         } else {
             self.world.recount();
+        }
+
+        if following && self.world.follow == crate::sim::NONE {
+            self.toast("The troop you were following was killed");
+        }
+        // Follow camera: keep the followed unit in the middle of the view.
+        if self.world.follow != crate::sim::NONE {
+            match self.followed().map(|u| u.pos) {
+                Some(p) => {
+                    self.cam.look_at(p);
+                    self.mouse_world = self.cam.screen_to_world(self.mouse_px);
+                }
+                None => self.stop_following(),
+            }
         }
     }
 }

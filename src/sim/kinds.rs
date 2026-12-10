@@ -17,6 +17,8 @@ pub enum Kind {
     Flash = 10,
     Reaper = 11,
     Shardbearer = 12,
+    Barracks = 13,
+    Bomber = 14,
 }
 
 pub struct Stats {
@@ -63,7 +65,7 @@ pub struct Stats {
     pub regen: f32,
 }
 
-pub const KIND_COUNT: usize = 13;
+pub const KIND_COUNT: usize = 15;
 
 pub static STATS: [Stats; KIND_COUNT] = [
     Stats {
@@ -404,11 +406,65 @@ pub static STATS: [Stats; KIND_COUNT] = [
         repair: 0.0,
         regen: 40.0,
     },
+    // A building, not a soldier: placed empty, it turns out one troop a second
+    // of whatever type is dropped into it, until it is knocked down.
+    Stats {
+        name: "Barracks",
+        blurb: "Turns out one troop every second until it's destroyed.",
+        hp: 4000.0,
+        speed: 0.0,
+        radius: 3.2,
+        range: 0.0,
+        acquire: 0.0,
+        damage: 0.0,
+        cooldown: 1.0,
+        burst: 1,
+        burst_interval: 0.0,
+        accuracy: 0.0,
+        armor: 0.6,
+        bullet_speed: 0.0,
+        melee: false,
+        heal: 0.0,
+        wall_damage: 0.0,
+        splash: 0.0,
+        pierce: 0.0,
+        min_range: 0.0,
+        indirect: false,
+        repair: 0.0,
+        regen: 0.0,
+    },
+    // One attack: the vest. `range` is how close (edge to edge) they get
+    // before setting it off; `damage` and `splash` describe the blast.
+    Stats {
+        name: "Suicide Bomber",
+        blurb: "Sprints into the thickest part of the enemy line and blows up. If shot down on the way, the bombs go off on the spot.",
+        hp: 120.0,
+        speed: 7.5,
+        radius: 0.45,
+        range: 0.4,
+        acquire: 70.0,
+        damage: 320.0,
+        cooldown: 1.0,
+        burst: 1,
+        burst_interval: 0.0,
+        accuracy: 1.0,
+        armor: 0.1,
+        bullet_speed: 0.0,
+        melee: true,
+        heal: 0.0,
+        wall_damage: 0.0,
+        splash: 5.5,
+        pierce: 0.3,
+        min_range: 0.0,
+        indirect: false,
+        repair: 0.0,
+        regen: 0.0,
+    },
 ];
 
 impl Kind {
-    /// Display / hotkey order (not the same as the stored discriminants).
-    pub const ALL: [Kind; KIND_COUNT] = [
+    /// Troops on the number keys 1-9, 0.
+    pub const DIGITS: [Kind; 10] = [
         Kind::Infantry,
         Kind::Sniper,
         Kind::Swordsman,
@@ -419,9 +475,34 @@ impl Kind {
         Kind::Tank,
         Kind::MgNest,
         Kind::MortarNest,
+    ];
+
+    /// Key that selects this troop, for display ("" = click only).
+    pub fn hotkey(self) -> String {
+        match self {
+            Kind::Bomber => "K".into(),
+            Kind::Barracks => "B".into(),
+            _ => Self::DIGITS.iter().position(|k| *k == self).map(|i| ((i + 1) % 10).to_string()).unwrap_or_default(),
+        }
+    }
+
+    /// Display order (not the same as the stored discriminants).
+    pub const ALL: [Kind; KIND_COUNT] = [
+        Kind::Infantry,
+        Kind::Sniper,
+        Kind::Swordsman,
+        Kind::Heavy,
+        Kind::Medic,
+        Kind::Rocket,
+        Kind::Engineer,
+        Kind::Bomber,
+        Kind::Tank,
+        Kind::MgNest,
+        Kind::MortarNest,
         Kind::Flash,
         Kind::Reaper,
         Kind::Shardbearer,
+        Kind::Barracks,
     ];
 
     pub fn from_u8(v: u8) -> Option<Kind> {
@@ -431,13 +512,25 @@ impl Kind {
     /// Emplacements that never move.
     #[inline]
     pub fn is_static(self) -> bool {
-        matches!(self, Kind::MgNest | Kind::MortarNest)
+        matches!(self, Kind::MgNest | Kind::MortarNest | Kind::Barracks)
     }
 
-    /// Vehicles and emplacements: repaired by engineers, not healed by medics.
+    /// Vehicles, emplacements and buildings: repaired by engineers, not healed by medics.
     #[inline]
     pub fn is_machine(self) -> bool {
-        matches!(self, Kind::Tank | Kind::MgNest | Kind::MortarNest)
+        matches!(self, Kind::Tank | Kind::MgNest | Kind::MortarNest | Kind::Barracks)
+    }
+
+    /// Buildings (listed under BUILDINGS, placed one at a time).
+    #[inline]
+    pub fn is_building(self) -> bool {
+        self == Kind::Barracks
+    }
+
+    /// What a barracks can be filled with: anything that walks.
+    #[inline]
+    pub fn can_garrison(self) -> bool {
+        !self.is_static()
     }
 
     /// Super-powered one-offs, listed under SPECIAL.

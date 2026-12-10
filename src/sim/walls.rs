@@ -13,6 +13,9 @@ pub enum Tile {
     Sandbag = 2,
     /// Passable but very slow and costly to path through.
     Wire = 3,
+    /// Chest-high concrete: like sandbags (blocks movement, can be shot over,
+    /// gives cover) but nearly as tough as a full wall.
+    HalfWall = 4,
 }
 
 impl Tile {
@@ -21,15 +24,25 @@ impl Tile {
             1 => Tile::Wall,
             2 => Tile::Sandbag,
             3 => Tile::Wire,
+            4 => Tile::HalfWall,
             _ => Tile::Empty,
         }
     }
     pub fn max_hp(self) -> f32 {
         match self {
             Tile::Empty => 0.0,
-            Tile::Wall => 900.0,
+            Tile::Wall => 4000.0,
             Tile::Sandbag => 380.0,
             Tile::Wire => 140.0,
+            Tile::HalfWall => 3000.0,
+        }
+    }
+    /// Share of a stray bullet's damage a tile takes. Masonry shrugs off
+    /// small arms: it takes thousands of rounds (or a few shells) to bring down.
+    pub fn bullet_mult(self) -> f32 {
+        match self {
+            Tile::Wall | Tile::HalfWall => 0.08,
+            _ => 1.0,
         }
     }
     pub fn name(self) -> &'static str {
@@ -38,13 +51,19 @@ impl Tile {
             Tile::Wall => "Wall",
             Tile::Sandbag => "Sandbags",
             Tile::Wire => "Barbed Wire",
+            Tile::HalfWall => "Half Wall",
         }
     }
 }
 
 #[inline]
 pub fn blocks_move(t: u8) -> bool {
-    t == 1 || t == 2
+    t == 1 || t == 2 || t == 4
+}
+/// Low cover that can be fired over: sandbags and half walls.
+#[inline]
+pub fn is_low_cover(t: u8) -> bool {
+    t == 2 || t == 4
 }
 #[inline]
 pub fn blocks_los(t: u8) -> bool {
@@ -160,6 +179,9 @@ impl Walls {
     pub fn repair(&mut self, idx: usize, amount: f32) {
         let t = Tile::from_u8(self.tile[idx]);
         if t != Tile::Empty && self.hp[idx] < t.max_hp() {
+            // Tougher materials go up proportionally faster, so a wall takes an
+            // engineer about as long as it always did.
+            let amount = amount * (t.max_hp() / 900.0).max(1.0);
             self.hp[idx] = (self.hp[idx] + amount).min(t.max_hp());
             self.hp_version += 1;
         }
@@ -237,7 +259,7 @@ impl Walls {
             let (cx, cy) = Self::cell_of(q);
             if Self::in_bounds(cx, cy) {
                 let t = self.tile[cy as usize * NAV_W + cx as usize];
-                if t == 1 || t == 2 {
+                if blocks_move(t) {
                     return Some(cy as usize * NAV_W + cx as usize);
                 }
             }
@@ -245,7 +267,7 @@ impl Walls {
         None
     }
 
-    /// Is there a sandbag line between `p` and the enemy direction `dir`
+    /// Is there a sandbag / half-wall line between `p` and the enemy direction `dir`
     /// (directly ahead, within a few meters)?
     pub fn sandbag_cover(&self, p: Vec2, dir: Vec2) -> bool {
         let side = Vec2::new(-dir.y, dir.x);
@@ -253,7 +275,7 @@ impl Walls {
             for s in [0.0f32, -0.9, 0.9] {
                 let q = p + dir * k + side * s;
                 let (cx, cy) = Self::cell_of(q);
-                if Self::in_bounds(cx, cy) && self.tile[cy as usize * NAV_W + cx as usize] == 2 {
+                if Self::in_bounds(cx, cy) && is_low_cover(self.tile[cy as usize * NAV_W + cx as usize]) {
                     return true;
                 }
             }

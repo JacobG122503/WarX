@@ -15,6 +15,15 @@ const DECAL_RES: u32 = 4096;
 /// Instance flag (in the high byte of kind_flags): placement preview ghost.
 const GHOST_FLAG: u8 = 128;
 
+/// Barracks: bit 16 = filled; bits 17..24 = the troop kind it turns out.
+fn barracks_bits(u: &crate::sim::world::Unit) -> u32 {
+    if u.kind == crate::sim::Kind::Barracks && u.garrison != crate::sim::world::EMPTY_GARRISON {
+        (1 << 16) | ((u.garrison as u32) << 17)
+    } else {
+        0
+    }
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct Globals {
@@ -676,8 +685,8 @@ impl Renderer {
         }
 
         // ---- unit instances
-        let view_min = cam.screen_to_world(glam::Vec2::ZERO) - glam::Vec2::splat(3.0);
-        let view_max = cam.screen_to_world(glam::Vec2::new(size.0 as f32, size.1 as f32)) + glam::Vec2::splat(3.0);
+        let view_min = cam.screen_to_world(glam::Vec2::ZERO) - glam::Vec2::splat(9.0);
+        let view_max = cam.screen_to_world(glam::Vec2::new(size.0 as f32, size.1 as f32)) + glam::Vec2::splat(9.0);
         self.units_scratch.clear();
         self.units_scratch.par_extend(world.units.par_iter().filter_map(|u| {
             if u.pos.x < view_min.x || u.pos.y < view_min.y || u.pos.x > view_max.x || u.pos.y > view_max.y {
@@ -690,7 +699,7 @@ impl Renderer {
                 radius: s.radius,
                 hp: (u.hp / s.hp).clamp(0.0, 1.0),
                 team: u.team as u32,
-                kind_flags: u.kind as u32 | (((u.flags & (F_HEALING | F_AIR)) as u32) << 8),
+                kind_flags: u.kind as u32 | (((u.flags & (F_HEALING | F_AIR)) as u32) << 8) | barracks_bits(u),
                 flash: u.flash,
                 hit: u.hit,
             })
@@ -700,7 +709,8 @@ impl Renderer {
             let radius = pv.kind.stats().radius;
             let flags = (GHOST_FLAG as u32) << 8 | pv.kind as u32;
             let scratch = &mut self.units_scratch;
-            crate::scenarios::formation_positions(pv.kind, pv.a, pv.b, pv.spacing, |p| {
+            let ghost_dir = pv.facing.to_array();
+            crate::scenarios::preview_positions(&pv, |p| {
                 if scratch.len() >= 600_000
                     || p.x < view_min.x
                     || p.y < view_min.y
@@ -716,7 +726,7 @@ impl Renderer {
                 }
                 scratch.push(UnitInstance {
                     pos: p.to_array(),
-                    dir: [1.0, 0.0],
+                    dir: ghost_dir,
                     radius,
                     hp: 1.0,
                     team: pv.team as u32,

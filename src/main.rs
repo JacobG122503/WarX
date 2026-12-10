@@ -239,7 +239,10 @@ impl App {
         match code {
             KeyCode::Space => game.start_or_toggle(),
             KeyCode::KeyR => game.reset(),
-            KeyCode::KeyF => game.cam.fit(),
+            KeyCode::KeyF => {
+                game.stop_following();
+                game.cam.fit();
+            }
             KeyCode::KeyH => game.show_left = !game.show_left,
             KeyCode::KeyJ => game.show_right = !game.show_right,
             KeyCode::KeyM => game.muted = !game.muted,
@@ -252,23 +255,31 @@ impl App {
                 game.zoom_by(0.8, c);
             }
             KeyCode::Tab => game.team = (game.team + 1) % sim::MAX_TEAMS as u8,
-            KeyCode::Digit1 => game.select(Tool::Troop(Kind::ALL[0])),
-            KeyCode::Digit2 => game.select(Tool::Troop(Kind::ALL[1])),
-            KeyCode::Digit3 => game.select(Tool::Troop(Kind::ALL[2])),
-            KeyCode::Digit4 => game.select(Tool::Troop(Kind::ALL[3])),
-            KeyCode::Digit5 => game.select(Tool::Troop(Kind::ALL[4])),
-            KeyCode::Digit6 => game.select(Tool::Troop(Kind::ALL[5])),
-            KeyCode::Digit7 => game.select(Tool::Troop(Kind::ALL[6])),
-            KeyCode::Digit8 => game.select(Tool::Troop(Kind::ALL[7])),
-            KeyCode::Digit9 => game.select(Tool::Troop(Kind::ALL[8])),
-            KeyCode::Digit0 => game.select(Tool::Troop(Kind::ALL[9])),
+            KeyCode::Digit1 => game.select(Tool::Troop(Kind::DIGITS[0])),
+            KeyCode::Digit2 => game.select(Tool::Troop(Kind::DIGITS[1])),
+            KeyCode::Digit3 => game.select(Tool::Troop(Kind::DIGITS[2])),
+            KeyCode::Digit4 => game.select(Tool::Troop(Kind::DIGITS[3])),
+            KeyCode::Digit5 => game.select(Tool::Troop(Kind::DIGITS[4])),
+            KeyCode::Digit6 => game.select(Tool::Troop(Kind::DIGITS[5])),
+            KeyCode::Digit7 => game.select(Tool::Troop(Kind::DIGITS[6])),
+            KeyCode::Digit8 => game.select(Tool::Troop(Kind::DIGITS[7])),
+            KeyCode::Digit9 => game.select(Tool::Troop(Kind::DIGITS[8])),
+            KeyCode::Digit0 => game.select(Tool::Troop(Kind::DIGITS[9])),
             KeyCode::KeyZ => game.select(Tool::Defense(Tile::Wall)),
             KeyCode::KeyC => game.select(Tool::Defense(Tile::Sandbag)),
             KeyCode::KeyV => game.select(Tool::Defense(Tile::Wire)),
+            KeyCode::KeyG => game.select(Tool::Defense(Tile::HalfWall)),
+            KeyCode::KeyB => game.select(Tool::Troop(Kind::Barracks)),
+            KeyCode::KeyK => game.select(Tool::Troop(Kind::Bomber)),
             KeyCode::KeyX => game.select(Tool::Erase),
             KeyCode::KeyT => game.select(Tool::Convert),
-            KeyCode::Escape => game.select(Tool::None),
-            KeyCode::KeyQ => game.place_mode = PlaceMode::Formation,
+            KeyCode::Escape => {
+                if game.tool == Tool::None {
+                    game.stop_following();
+                }
+                game.select(Tool::None);
+            }
+            KeyCode::KeyQ => game.place_mode = PlaceMode::Box,
             KeyCode::KeyE => game.place_mode = PlaceMode::Brush,
             KeyCode::BracketLeft => {
                 game.brush_radius = (game.brush_radius / 1.25).max(1.0);
@@ -482,6 +493,8 @@ fn screenshot(args: &[String]) {
         "antitank" => scenarios::antitank_test(&mut game.world),
         "flash" => scenarios::flash_test(&mut game.world),
         "heroes" => scenarios::heroes_test(&mut game.world),
+        "barracks" => scenarios::barracks_test(&mut game.world),
+        "bombers" => scenarios::bombers_test(&mut game.world),
         _ => game.load_demo(),
     }
     game.toast = None;
@@ -551,7 +564,7 @@ fn screenshot(args: &[String]) {
     let mut encoder = device.create_command_encoder(&Default::default());
     let preview = arg_value(args, "--preview").map(|v| {
         let n: Vec<f32> = v.split(',').filter_map(|s| s.parse().ok()).collect();
-        scenarios::FormationPreview { kind: Kind::Infantry, team: 2, a: Vec2::new(n[0], n[1]), b: Vec2::new(n[2], n[3]), spacing: 1.3 }
+        scenarios::FormationPreview::boxed(Kind::Infantry, 2, Vec2::new(n[0], n[1]), Vec2::new(n[2], n[3]), 1.3, Vec2::X)
     });
     renderer.render(&device, &queue, &mut encoder, &view, (w, h), &game.world, &decals, preview, &game.cam, game.time, 0.0);
     let sd = egui_wgpu::ScreenDescriptor { size_in_pixels: [w, h], pixels_per_point: ppp };

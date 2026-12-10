@@ -99,6 +99,17 @@ fn section(ui: &mut egui::Ui, title: &str) {
 /// Tiny procedural troop icon.
 fn paint_kind_icon(p: &egui::Painter, c: Pos2, r: f32, kind: Kind, team: Color32) {
     let gun = Color32::from_rgb(20, 20, 22);
+    if kind == Kind::Barracks {
+        // A hut with a gabled roof in the team color and a door.
+        let body = Rect::from_center_size(c, Vec2::new(r * 2.5, r * 1.9));
+        p.rect_filled(body.translate(Vec2::new(1.5, 1.5)), 2.0, Color32::from_black_alpha(110));
+        p.rect_filled(body, 2.0, team.linear_multiply(0.8));
+        let top = Rect::from_min_max(body.min, Pos2::new(body.max.x, c.y));
+        p.rect_filled(top, 2.0, team);
+        p.line_segment([Pos2::new(body.min.x, c.y), Pos2::new(body.max.x, c.y)], Stroke::new(1.2_f32, team.linear_multiply(0.45)));
+        p.rect_filled(Rect::from_center_size(Pos2::new(body.max.x - r * 0.1, c.y), Vec2::new(r * 0.3, r * 0.7)), 1.0, Color32::from_rgb(30, 24, 18));
+        return;
+    }
     if kind.is_static() {
         // Sandbag ring with the weapon inside.
         let bag = Color32::from_rgb(120, 98, 60);
@@ -130,6 +141,17 @@ fn paint_kind_icon(p: &egui::Painter, c: Pos2, r: f32, kind: Kind, team: Color32
     p.circle_filled(c, r, team);
     p.circle_stroke(c, r, Stroke::new(1.0_f32, team.linear_multiply(0.4)));
     match kind {
+        Kind::Barracks => {}
+        Kind::Bomber => {
+            // Sticks of explosive across the chest, red light.
+            for k in -1..=1 {
+                let y = k as f32 * r * 0.42;
+                p.line_segment([c + Vec2::new(r * 0.1, y), c + Vec2::new(r * 0.95, y)], Stroke::new(r * 0.32, Color32::from_rgb(196, 160, 98)));
+            }
+            p.line_segment([c + Vec2::new(r * 0.5, -r * 0.62), c + Vec2::new(r * 0.5, r * 0.62)], Stroke::new(r * 0.16, gun));
+            p.circle_filled(c - Vec2::new(r * 0.3, 0.0), r * 0.42, Color32::from_rgb(38, 36, 34));
+            p.circle_filled(c + Vec2::new(r * 0.5, 0.0), r * 0.2, Color32::from_rgb(255, 60, 40));
+        }
         Kind::Infantry => {
             p.line_segment([c + Vec2::new(r * 0.2, r * 0.3), c + Vec2::new(r * 1.7, r * 0.3)], Stroke::new(r * 0.18, gun));
             p.circle_filled(c, r * 0.52, Color32::from_rgb(60, 66, 44));
@@ -238,6 +260,14 @@ fn paint_tile_icon(p: &egui::Painter, rect: Rect, t: Option<Tile>) {
                     }
                 }
             }
+        }
+        Some(Tile::HalfWall) => {
+            let r = rect.shrink(2.0);
+            let slab = Rect::from_min_max(Pos2::new(r.left(), r.center().y - r.height() * 0.22), Pos2::new(r.right(), r.center().y + r.height() * 0.22));
+            p.rect_filled(slab.translate(Vec2::new(2.0, 2.0)), 2.0, Color32::from_black_alpha(110));
+            p.rect_filled(slab, 2.0, Color32::from_rgb(160, 158, 150));
+            p.line_segment([slab.center_top(), slab.center_bottom()], Stroke::new(1.0_f32, Color32::from_rgb(120, 118, 112)));
+            p.rect_stroke(slab, 2.0, Stroke::new(1.0_f32, Color32::from_rgb(110, 108, 102)), egui::StrokeKind::Inside);
         }
         Some(Tile::Wire) => {
             let r = rect.shrink(3.0);
@@ -595,24 +625,14 @@ fn left_panel(ctx: &egui::Context, game: &mut Game) {
                     .size(13.0)
                     .color(team_color32(game.team as usize)),
             );
-            ui.add_space(4.0);
-            let conv = game.tool == Tool::Convert;
-            let tc = team_color32(game.team as usize);
-            if tool_card(ui, conv, "Convert Team", "T", "Recruit troops to this color", |p, r| paint_convert_icon(p, r, tc))
-                .clicked()
-            {
-                game.select(Tool::Convert);
-            }
-            if conv {
-                ui.add_space(2.0);
-                ui.label(RichText::new("Drag a box over troops to switch them to this team (works mid-battle too).").size(12.5).color(TEXT_DIM));
-                keep_hint(ui);
-            }
 
             section(ui, "TROOPS");
             let team_c = team_color32(game.team as usize);
             for (i, kind) in Kind::ALL.iter().enumerate() {
-                if i == 7 {
+                if kind.is_building() {
+                    continue;
+                }
+                if *kind == Kind::Tank {
                     section(ui, "VEHICLES & EMPLACEMENTS");
                 }
                 if kind.is_special() && !Kind::ALL[i - 1].is_special() {
@@ -622,8 +642,7 @@ fn left_panel(ctx: &egui::Context, game: &mut Game) {
                 let sel = game.tool == Tool::Troop(*kind);
                 let sub = troop_subtitle(*kind);
                 let k = *kind;
-                // Number keys cover the first ten; specials are click-only.
-                let key = if i < 10 { format!("{}", (i + 1) % 10) } else { String::new() };
+                let key = kind.hotkey();
                 let resp = tool_card(ui, sel, s.name, &key, &sub, |p, r| {
                     paint_kind_icon(p, r.center() - Vec2::new(3.0, 0.0), 7.5, k, team_c)
                 });
@@ -632,17 +651,21 @@ fn left_panel(ctx: &egui::Context, game: &mut Game) {
                 }
                 ui.add_space(1.0);
             }
-            if let Tool::Troop(_) = game.tool {
+            if matches!(game.tool, Tool::Troop(k) if !k.is_building()) {
                 ui.add_space(4.0);
                 segmented(
                     ui,
                     &mut game.place_mode,
-                    &[(PlaceMode::Formation, "Formation"), (PlaceMode::Brush, "Brush"), (PlaceMode::Single, "Single")],
+                    &[(PlaceMode::Box, "Box"), (PlaceMode::Formation, "Formation"), (PlaceMode::Brush, "Brush"), (PlaceMode::Single, "Single")],
                 );
                 match game.place_mode {
-                    PlaceMode::Formation => {
+                    PlaceMode::Box => {
                         slider_row(ui, "Spacing", egui::Slider::new(&mut game.spacing, 1.0..=5.0).suffix(" m"));
                         ui.label(RichText::new("Drag a rectangle to fill it with troops.").size(12.5).color(TEXT_DIM));
+                    }
+                    PlaceMode::Formation => {
+                        slider_row(ui, "Ranks", egui::Slider::new(&mut game.ranks, 1..=30));
+                        slider_row(ui, "Spacing", egui::Slider::new(&mut game.spacing, 1.0..=5.0).suffix(" m"));
                     }
                     PlaceMode::Brush => {
                         slider_row(ui, "Radius", egui::Slider::new(&mut game.brush_radius, 1.0..=60.0).suffix(" m"));
@@ -655,9 +678,22 @@ fn left_panel(ctx: &egui::Context, game: &mut Game) {
                 keep_hint(ui);
             }
 
-            section(ui, "DEFENSES");
-            let defs: [(Option<Tile>, &str, &str, &str); 4] = [
+            section(ui, "BUILDINGS");
+            {
+                let k = Kind::Barracks;
+                let sel = game.tool == Tool::Troop(k);
+                let resp = tool_card(ui, sel, k.name(), "B", &troop_subtitle(k), |p, r| {
+                    paint_kind_icon(p, r.center() - Vec2::new(3.0, 0.0), 7.0, k, team_c)
+                });
+                if resp.on_hover_text(k.stats().blurb).clicked() {
+                    game.select(Tool::Troop(k));
+                }
+            }
+
+            section(ui, "DEFENSES & TOOLS");
+            let defs: [(Option<Tile>, &str, &str, &str); 5] = [
                 (Some(Tile::Wall), "Wall", "Z", "Blocks movement and bullets"),
+                (Some(Tile::HalfWall), "Half Wall", "G", "Tough cover; can be shot over"),
                 (Some(Tile::Sandbag), "Sandbags", "C", "Cover; can be shot over"),
                 (Some(Tile::Wire), "Barbed Wire", "V", "Slows troops to a crawl"),
                 (None, "Eraser", "X", "Removes troops & defenses"),
@@ -689,6 +725,18 @@ fn left_panel(ctx: &egui::Context, game: &mut Game) {
                 }
                 _ => {}
             }
+            let conv = game.tool == Tool::Convert;
+            let tc = team_color32(game.team as usize);
+            if tool_card(ui, conv, "Convert Team", "T", "Recruit troops to this color", |p, r| paint_convert_icon(p, r, tc))
+                .clicked()
+            {
+                game.select(Tool::Convert);
+            }
+            if conv {
+                ui.add_space(2.0);
+                ui.label(RichText::new("Drag a box over troops to switch them to this team (works mid-battle too).").size(12.5).color(TEXT_DIM));
+                keep_hint(ui);
+            }
 
             section(ui, "PRESETS");
             presets_section(ui, game);
@@ -703,8 +751,12 @@ fn left_panel(ctx: &egui::Context, game: &mut Game) {
                 ("Shift while placing", "keep tool"),
                 ("Esc", "put tool away"),
                 ("1–9, 0", "troops"),
-                ("Z  /  C  /  V", "wall / sandbag / wire"),
+                ("Z  /  G", "wall / half wall"),
+                ("C  /  V", "sandbags / wire"),
+                ("K", "suicide bomber"),
+                ("B", "barracks"),
                 ("X", "eraser"),
+                ("Click a troop", "follow it"),
                 ("T", "convert team"),
                 ("⌘Z  /  Shift ⌘Z", "undo / redo"),
                 ("Space", "start / pause"),
@@ -726,12 +778,16 @@ fn left_panel(ctx: &egui::Context, game: &mut Game) {
 
 fn troop_subtitle(kind: Kind) -> String {
     let s = kind.stats();
-    if kind == Kind::Flash {
+    if kind == Kind::Barracks {
+        format!("HP {}  ·  1 troop / s", s.hp as i32)
+    } else if kind == Kind::Flash {
         format!("HP {}  ·  Mach {:.0}  ·  heals {}/s", s.hp as i32, s.speed / 343.0, s.regen as i32)
     } else if kind == Kind::Reaper {
         format!("HP {}  ·  leaps  ·  {:.1} m/s", s.hp as i32, s.speed)
     } else if kind == Kind::Shardbearer {
         format!("HP {}  ·  cuts walls  ·  regrows", s.hp as i32)
+    } else if kind == Kind::Bomber {
+        format!("HP {}  ·  {} m blast  ·  {:.1} m/s", s.hp as i32, s.splash, s.speed)
     } else if s.melee {
         format!("HP {}  ·  melee  ·  {:.1} m/s", s.hp as i32, s.speed)
     } else if s.heal > 0.0 {
@@ -917,8 +973,11 @@ fn overlays(ctx: &egui::Context, game: &mut Game) {
         let mw = game.mouse_world;
         let mp = to_pt(game.cam.world_to_screen(mw));
         match game.tool {
+            Tool::Troop(kind) if kind.is_building() => {
+                painter.circle_stroke(mp, (kind.stats().radius * zoom_pt).max(4.0), Stroke::new(1.5_f32, team_c));
+            }
             Tool::Troop(kind) => match game.place_mode {
-                PlaceMode::Formation => {
+                PlaceMode::Box => {
                     if let Some(d) = game.drag {
                         let a = to_pt(game.cam.world_to_screen(d.start));
                         let r = Rect::from_two_pos(a, mp);
@@ -927,6 +986,25 @@ fn overlays(ctx: &egui::Context, game: &mut Game) {
                         let n = scenarios::rect_count(kind, d.start, mw, game.spacing);
                         let label = format!("{} {}", fmt_num(n), kind.name());
                         painter.text(r.center_top() - Vec2::new(0.0, 6.0), Align2::CENTER_BOTTOM, label, FontId::new(16.0, semi()), Color32::WHITE);
+                    } else {
+                        painter.circle_stroke(mp, (kind.stats().radius * zoom_pt).max(3.0), Stroke::new(1.5_f32, team_c));
+                    }
+                }
+                PlaceMode::Formation => {
+                    if let Some(pv) = game.formation_preview() {
+                        // The front line, and an arrow showing which way it faces.
+                        let a = to_pt(game.cam.world_to_screen(pv.a));
+                        painter.line_segment([a, mp], Stroke::new(2.0_f32, team_c));
+                        let mid = to_pt(game.cam.world_to_screen((pv.a + pv.b) * 0.5));
+                        let f = Vec2::new(pv.facing.x, pv.facing.y);
+                        let tip = mid + f * 26.0;
+                        let side = Vec2::new(-f.y, f.x);
+                        painter.line_segment([mid, tip], Stroke::new(2.0_f32, team_c));
+                        painter.line_segment([tip, tip - f * 8.0 + side * 6.0], Stroke::new(2.0_f32, team_c));
+                        painter.line_segment([tip, tip - f * 8.0 - side * 6.0], Stroke::new(2.0_f32, team_c));
+                        let n = scenarios::preview_count(&pv);
+                        let label = format!("{} {}  ·  {} deep", fmt_num(n), kind.name(), pv.ranks);
+                        painter.text(mp + Vec2::new(12.0, -12.0), Align2::LEFT_BOTTOM, label, FontId::new(16.0, semi()), Color32::WHITE);
                     } else {
                         painter.circle_stroke(mp, (kind.stats().radius * zoom_pt).max(3.0), Stroke::new(1.5_f32, team_c));
                     }
@@ -965,6 +1043,34 @@ fn overlays(ctx: &egui::Context, game: &mut Game) {
             }
             Tool::None => {}
         }
+    }
+
+    // Barracks: what each one trains, once zoomed in enough to read it.
+    if zoom_pt > 2.5 {
+        for &b in game.world.barracks_indices() {
+            let Some(u) = game.world.units.get(b as usize) else { continue };
+            if u.kind != Kind::Barracks {
+                continue;
+            }
+            let top = to_pt(game.cam.world_to_screen(u.pos - glam::Vec2::new(0.0, u.kind.stats().radius * 1.15)));
+            let (text, col) = match Kind::from_u8(u.garrison) {
+                Some(k) => (k.name().to_string(), team_color32(u.team as usize)),
+                None => ("Empty".to_string(), TEXT_DIM),
+            };
+            let galley = painter.layout_no_wrap(text, FontId::new(13.0, semi()), Color32::WHITE);
+            let r = Rect::from_center_size(top - Vec2::new(0.0, galley.size().y * 0.5 + 4.0), galley.size() + Vec2::new(12.0, 4.0));
+            painter.rect_filled(r, 4.0, Color32::from_black_alpha(160));
+            painter.rect_filled(Rect::from_min_size(r.min, Vec2::new(3.0, r.height())), 1.0, col);
+            painter.galley(r.min + Vec2::new(7.0, 2.0), galley, Color32::WHITE);
+        }
+    }
+
+    // Follow camera: ring the followed troop.
+    if let Some(u) = game.followed() {
+        let c = to_pt(game.cam.world_to_screen(u.pos));
+        let r = (u.kind.stats().radius * zoom_pt * 1.6).max(7.0);
+        let pulse = 0.6 + 0.4 * (game.time * 4.0).sin().abs();
+        painter.circle_stroke(c, r, Stroke::new(1.5_f32, Color32::WHITE.linear_multiply(pulse)));
     }
 
     // Centered over the free map area.

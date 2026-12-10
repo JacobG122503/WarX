@@ -15,6 +15,7 @@ The first build takes a minute or two. After that it's fast.
 | Input | Action |
 |---|---|
 | Drag with nothing selected | Move the map |
+| Click a troop with nothing selected | Follow it with the camera (Esc, F or moving the map stops) |
 | Two-finger trackpad swipe, right / middle drag, WASD, arrows | Move the map |
 | Pinch / mouse wheel / + − | Zoom (toward the cursor) |
 | Pick a troop or defense, then drag | Place it. The tool is put away afterwards |
@@ -22,10 +23,12 @@ The first build takes a minute or two. After that it's fast.
 | Esc, or click the selected card again | Put the tool away |
 | 1–7 | Infantry, Sniper, Swordsman, Heavy, Medic, Rocket Soldier, Engineer |
 | 8 / 9 / 0 | Tank, MG Nest, Mortar Nest |
-| Z / C / V / X | Wall, Sandbags, Barbed Wire, Eraser |
+| Z / G / C / V / X | Wall, Half Wall, Sandbags, Barbed Wire, Eraser |
+| K | Suicide Bomber |
+| B | Barracks |
 | T | Convert Team: drag a box over troops to switch them to the selected team |
 | ⌘Z / Shift+⌘Z (Ctrl+Z / Ctrl+Y) | Undo / redo edits made before the battle |
-| Q / E | Formation / Brush placement |
+| Q / E | Box / Brush placement |
 | Space | Start / pause / resume |
 | R | Reset the battle to the moment you pressed Start |
 | F | Fit the whole map in view |
@@ -34,8 +37,20 @@ The first build takes a minute or two. After that it's fast.
 | M | Mute / unmute |
 
 The game opens zoomed in close enough to see individual soldiers. Press F to see the whole map.
-While you drag a formation, faint outlines show where each troop will go. The eraser works the same way:
-drag a box and everything inside it is removed.
+Troops have four placement modes:
+
+- **Box** (default): drag a rectangle and it fills with a grid of troops.
+- **Formation**: drag the front line. Troops form up in staggered ranks behind it (set how many with
+  the Ranks slider), facing the enemy.
+- **Brush**: paint troops on as you drag.
+- **Single**: one troop per click.
+
+While you drag a box or formation, faint outlines show where each troop will go. The eraser works the
+same way: drag a box and everything inside it is removed.
+
+Troops spread out over the enemy line rather than all going for the nearest few enemies. They prefer
+enemies straight ahead and ones few others are already fighting, so fronts meet as lines instead of
+wedges.
 
 ## Presets
 
@@ -57,6 +72,10 @@ Presets are stored in `~/Library/Application Support/WarX/presets/`.
 - **Engineer**: builds and repairs. It constantly weighs what's most useful: repairing a damaged
   tank or nest, walling off a mortar nest, sandbagging an MG nest, fixing damaged defenses,
   digging in early in the battle, or shooting back when an enemy gets close.
+- **Suicide Bomber**: wears a vest of explosives and sprints (7.5 m/s) at the thickest part of the enemy
+  line, each picking a different clump. The blast hurts every enemy within 5.5 m and cracks walls, but spares
+  their own side. If killed on the way, the bombs go off on the spot. If held up by a wall or a crowd
+  within reach of the enemy, they blow up there.
 - **Tank**: heavily armored cannon. Shells explode on impact, hurting every enemy nearby and smashing defenses.
   Drives over barbed wire and grinds through sandbags and walls.
 - **MG Nest**: fixed, fortified machine gun that fires long bursts.
@@ -87,16 +106,26 @@ Presets are stored in `~/Library/Application Support/WarX/presets/`.
 
 All specials are click-only, with no hotkey.
 
+### Buildings
+
+- **Barracks** (B): click to build an empty barracks. Then pick any troop and drop it inside, in any
+  placement mode. The barracks takes that troop's type and team, and turns out one of them every
+  second of the battle until it is destroyed (4000 HP). Dropping a different troop in switches what it
+  makes. An empty barracks makes nothing. Engineers repair barracks.
+
 Ranged troops placed right behind sandbags dig in and hold that position, letting the enemy come to them.
 If no enemy shows up for 25 seconds, they leave cover and advance.
 
 ## Defenses
 
-- **Wall**: blocks movement and bullets.
-- **Sandbags**: block movement and give cover, but troops can shoot over them.
+- **Wall**: blocks movement and bullets. Takes thousands of rifle rounds to bring down; explosions,
+  tanks and Shardbearers break it much faster.
+- **Half wall**: chest-high concrete. Like sandbags, it blocks movement and troops can shoot over it,
+  but it is nearly as tough as a full wall. Use it to build a fort that holds.
+- **Sandbags**: block movement and give cover, and troops can shoot over them. Gunfire wears them down.
 - **Barbed wire**: slows troops to a crawl.
 
-Troops that are fully walled off will break through the walls.
+Troops that are fully walled off wait at the wall facing the enemy. They never break out on their own.
 
 ## Dev tools
 

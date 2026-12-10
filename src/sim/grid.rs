@@ -129,6 +129,79 @@ impl TargetGrid {
         &self.items[self.starts[k] as usize..self.starts[k + 1] as usize]
     }
 
+    /// Like `nearest`, but ranks candidates by `cost(j, d2)` (which must be
+    /// at least `d2`, so the ring search can still stop early) and only runs
+    /// the (expensive) `accept` check on a candidate that would win.
+    /// Returns (index, cost).
+    pub fn best_by<C: FnMut(u32, f32) -> f32, F: FnMut(u32, f32) -> bool>(
+        &self,
+        units: &[Unit],
+        pos: Vec2,
+        radius: f32,
+        want: u8,
+        mut cost: C,
+        mut accept: F,
+    ) -> (u32, f32) {
+        let (cx, cy) = Self::cell_xy(pos);
+        let rings = (radius / TCELL).ceil() as i32 + 1;
+        let r2 = radius * radius;
+        let mut best = NONE;
+        let mut best_c = f32::INFINITY;
+        for ring in 0..=rings {
+            let min_d = (ring as f32 - 1.0) * TCELL;
+            if min_d > radius || (best != NONE && min_d > 0.0 && min_d * min_d > best_c) {
+                break;
+            }
+            let mut visit = |x: i32, y: i32, best: &mut u32, best_c: &mut f32| {
+                if x < 0 || y < 0 || x >= TW as i32 || y >= TW as i32 {
+                    return;
+                }
+                let cell = y as usize * TW + x as usize;
+                let m = self.mask[cell] & want;
+                if m == 0 {
+                    return;
+                }
+                let mut mm = m;
+                while mm != 0 {
+                    let t = mm.trailing_zeros() as usize;
+                    mm &= mm - 1;
+                    for &j in self.slice(cell, t) {
+                        let d2 = units[j as usize].pos.distance_squared(pos);
+                        if d2 >= r2 || d2 >= *best_c {
+                            continue;
+                        }
+                        let k = cost(j, d2);
+                        if k < *best_c && accept(j, d2) {
+                            *best = j;
+                            *best_c = k;
+                        }
+                    }
+                }
+            };
+            if ring == 0 {
+                visit(cx, cy, &mut best, &mut best_c);
+                continue;
+            }
+            let (x0, x1, y0, y1) = (cx - ring, cx + ring, cy - ring, cy + ring);
+            for x in x0..=x1 {
+                visit(x, y0, &mut best, &mut best_c);
+                visit(x, y1, &mut best, &mut best_c);
+            }
+            for y in (y0 + 1)..y1 {
+                visit(x0, y, &mut best, &mut best_c);
+                visit(x1, y, &mut best, &mut best_c);
+            }
+        }
+        (best, best_c)
+    }
+
+    /// How many of `team`'s units share the coarse cell around `p`.
+    #[inline]
+    pub fn crowd(&self, p: Vec2, team: usize) -> usize {
+        let (cx, cy) = Self::cell_xy(p);
+        self.slice(cy as usize * TW + cx as usize, team).len()
+    }
+
     /// Ring search outward for the nearest unit matching `want` (a team mask
     /// tested against `bits`, which is either the occupancy or injured mask).
     /// `accept` filters candidates (e.g. line of sight, wounded check).

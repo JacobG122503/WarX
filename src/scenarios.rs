@@ -3,7 +3,9 @@
 use crate::sim::{Kind, Tile, World, MAP_SIZE};
 use glam::Vec2;
 
-/// A formation box the player is currently dragging out.
+/// A formation the player is currently dragging out: a filled box from
+/// corner `a` to corner `b` (ranks == 0), or a battle line whose front runs
+/// from `a` to `b`, `ranks` deep, facing `facing`.
 #[derive(Clone, Copy)]
 pub struct FormationPreview {
     pub kind: Kind,
@@ -11,6 +13,71 @@ pub struct FormationPreview {
     pub a: Vec2,
     pub b: Vec2,
     pub spacing: f32,
+    pub ranks: u32,
+    pub facing: Vec2,
+}
+
+impl FormationPreview {
+    pub fn boxed(kind: Kind, team: u8, a: Vec2, b: Vec2, spacing: f32, facing: Vec2) -> Self {
+        Self { kind, team, a, b, spacing, ranks: 0, facing }
+    }
+}
+
+/// Which way a battle line from `a` to `b` faces: square to the line, on the
+/// side `toward` points to.
+pub fn line_facing(a: Vec2, b: Vec2, toward: Vec2) -> Vec2 {
+    let Some(t) = (b - a).try_normalize() else { return toward };
+    let nrm = Vec2::new(-t.y, t.x);
+    if nrm.dot(toward) >= 0.0 {
+        nrm
+    } else {
+        -nrm
+    }
+}
+
+/// Every position of a formation (box or ranks), in a deterministic order.
+pub fn preview_positions(pv: &FormationPreview, mut f: impl FnMut(Vec2)) {
+    if pv.ranks == 0 {
+        formation_positions(pv.kind, pv.a, pv.b, pv.spacing, f);
+        return;
+    }
+    let sp = pv.spacing.max(min_spacing(pv.kind));
+    let len = pv.a.distance(pv.b);
+    let t = (pv.b - pv.a).try_normalize().unwrap_or(Vec2::new(-pv.facing.y, pv.facing.x));
+    let mut rng = fastrand::Rng::with_seed((pv.a.x * 7.0 + pv.a.y * 13.0 + sp * 17.0) as u64);
+    for r in 0..pv.ranks {
+        // Odd ranks sit in the gaps of the rank in front (staggered).
+        let off = if r % 2 == 1 { sp * 0.5 } else { 0.0 };
+        if off > len && r > 0 {
+            continue;
+        }
+        let n = ((len - off).max(0.0) / sp).floor() as u32 + 1;
+        for k in 0..n {
+            let jitter = Vec2::new(rng.f32() - 0.5, rng.f32() - 0.5) * sp * 0.1;
+            f(pv.a + t * (off + k as f32 * sp) - pv.facing * (r as f32 * sp) + jitter);
+        }
+    }
+}
+
+/// How many troops a formation would place (for the drag label).
+pub fn preview_count(pv: &FormationPreview) -> usize {
+    if pv.ranks == 0 {
+        return rect_count(pv.kind, pv.a, pv.b, pv.spacing);
+    }
+    let mut n = 0;
+    preview_positions(pv, |_| n += 1);
+    n
+}
+
+/// Place a formation for real. Returns the count spawned.
+pub fn place_formation(world: &mut World, pv: &FormationPreview) -> usize {
+    let mut count = 0;
+    preview_positions(pv, |p| {
+        if world.place(pv.kind, pv.team, p, pv.facing) {
+            count += 1;
+        }
+    });
+    count
 }
 
 /// Closest two troops of a kind are packed in a formation.
@@ -44,7 +111,7 @@ pub fn formation_positions(kind: Kind, a: Vec2, b: Vec2, spacing: f32, mut f: im
 pub fn fill_rect(world: &mut World, kind: Kind, team: u8, a: Vec2, b: Vec2, spacing: f32, facing: Vec2) -> usize {
     let mut count = 0;
     formation_positions(kind, a, b, spacing, |p| {
-        if world.spawn(kind, team, p, facing) {
+        if world.place(kind, team, p, facing) {
             count += 1;
         }
     });
@@ -195,6 +262,39 @@ pub fn heroes_test(world: &mut World) {
     world.walls.paint_line(Vec2::new(m - 10.0, m - 30.0), Vec2::new(m - 10.0, m + 30.0), 1.0, crate::sim::Tile::Wall);
     fill_rect(world, Kind::Infantry, 1, Vec2::new(m, m - 20.0), Vec2::new(m + 12.0, m + 20.0), 1.6, -Vec2::X);
     fill_rect(world, Kind::Swordsman, 1, Vec2::new(m + 14.0, m - 10.0), Vec2::new(m + 18.0, m + 10.0), 1.6, -Vec2::X);
+    world.recount();
+}
+
+/// Two barracks feeding a fight across a half-wall line.
+pub fn barracks_test(world: &mut World) {
+    world.clear_all();
+    let m = MAP_SIZE * 0.5;
+    world.walls.paint_line(Vec2::new(m - 12.0, m - 30.0), Vec2::new(m - 12.0, m + 30.0), 1.0, Tile::HalfWall);
+    world.place(Kind::Barracks, 0, Vec2::new(m - 35.0, m - 10.0), Vec2::X);
+    world.place(Kind::Infantry, 0, Vec2::new(m - 35.0, m - 10.0), Vec2::X);
+    world.place(Kind::Barracks, 0, Vec2::new(m - 35.0, m + 12.0), Vec2::X);
+    world.place(Kind::Barracks, 1, Vec2::new(m + 45.0, m), -Vec2::X);
+    world.place(Kind::Swordsman, 1, Vec2::new(m + 45.0, m), -Vec2::X);
+    fill_rect(world, Kind::Infantry, 0, Vec2::new(m - 16.0, m - 25.0), Vec2::new(m - 14.0, m + 25.0), 1.4, Vec2::X);
+    let pv = FormationPreview {
+        kind: Kind::Swordsman,
+        team: 1,
+        a: Vec2::new(m + 25.0, m - 25.0),
+        b: Vec2::new(m + 25.0, m + 25.0),
+        spacing: 1.4,
+        ranks: 3,
+        facing: -Vec2::X,
+    };
+    place_formation(world, &pv);
+    world.recount();
+}
+
+/// A wave of bombers running at a rifle line.
+pub fn bombers_test(world: &mut World) {
+    world.clear_all();
+    let m = MAP_SIZE * 0.5;
+    fill_rect(world, Kind::Bomber, 0, Vec2::new(m - 45.0, m - 20.0), Vec2::new(m - 36.0, m + 20.0), 2.0, Vec2::X);
+    fill_rect(world, Kind::Infantry, 1, Vec2::new(m + 10.0, m - 25.0), Vec2::new(m + 16.0, m + 25.0), 1.4, -Vec2::X);
     world.recount();
 }
 

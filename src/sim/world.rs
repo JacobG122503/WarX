@@ -47,9 +47,17 @@ pub struct Unit {
     /// Engineer job (TASK_*), and the wall cell it concerns.
     pub task: u8,
     pub task_cell: u32,
-    /// Special-move cooldown (Flash: lightning / infinite mass punch).
+    /// Special-move cooldown (Flash: lightning / infinite mass punch);
+    /// barracks: seconds until the next recruit.
     pub special: f32,
+    /// Barracks only: the Kind it turns out, or EMPTY_GARRISON.
+    pub garrison: u8,
 }
+
+/// A barracks nobody has been dropped into yet.
+pub const EMPTY_GARRISON: u8 = 255;
+/// Seconds between recruits from a filled barracks.
+pub const BARRACKS_INTERVAL: f32 = 1.0;
 
 pub const TASK_NONE: u8 = 0;
 pub const TASK_REPAIR_UNIT: u8 = 1;
@@ -60,6 +68,13 @@ pub const TASK_BUILD_WALL: u8 = 4;
 pub const TASK_LEAP: u8 = 5;
 /// Shardbearer lunging at `target`.
 pub const TASK_LUNGE: u8 = 6;
+/// Bomber setting off the vest this tick / vest already gone off.
+pub const TASK_DETONATE: u8 = 7;
+pub const TASK_DETONATED: u8 = 8;
+
+/// A bomber held up this long (by a wall, or the backs of friends) with an
+/// enemy well inside the blast stops trying to get closer.
+const BOMBER_STALL: f32 = 0.5;
 
 impl Unit {
     #[inline]
@@ -84,6 +99,7 @@ pub fn muzzle_offset(kind: Kind) -> (f32, f32) {
         Kind::Flash => (0.9, 0.3),
         Kind::Reaper => (2.0, 0.6),
         Kind::Shardbearer => (2.0, 0.5),
+        Kind::Barracks | Kind::Bomber => (0.0, 0.0),
     }
 }
 
@@ -148,6 +164,9 @@ const SLAM_DMG: f32 = 90.0;
 enum Hit {
     /// Bullets, shells, shrapnel.
     Ranged,
+    /// A bomber's vest: like shrapnel, but with little smoke, since dozens go
+    /// off together and would bury the fight.
+    Vest,
     /// Blades and fists.
     Melee,
     /// A speedster's attack: nothing outruns it.
@@ -226,6 +245,19 @@ pub struct World {
     pub centroids: [Option<Vec2>; MAX_TEAMS],
     pub last_step_ms: f32,
     pub sounds: Vec<SoundEvent>,
+    /// Bumped by edits that change neither the troop count nor the walls
+    /// (team conversion, filling a barracks), for undo bookkeeping.
+    pub rev: u64,
+    /// The unit the camera follows (kept valid across compaction), or NONE.
+    pub follow: u32,
+    /// Indices of every barracks (rebuilt by recount, extended by spawn).
+    barracks: Vec<u32>,
+    /// Per nav cell: the barracks whose footprint covers it, or NONE.
+    bmap: Vec<u32>,
+    bmap_cells: Vec<u32>,
+    /// How many enemies are going after each unit (last tick), so attackers
+    /// spread over the enemy line instead of all piling on the nearest few.
+    attackers: Vec<u8>,
 }
 
 struct Ctx<'a> {
@@ -238,6 +270,8 @@ struct Ctx<'a> {
     time: f32,
     present: u8,
     centroids: &'a [Option<Vec2>; MAX_TEAMS],
+    attackers: &'a [u8],
+    bmap: &'a [u32],
 }
 
 impl Default for World {
@@ -270,6 +304,12 @@ impl World {
             centroids: [None; MAX_TEAMS],
             last_step_ms: 0.0,
             sounds: Vec::new(),
+            rev: 0,
+            follow: NONE,
+            barracks: Vec::new(),
+            bmap: vec![NONE; NAV_W * NAV_W],
+            bmap_cells: Vec::new(),
+            attackers: Vec::new(),
         }
     }
 
@@ -307,8 +347,47 @@ impl World {
             task: TASK_NONE,
             task_cell: 0,
             special: 0.0,
+            garrison: EMPTY_GARRISON,
         });
+        if kind == Kind::Barracks {
+            self.barracks.push(self.units.len() as u32 - 1);
+        }
         true
+    }
+
+    /// Indices of every barracks on the field.
+    pub fn barracks_indices(&self) -> &[u32] {
+        &self.barracks
+    }
+
+    /// The barracks whose footprint covers `p`, if any.
+    pub fn barracks_at(&self, p: Vec2) -> Option<usize> {
+        self.barracks.iter().map(|&b| b as usize).find(|&b| {
+            b < self.units.len() && {
+                let u = &self.units[b];
+                u.kind == Kind::Barracks && u.pos.distance_squared(p) <= u.kind.stats().radius.powi(2)
+            }
+        })
+    }
+
+    /// Player placement. A troop dropped onto a barracks doesn't stand there:
+    /// it fills the barracks, which then turns out that troop for that team.
+    /// Returns true only if a new unit was placed.
+    pub fn place(&mut self, kind: Kind, team: u8, pos: Vec2, facing: Vec2) -> bool {
+        if kind.can_garrison() {
+            if let Some(b) = self.barracks_at(pos) {
+                let u = &mut self.units[b];
+                if u.garrison != kind as u8 || u.team != team {
+                    u.garrison = kind as u8;
+                    u.team = team;
+                    u.special = 0.0;
+                    self.rev += 1;
+                    self.recount();
+                }
+                return false;
+            }
+        }
+        self.spawn(kind, team, pos, facing)
     }
 
     /// Remove units and defenses inside an axis-aligned rectangle.
@@ -352,12 +431,14 @@ impl World {
             }
         }
         if n > 0 {
+            self.rev += 1;
             self.recount();
         }
         n
     }
 
     pub fn clear_all(&mut self) {
+        self.follow = NONE;
         self.units.clear();
         self.walls.clear();
         self.reset_battle_state();
@@ -381,6 +462,7 @@ impl World {
 
     pub fn restore(&mut self, s: &Snapshot) {
         let v = self.walls.version;
+        self.follow = NONE;
         self.units = s.units.clone();
         self.walls = s.walls.clone();
         self.walls.version = v + 1;
@@ -389,10 +471,14 @@ impl World {
 
     pub fn recount(&mut self) {
         self.counts = [[0; KIND_COUNT]; MAX_TEAMS];
+        self.barracks.clear();
         let mut sums = [Vec2::ZERO; MAX_TEAMS];
-        for u in &self.units {
+        for (i, u) in self.units.iter().enumerate() {
             self.counts[u.team as usize][u.kind as usize] += 1;
             sums[u.team as usize] += u.pos;
+            if u.kind == Kind::Barracks {
+                self.barracks.push(i as u32);
+            }
         }
         self.present = 0;
         for t in 0..MAX_TEAMS {
@@ -419,6 +505,8 @@ impl World {
         self.recount();
         self.cgrid.build(&self.units);
         self.tgrid.build(&self.units);
+        self.stamp_barracks();
+        self.count_attackers();
 
         self.flow_timer -= dt;
         let walls_changed = self.walls.version != self.flow_walls_version;
@@ -443,6 +531,8 @@ impl World {
                 time: self.time,
                 present: self.present,
                 centroids: &self.centroids,
+                attackers: &self.attackers,
+                bmap: &self.bmap,
             };
             const CHUNK: usize = 512;
             self.next
@@ -466,10 +556,131 @@ impl World {
             }
         }
 
+        self.run_barracks(dt);
         self.update_tracers(dt);
         self.fx.update(dt);
+        self.run_bombers();
         self.process_deaths();
         self.last_step_ms = t0.elapsed().as_secs_f32() * 1000.0;
+    }
+
+    /// Mark which nav cells each barracks covers (units are kept out of them).
+    fn stamp_barracks(&mut self) {
+        for &c in &self.bmap_cells {
+            self.bmap[c as usize] = NONE;
+        }
+        self.bmap_cells.clear();
+        for &b in &self.barracks {
+            let u = &self.units[b as usize];
+            let r = u.kind.stats().radius + 1.0;
+            let (x0, y0) = Walls::cell_of(u.pos - Vec2::splat(r));
+            let (x1, y1) = Walls::cell_of(u.pos + Vec2::splat(r));
+            for cy in y0.max(0)..=y1.min(NAV_W as i32 - 1) {
+                for cx in x0.max(0)..=x1.min(NAV_W as i32 - 1) {
+                    let idx = cy as usize * NAV_W + cx as usize;
+                    self.bmap[idx] = b;
+                    self.bmap_cells.push(idx as u32);
+                }
+            }
+        }
+    }
+
+    /// Tally how many enemies currently target each unit.
+    fn count_attackers(&mut self) {
+        let n = self.units.len();
+        self.attackers.clear();
+        self.attackers.resize(n, 0);
+        for u in &self.units {
+            let t = u.target as usize;
+            if u.target != NONE && t < n && self.units[t].team != u.team {
+                self.attackers[t] = self.attackers[t].saturating_add(1);
+            }
+        }
+    }
+
+    /// Set off every vest that was triggered or whose wearer was killed this
+    /// tick. Blasts can kill enemy bombers, so repeat until nothing is left.
+    /// Must run before dead units are compacted away.
+    fn run_bombers(&mut self) {
+        if self.counts.iter().all(|c| c[Kind::Bomber as usize] == 0) {
+            return;
+        }
+        let s = Kind::Bomber.stats();
+        loop {
+            let mut any = false;
+            for i in 0..self.units.len() {
+                let u = self.units[i];
+                if u.kind != Kind::Bomber || u.task == TASK_DETONATED || (u.hp > 0.0 && u.task != TASK_DETONATE) {
+                    continue;
+                }
+                any = true;
+                self.units[i].hp = 0.0;
+                self.units[i].task = TASK_DETONATED;
+                // Whoever they were running at takes the full force if reached.
+                let direct = self
+                    .units
+                    .get(u.target as usize)
+                    .filter(|t| t.pos.distance(u.pos) <= t.kind.stats().radius + s.radius + s.range + 0.5)
+                    .map_or(NONE, |_| u.target);
+                if self.sounds.len() < MAX_SOUND_EVENTS {
+                    self.sounds.push(SoundEvent { pos: u.pos, kind: SoundKind::Explosion });
+                }
+                self.blast(u.pos, s.splash, s.damage, u.team, s.pierce, direct, Hit::Vest);
+            }
+            if !any {
+                break;
+            }
+        }
+    }
+
+    /// Filled barracks turn out a troop every BARRACKS_INTERVAL seconds while
+    /// there is an enemy on the field.
+    fn run_barracks(&mut self, dt: f32) {
+        if self.barracks.is_empty() {
+            return;
+        }
+        let list = self.barracks.clone();
+        for b in list {
+            let b = b as usize;
+            let u = self.units[b];
+            if u.kind != Kind::Barracks || u.hp <= 0.0 || u.garrison == EMPTY_GARRISON {
+                continue;
+            }
+            let Some(kind) = Kind::from_u8(u.garrison) else { continue };
+            let enemies = self.present & !(1u8 << u.team);
+            if enemies == 0 {
+                continue;
+            }
+            self.units[b].special -= dt;
+            if self.units[b].special > 0.0 {
+                continue;
+            }
+            self.units[b].special = (self.units[b].special + BARRACKS_INTERVAL).max(0.05);
+            // March out toward the nearest enemy army.
+            let mut face = u.dir;
+            let mut bd = f32::MAX;
+            for t in 0..MAX_TEAMS {
+                if enemies & (1 << t) != 0 {
+                    if let Some(cp) = self.centroids[t] {
+                        let d = cp.distance_squared(u.pos);
+                        if d < bd {
+                            bd = d;
+                            face = (cp - u.pos).normalize_or(u.dir);
+                        }
+                    }
+                }
+            }
+            // Out the front door; the side and back doors if the front is walled off.
+            let out = u.kind.stats().radius + kind.stats().radius + 0.35;
+            let side = u.right();
+            for d in [u.dir, side, -side, -u.dir] {
+                let lat = Vec2::new(-d.y, d.x) * rr(&mut self.rng, -1.4, 1.4);
+                if self.spawn(kind, u.team, u.pos + d * out + lat, face) {
+                    self.units[b].flash = 1.0;
+                    break;
+                }
+            }
+        }
     }
 
     fn apply(&mut self, e: Ev) {
@@ -651,6 +862,7 @@ impl World {
                 Kind::Flash => SoundKind::Punch,
                 Kind::Reaper => SoundKind::Clash,
                 Kind::Shardbearer => SoundKind::Cleave,
+                Kind::Barracks | Kind::Bomber => SoundKind::Rifle,
             };
             self.sounds.push(SoundEvent { pos: su.pos, kind });
         }
@@ -917,7 +1129,7 @@ impl World {
         if mass {
             // Infinite mass punch: struck at near light speed, armor is irrelevant.
             self.damage_unit(t, IMP_DMG, su.team, dir, Hit::Speedster);
-            self.blast_fx(tu.pos, 2.5);
+            self.blast_fx(tu.pos, 2.5, 10);
             if self.sounds.len() < MAX_SOUND_EVENTS {
                 self.sounds.push(SoundEvent { pos: tu.pos, kind: SoundKind::Explosion });
             }
@@ -1024,8 +1236,8 @@ impl World {
         let team;
         let victim = self.units[t].kind;
         let evade = match (victim, hit) {
-            (Kind::Flash, Hit::Ranged | Hit::Melee | Hit::Soul) => FLASH_DODGE,
-            (Kind::Reaper, Hit::Ranged) => PULSE_SHIELD,
+            (Kind::Flash, Hit::Ranged | Hit::Vest | Hit::Melee | Hit::Soul) => FLASH_DODGE,
+            (Kind::Reaper, Hit::Ranged | Hit::Vest) => PULSE_SHIELD,
             _ => 0.0,
         };
         if evade > 0.0 && self.rng.f32() < evade {
@@ -1160,7 +1372,8 @@ impl World {
                         self.damage_unit(t, tr.dmg, tr.team, dir, Hit::Ranged);
                     }
                 } else if tr.wall != NONE {
-                    self.apply(Ev::Wall { cell: tr.wall, dmg: tr.dmg, pos: tr.to });
+                    let t = super::Tile::from_u8(self.walls.tile[tr.wall as usize]);
+                    self.apply(Ev::Wall { cell: tr.wall, dmg: tr.dmg * t.bullet_mult(), pos: tr.to });
                     self.fx.spawn(Particle {
                         pos: tr.to,
                         vel: -dir * 2.0,
@@ -1284,10 +1497,10 @@ impl World {
                 }
             }
         }
-        self.blast_fx(at, radius);
+        self.blast_fx(at, radius, if hit == Hit::Vest { 2 } else { 10 });
     }
 
-    fn blast_fx(&mut self, at: Vec2, radius: f32) {
+    fn blast_fx(&mut self, at: Vec2, radius: f32, smoke: usize) {
         self.fx.spawn(Particle {
             pos: at,
             vel: Vec2::ZERO,
@@ -1325,7 +1538,7 @@ impl World {
                 kind: PKind::Spark,
             });
         }
-        for _ in 0..10 {
+        for _ in 0..smoke {
             let a = self.rng.f32() * std::f32::consts::TAU;
             let sp = rr(&mut self.rng, 0.5, 3.5);
             let life = rr(&mut self.rng, 1.6, 3.0);
@@ -1361,8 +1574,26 @@ impl World {
                 continue;
             }
             self.losses[u.team as usize] += 1;
+            if u.kind == Kind::Barracks {
+                self.blast_fx(u.pos, 5.0, 10);
+                if self.sounds.len() < MAX_SOUND_EVENTS {
+                    self.sounds.push(SoundEvent { pos: u.pos, kind: SoundKind::Explosion });
+                }
+                for k in 0..3 {
+                    let off = Vec2::from_angle(k as f32 * 2.1 + self.rng.f32()) * 1.6;
+                    self.fx.decal(Decal {
+                        pos: u.pos + off,
+                        size: 5.5,
+                        rot: self.rng.f32() * 6.28,
+                        color: [0.16, 0.15, 0.13, 0.85],
+                        kind: 2,
+                        seed: self.rng.f32(),
+                    });
+                }
+                continue;
+            }
             if u.kind == Kind::Tank {
-                self.blast_fx(u.pos, 3.5);
+                self.blast_fx(u.pos, 3.5, 10);
                 if self.sounds.len() < MAX_SOUND_EVENTS {
                     self.sounds.push(SoundEvent { pos: u.pos, kind: SoundKind::Explosion });
                 }
@@ -1427,6 +1658,10 @@ impl World {
                 tr.target = remap.get(tr.target as usize).copied().unwrap_or(NONE);
             }
         }
+        if self.follow != NONE {
+            self.follow = remap.get(self.follow as usize).copied().unwrap_or(NONE);
+        }
+        self.recount();
     }
 }
 
@@ -1503,7 +1738,7 @@ fn engineer_plan(i: usize, c: &Ctx, n: &mut Unit, enemy: u32) -> u32 {
     // in front of MG nests (they shoot over them). Early on, dig in yourself.
     if enemies != 0 {
         if let Some(ep) = nearest_enemy_army(c, enemies, u.pos) {
-            let (jn, _) = c.tgrid.nearest(c.units, u.pos, 25.0, 1 << team, false, |j, _| c.units[j as usize].kind.is_static());
+            let (jn, _) = c.tgrid.nearest(c.units, u.pos, 25.0, 1 << team, false, |j, _| matches!(c.units[j as usize].kind, Kind::MgNest | Kind::MortarNest));
             if jn != NONE {
                 let o = &c.units[jn as usize];
                 if let Some(d) = (ep - o.pos).try_normalize() {
@@ -1881,7 +2116,7 @@ fn think(i: usize, c: &Ctx, ev: &mut Vec<Ev>) -> Unit {
             if j == NONE {
                 let (a, _) = c.tgrid.nearest(c.units, u.pos, 60.0, 1 << team, false, |j, _| {
                     let o = &c.units[j as usize];
-                    j as usize != i && !matches!(o.kind, Kind::Medic | Kind::Engineer | Kind::Flash) && !o.kind.is_static()
+                    j as usize != i && !matches!(o.kind, Kind::Medic | Kind::Engineer | Kind::Flash | Kind::Bomber) && !o.kind.is_static()
                 });
                 n.task_cell = a;
             }
@@ -1891,10 +2126,43 @@ fn think(i: usize, c: &Ctx, ev: &mut Vec<Ev>) -> Unit {
             let min2 = s.min_range * s.min_range;
             // Rocket soldiers look for armor first, then settle for anything.
             let passes: &[bool] = if u.kind == Kind::Rocket { &[true, false] } else { &[false] };
+            // Spread out over the enemy line: prefer enemies straight ahead
+            // (toward their army) over ones off to the side, and ones few
+            // others are already after. Plain nearest-first sends a whole
+            // army's flanks converging on the same few men, a wedge.
+            let ahead = nearest_enemy_army(c, enemies, u.pos).and_then(|cp| (cp - u.pos).try_normalize());
+            // Bombers each pick their own clump of enemies.
+            let is_bomber = u.kind == Kind::Bomber;
+            let (lat_k, crowd_k, lat_from) = if is_bomber {
+                (0.3, 2.5, 0.0)
+            } else if s.melee { (0.6, 1.3, 0.0) } else { (0.5, 0.25, s.range) };
+            let cur = n.target;
+            let cost = |j: u32, d2: f32| -> f32 {
+                let o = &c.units[j as usize];
+                let d = d2.sqrt();
+                let mut eff = d;
+                if let Some(a) = ahead {
+                    // Ranged troops only care once nothing is in range anyway.
+                    if d > lat_from {
+                        let delta = o.pos - u.pos;
+                        eff += lat_k * (a.x * delta.y - a.y * delta.x).abs();
+                    }
+                }
+                let mut others = c.attackers.get(j as usize).copied().unwrap_or(0) as f32;
+                if j == cur {
+                    others -= 1.0;
+                }
+                eff += crowd_k * others.clamp(0.0, 8.0);
+                if is_bomber {
+                    let packed = c.tgrid.crowd(o.pos, o.team as usize) as f32;
+                    eff += 1.5 * (8.0 - packed).max(0.0);
+                }
+                eff * eff
+            };
             let mut j = NONE;
             for &armored_only in passes {
                 let mut checks = 0;
-                let (jj, _) = c.tgrid.nearest(c.units, u.pos, s.acquire, enemies, false, |j, d2| {
+                let (jj, _) = c.tgrid.best_by(c.units, u.pos, s.acquire, enemies, cost, |j, d2| {
                     if d2 < min2 {
                         return false;
                     }
@@ -2150,6 +2418,21 @@ fn think(i: usize, c: &Ctx, ev: &mut Vec<Ev>) -> Unit {
     let max_shove = s.radius * 0.35;
     p += if shove.length_squared() > max_shove * max_shove { shove.normalize() * max_shove } else { shove };
 
+    // ---- buildings: solid, never pushed
+    let (bx, by) = Walls::cell_of(p);
+    if Walls::in_bounds(bx, by) {
+        let b = c.bmap[by as usize * NAV_W + bx as usize];
+        if b != NONE && b as usize != i {
+            let bu = &c.units[b as usize];
+            let rr = bu.kind.stats().radius + s.radius;
+            let dv = p - bu.pos;
+            if dv.length_squared() < rr * rr {
+                let out = dv.try_normalize().unwrap_or_else(|| bu.dir);
+                p = bu.pos + out * rr;
+            }
+        }
+    }
+
     // ---- walls
     let (p2, hit) = c.walls.collide(u.pos, p, s.radius);
     p = p2;
@@ -2203,6 +2486,15 @@ fn think(i: usize, c: &Ctx, ev: &mut Vec<Ev>) -> Unit {
     }
 
     // ---- shoot
+    if u.kind == Kind::Bomber {
+        // Contact sets off the vest, and so does being stuck within the blast.
+        let close = has_enemy_target && c.units[tgt as usize].pos.distance(u.pos) < s.splash * 0.65;
+        n.special = if close { n.special + dt } else { 0.0 };
+        if fire_at != NONE || n.special >= BOMBER_STALL {
+            n.task = TASK_DETONATE;
+        }
+        return n;
+    }
     if fire_at != NONE && n.cooldown <= 0.0 {
         let tdir = (c.units[fire_at as usize].pos - u.pos).normalize_or_zero();
         if n.dir.dot(tdir) > 0.75 {
@@ -2236,6 +2528,187 @@ mod tests {
         for _ in 0..(secs / dt) as usize {
             w.step(dt);
         }
+    }
+
+    #[test]
+    fn half_wall_is_fired_over_and_holds() {
+        let mut w = World::new();
+        let cell = |x: i32, y: i32| Vec2::new((x as f32 + 0.5) * CELL, (y as f32 + 0.5) * CELL);
+        let mut cells = Vec::new();
+        for y in 140..=170 {
+            w.walls.set_cell(150, y, Tile::HalfWall);
+            cells.push(y as usize * NAV_W + 150);
+        }
+        for k in 0..60 {
+            w.spawn(Kind::Infantry, 0, cell(148, 142) + Vec2::new(-((k % 3) as f32) * 1.2, (k / 3) as f32 * 2.5), Vec2::X);
+        }
+        for k in 0..60 {
+            w.spawn(Kind::Infantry, 1, cell(165, 142) + Vec2::new((k % 3) as f32 * 1.2, (k / 3) as f32 * 2.5), -Vec2::X);
+        }
+        run(&mut w, 25.0);
+        let red = w.units.iter().filter(|u| u.team == 0).count();
+        let blue = w.units.iter().filter(|u| u.team == 1).count();
+        assert!(blue < 50, "troops behind a half wall should shoot over it (blue left {blue})");
+        assert!(red > blue, "cover should help (red {red}, blue {blue})");
+        let intact = cells.iter().all(|&i| w.walls.tile[i] == Tile::HalfWall as u8);
+        let worst = cells.iter().map(|&i| w.walls.hp_frac(i)).fold(1.0f32, f32::min);
+        assert!(intact && worst > 0.8, "rifle fire shouldn't wreck a half wall (worst {worst})");
+    }
+
+    #[test]
+    fn barracks_fills_and_turns_out_troops_until_destroyed() {
+        let mut w = World::new();
+        let at = Vec2::new(300.0, 300.0);
+        assert!(w.place(Kind::Barracks, 0, at, Vec2::X));
+        let b = w.units.len() - 1;
+        assert_eq!(w.units[b].garrison, EMPTY_GARRISON);
+        // Dropping a blue swordsman inside fills it (and makes it blue) instead of placing him.
+        let rev = w.rev;
+        assert!(!w.place(Kind::Swordsman, 1, at + Vec2::new(1.0, 0.5), Vec2::X));
+        assert_eq!(w.units.len(), 1);
+        assert_eq!((w.units[b].garrison, w.units[b].team), (Kind::Swordsman as u8, 1));
+        assert!(w.rev > rev);
+        // An enemy far away so the battle is on.
+        w.spawn(Kind::Infantry, 0, Vec2::new(900.0, 900.0), -Vec2::X);
+        run(&mut w, 3.05);
+        let made = w.units.iter().filter(|u| u.kind == Kind::Swordsman && u.team == 1).count();
+        assert!((3..=4).contains(&made), "one recruit a second (got {made})");
+        // Recruits never stand inside the building.
+        for u in w.units.iter().filter(|u| u.kind == Kind::Swordsman) {
+            assert!(u.pos.distance(at) >= 3.2, "recruit inside the barracks at {}", u.pos.distance(at));
+        }
+        // Knock it down: production stops.
+        let bi = w.units.iter().position(|u| u.kind == Kind::Barracks).unwrap();
+        w.units[bi].hp = 0.0;
+        run(&mut w, 0.1);
+        let n = w.units.iter().filter(|u| u.kind == Kind::Swordsman).count();
+        run(&mut w, 3.0);
+        assert_eq!(w.units.iter().filter(|u| u.kind == Kind::Swordsman).count(), n);
+        assert!(w.units.iter().all(|u| u.kind != Kind::Barracks));
+    }
+
+    /// Ten riflemen who never shoot, in a clump around `at`.
+    fn passive_squad(w: &mut World, team: u8, at: Vec2) {
+        for k in 0..10 {
+            w.spawn(Kind::Infantry, team, at + Vec2::new((k % 2) as f32 * 1.2, (k / 2) as f32 * 1.2 - 2.4), -Vec2::X);
+            w.units.last_mut().unwrap().cooldown = 1e9;
+        }
+    }
+
+    #[test]
+    fn bomber_runs_in_and_takes_a_squad_along() {
+        let mut w = World::new();
+        w.spawn(Kind::Bomber, 0, Vec2::new(200.0, 200.0), Vec2::X);
+        // A friend standing in the blast is unharmed.
+        w.spawn(Kind::Medic, 0, Vec2::new(228.0, 200.0), Vec2::X);
+        passive_squad(&mut w, 1, Vec2::new(230.0, 200.0));
+        run(&mut w, 2.0);
+        assert!(w.units.iter().any(|u| u.kind == Kind::Bomber), "should still be running");
+        run(&mut w, 4.0);
+        assert!(w.units.iter().all(|u| u.kind != Kind::Bomber), "should have blown up");
+        let left = w.units.iter().filter(|u| u.team == 1).count();
+        assert!(left <= 3, "one bomber should wreck a tight squad ({left} of 10 left)");
+        assert_eq!(w.kills[0] as usize, 10 - left);
+        assert_eq!((w.losses[0], w.losses[1] as usize, w.kills[1]), (1, 10 - left, 0));
+        assert!(w.units.iter().any(|u| u.kind == Kind::Medic), "own side is spared");
+    }
+
+    #[test]
+    fn shot_bombers_go_off_and_chain_into_enemy_bombers() {
+        let mut w = World::new();
+        w.spawn(Kind::Bomber, 0, Vec2::new(300.0, 300.0), Vec2::X);
+        w.spawn(Kind::Bomber, 1, Vec2::new(302.5, 300.0), Vec2::X);
+        w.spawn(Kind::Infantry, 0, Vec2::new(305.5, 300.0), Vec2::X);
+        w.recount();
+        w.cgrid.build(&w.units);
+        w.units[0].hp = 0.0;
+        w.run_bombers();
+        w.process_deaths();
+        // Red's vest kills the blue bomber, whose vest kills the red rifleman.
+        assert_eq!(w.units.len(), 0);
+        assert_eq!((w.losses[0], w.losses[1]), (2, 1));
+    }
+
+    #[test]
+    fn bomber_held_up_by_a_half_wall_blows_there() {
+        let mut w = World::new();
+        for y in 0..NAV_W as i32 {
+            w.walls.set_cell(120, y, Tile::HalfWall);
+        }
+        w.spawn(Kind::Bomber, 0, Vec2::new(225.0, 200.0), Vec2::X);
+        passive_squad(&mut w, 1, Vec2::new(242.7, 200.0));
+        run(&mut w, 8.0);
+        assert!(w.units.iter().all(|u| u.kind != Kind::Bomber), "should go off at the wall");
+        assert!(w.kills[0] >= 3, "the blast should reach over the wall ({} killed)", w.kills[0]);
+    }
+
+    #[test]
+    fn empty_barracks_turns_out_nothing() {
+        let mut w = World::new();
+        w.place(Kind::Barracks, 0, Vec2::new(300.0, 300.0), Vec2::X);
+        w.spawn(Kind::Infantry, 1, Vec2::new(900.0, 900.0), -Vec2::X);
+        run(&mut w, 3.0);
+        assert_eq!(w.units.len(), 2);
+    }
+
+    #[test]
+    fn melee_spreads_over_the_enemy_line() {
+        // A deep red block charges a single wide blue line. Nearest-first
+        // targeting sends most of the block at the few blue men nearest its
+        // middle; spread targeting covers the line.
+        let mut w = World::new();
+        for k in 0..60 {
+            w.spawn(Kind::Swordsman, 0, Vec2::new(200.0 + (k / 10) as f32 * 1.2, 290.0 + (k % 10) as f32 * 1.2), Vec2::X);
+        }
+        for k in 0..30 {
+            w.spawn(Kind::Swordsman, 1, Vec2::new(225.0, 276.0 + k as f32 * 1.4), -Vec2::X);
+        }
+        for u in w.units.iter_mut().filter(|u| u.team == 1) {
+            u.cooldown = 1e9; // blue just stands there
+        }
+        run(&mut w, 1.0);
+        let mut hits = vec![0u32; w.units.len()];
+        for u in w.units.iter().filter(|u| u.team == 0 && u.target != NONE) {
+            hits[u.target as usize] += 1;
+        }
+        let worst = *hits.iter().max().unwrap();
+        let distinct = hits.iter().filter(|&&h| h > 0).count();
+        assert!(worst <= 6 && distinct >= 12, "targets bunched: max {worst} on one, {distinct} distinct");
+    }
+
+    #[test]
+    fn follow_survives_compaction() {
+        let mut w = World::new();
+        for k in 0..10 {
+            w.spawn(Kind::Infantry, 0, Vec2::new(100.0 + k as f32 * 3.0, 100.0), Vec2::X);
+        }
+        w.follow = 7;
+        let pos = w.units[7].pos;
+        w.units[2].hp = 0.0;
+        w.units[5].hp = 0.0;
+        w.process_deaths();
+        assert_eq!(w.units[w.follow as usize].pos, pos);
+        w.units[w.follow as usize].hp = 0.0;
+        w.process_deaths();
+        assert_eq!(w.follow, NONE);
+    }
+
+    #[test]
+    fn formation_line_faces_the_enemy_in_ranks() {
+        use crate::scenarios::{line_facing, preview_count, preview_positions, FormationPreview};
+        let (a, b) = (Vec2::new(100.0, 100.0), Vec2::new(100.0, 120.0));
+        // Enemy to the east: the line faces +x and the ranks stack to the west.
+        let facing = line_facing(a, b, Vec2::X);
+        assert!((facing - Vec2::X).length() < 1e-4);
+        let pv = FormationPreview { kind: Kind::Infantry, team: 0, a, b, spacing: 2.0, ranks: 3, facing };
+        let mut pts = Vec::new();
+        preview_positions(&pv, |p| pts.push(p));
+        assert_eq!(pts.len(), preview_count(&pv));
+        assert_eq!(pts.len(), 11 + 10 + 11);
+        assert!(pts.iter().all(|p| p.x <= 100.5 && p.x >= 95.5 && p.y >= 99.5 && p.y <= 120.5));
+        let mut w = World::new();
+        assert_eq!(crate::scenarios::place_formation(&mut w, &pv), 32);
+        assert!(w.units.iter().all(|u| u.dir == Vec2::X));
     }
 
     #[test]
