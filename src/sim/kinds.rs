@@ -580,6 +580,12 @@ impl Kind {
         matches!(self, Kind::Tank | Kind::MgNest | Kind::MortarNest | Kind::Barracks | Kind::Flag)
     }
 
+    /// Goes through a wall there's no way around.
+    #[inline]
+    pub fn breaks_walls(self) -> bool {
+        matches!(self, Kind::Tank | Kind::Shardbearer)
+    }
+
     /// Buildings (placed one at a time).
     #[inline]
     pub fn is_building(self) -> bool {

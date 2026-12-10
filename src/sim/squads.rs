@@ -192,6 +192,7 @@ pub fn update(squads: &mut Vec<Squad>, f: &Field) {
                 || n < q.full as f32 * MIN_STRENGTH
                 || t.contact as f32 >= (n * limit).max(1.0)
                 || q.stalled > PATIENCE
+                || (q.kind.breaks_walls() && q.fd == UNREACHABLE && at_wall(q, f))
                 || (!q.halted && (q.fd as f32) < s.range + STORM && q.way.is_some_and(|w| narrow_ahead(q, w, f)))
                 || (q.kind == Kind::Medic
                     && (t.healing as f32 > n * 0.2 || (q.way.is_some() && (q.fd as f32) < MEDIC_FAN_OUT)));
@@ -242,6 +243,13 @@ pub fn update(squads: &mut Vec<Squad>, f: &Field) {
     for w in waiting {
         squads[w as usize].pressed = true;
     }
+}
+
+/// Up against a wall between it and the enemy?
+fn at_wall(q: &Squad, f: &Field) -> bool {
+    nearest_enemy_army(f.centroids, q.known, q.pos)
+        .and_then(|p| (p - q.pos).try_normalize())
+        .is_some_and(|d| !clear_ahead(q, d, f.walls, 3.0))
 }
 
 /// Does the way to the enemy soon lead through a gap narrower than the block?

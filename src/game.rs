@@ -2,6 +2,7 @@
 
 use crate::camera::Camera;
 use crate::scenarios;
+use crate::sim::forts::{Fort, Gate};
 use crate::sim::world::Snapshot;
 use crate::sim::{Kind, Tile, World, MAP_SIZE};
 use glam::Vec2;
@@ -12,6 +13,7 @@ pub enum Tool {
     None,
     Troop(Kind),
     Defense(Tile),
+    Fort,
     Erase,
     /// Drag a box: troops inside switch to the selected team.
     Convert,
@@ -52,6 +54,11 @@ pub struct PanKeys {
 const MAX_HISTORY: usize = 60;
 const MAX_HISTORY_BYTES: usize = 600 << 20;
 
+/// Shortest and longest stretch of real time one battle update covers: 60 a
+/// second on a 120 Hz screen, one per frame when frames are slower than that.
+const UPDATE_EVERY: f32 = 0.0125;
+const MAX_UPDATE: f32 = 1.0 / 30.0;
+
 pub struct Game {
     pub world: World,
     pub cam: Camera,
@@ -68,6 +75,8 @@ pub struct Game {
     /// many of them are alive (NONE: never).
     pub barracks_rate: f32,
     pub barracks_cap: u32,
+    pub fort: Fort,
+    pub fort_gate: Gate,
     /// Troops along each side of a Formation-mode block.
     pub block: u32,
     pub brush_radius: f32,
@@ -92,6 +101,11 @@ pub struct Game {
     /// Frames left during which the camera re-fits the map (panel sizes settle
     /// over egui's first few frames).
     pub fit_frames: u32,
+    /// Real seconds not yet played out in the battle, since the last update
+    /// (counting that frame), and that it covered.
+    owed: f32,
+    since_update: f32,
+    update_len: f32,
     pub show_left: bool,
     pub show_right: bool,
     /// Startup view: whole map (true) or zoomed in on the middle (false).
@@ -142,6 +156,8 @@ impl Game {
             defend: false,
             barracks_rate: 1.0,
             barracks_cap: crate::sim::NONE,
+            fort: Fort::Simple,
+            fort_gate: Gate::Down,
             block: 8,
             brush_radius: 8.0,
             brush_rate: 30,
@@ -161,6 +177,9 @@ impl Game {
             winner_armed: true,
             toast: None,
             fit_frames: 4,
+            owed: 0.0,
+            since_update: 0.0,
+            update_len: 0.0,
             show_left: true,
             show_right: true,
             start_fit_whole_map: false,
@@ -184,6 +203,17 @@ impl Game {
     }
 
     /// Count frames; the displayed rate updates once a second so it's readable.
+    /// Nothing happens in the game that would change the picture or the sound,
+    /// except in response to input.
+    pub fn at_rest(&self) -> bool {
+        let k = &self.pan_keys;
+        self.phase != Phase::Running
+            && self.drag.is_none()
+            && self.toast.is_none()
+            && self.fit_frames == 0
+            && !(k.up || k.down || k.left || k.right)
+    }
+
     pub fn note_frame(&mut self, dt: f32) {
         self.fps_frames += 1;
         self.fps_time += dt;
@@ -486,6 +516,7 @@ impl Game {
                 self.world.place(kind, self.team, p, f);
             }
             Tool::Defense(t) if !self.wall_line => self.world.walls.paint(p, self.wall_radius, t),
+            Tool::Fort => self.world.place_fort(self.fort, self.fort_gate, self.team, p),
             _ => {}
         }
     }
@@ -662,14 +693,22 @@ impl Game {
         // Simulation.
         let following = self.world.follow != crate::sim::NONE;
         if self.phase == Phase::Running {
-            let frame_dt = dt.min(1.0 / 30.0);
-            if self.speed <= 1.0 {
-                self.world.step(frame_dt * self.speed);
-            } else {
-                for _ in 0..(self.speed as usize) {
-                    self.world.step(frame_dt);
+            // The battle moves on at most every UPDATE_EVERY seconds however
+            // high the frame rate; frames in between blend (see World::lag).
+            let frame_dt = dt.min(MAX_UPDATE);
+            self.since_update += frame_dt;
+            self.owed = (self.owed + frame_dt).min(MAX_UPDATE);
+            if self.owed >= UPDATE_EVERY {
+                if self.speed <= 1.0 {
+                    self.world.update(self.owed * self.speed, 1);
+                } else {
+                    self.world.update(self.owed, self.speed as usize);
                 }
+                self.update_len = self.owed;
+                self.owed = 0.0;
+                self.since_update = frame_dt;
             }
+            self.world.lag = (1.0 - self.since_update / self.update_len.max(1e-6)).clamp(0.0, 1.0);
             if self.world.present.count_ones() >= 2 {
                 self.winner_armed = true;
             }
@@ -686,7 +725,7 @@ impl Game {
         }
         // Follow camera: keep the followed unit in the middle of the view.
         if self.world.follow != crate::sim::NONE {
-            match self.followed().map(|u| u.pos) {
+            match self.followed().map(|u| u.look(self.world.lag).pos) {
                 Some(p) => {
                     self.cam.look_at(p);
                     self.mouse_world = self.cam.screen_to_world(self.mouse_px);
@@ -839,5 +878,68 @@ mod tests {
         let c = g.cam.center;
         drag(&mut g, c, c + 5.0);
         assert!(g.followed().is_none(), "moving the map stops following");
+    }
+
+    #[test]
+    fn a_click_puts_up_a_fort_and_undo_takes_it_down() {
+        let mut g = game(Tool::Fort, PlaceMode::Box);
+        g.fort = Fort::Advanced;
+        g.team = 3;
+        let at = Vec2::splat(500.0);
+        drag(&mut g, at, at + Vec2::splat(6.0));
+        assert!(g.tool == Tool::None);
+        let flag = *g.world.flags().next().unwrap();
+        assert!(flag.team == 3 && flag.pos.distance(at) < 2.0);
+        assert_eq!(g.world.flags().count(), 1);
+        g.undo();
+        assert!(g.world.units.is_empty() && g.world.walls.tile.iter().all(|t| *t == 0));
+    }
+
+    #[test]
+    fn frames_between_updates_blend() {
+        for (fps, updates_per_frame) in [(120.0, 0.5), (60.0, 1.0)] {
+            for speed in [0.25, 1.0, 4.0] {
+                let mut g = Game::new(Vec2::new(1600.0, 1000.0));
+                g.world.spawn(Kind::Infantry, 0, Vec2::new(200.0, 500.0), Vec2::X);
+                g.world.spawn(Kind::Barracks, 1, Vec2::new(900.0, 500.0), Vec2::X);
+                g.speed = speed;
+                g.start_or_toggle();
+                for _ in 0..240 {
+                    g.update(1.0 / fps);
+                }
+                // Marching steadily now: every frame moves it on by the same.
+                let (t0, mut x) = (g.world.tick, g.world.units[0].look(g.world.lag).pos.x);
+                let step = Kind::Infantry.stats().speed * speed / fps;
+                for _ in 0..60 {
+                    g.update(1.0 / fps);
+                    let now = g.world.units[0].look(g.world.lag).pos.x;
+                    assert!((now - x - step).abs() < step * 0.05, "{fps} fps at {speed}x: {} not {step}", now - x);
+                    x = now;
+                }
+                let updates = (g.world.tick - t0) as f32 / speed.max(1.0);
+                assert_eq!(updates, 60.0 * updates_per_frame);
+            }
+        }
+    }
+
+    #[test]
+    fn rests_only_when_nothing_is_going_on() {
+        let mut g = game(Tool::None, PlaceMode::Box);
+        g.fit_frames = 0;
+        g.toast = None;
+        assert!(g.at_rest());
+        g.pan_keys.up = true;
+        assert!(!g.at_rest());
+        g.pan_keys.up = false;
+        g.toast("Saved");
+        assert!(!g.at_rest());
+        g.update(10.0);
+        assert!(g.at_rest());
+        g.world.spawn(Kind::Infantry, 0, Vec2::new(200.0, 500.0), Vec2::X);
+        g.world.spawn(Kind::Infantry, 1, Vec2::new(800.0, 500.0), Vec2::X);
+        g.start_or_toggle();
+        assert!(!g.at_rest());
+        g.start_or_toggle();
+        assert!(g.at_rest());
     }
 }

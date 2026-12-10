@@ -721,6 +721,11 @@ impl Audio {
     /// `time_scale` is the battle speed (0.25 .. 4): sounds play faster and
     /// higher when sped up, slower and deeper in slow motion, and more of them
     /// get through. Scaled less than the true speed so 4x doesn't turn shrill.
+    /// The sounds of battle have died down.
+    pub fn is_quiet(&self) -> bool {
+        self.shots_per_sec < 0.05
+    }
+
     pub fn update(&mut self, events: &[SoundEvent], cam: &Camera, volume: f32, dt: f32, time_scale: f32) {
         let time_scale = time_scale.clamp(0.1, 8.0);
         self.speed_rate = time_scale.powf(0.6);

@@ -2,7 +2,7 @@
 //! bloom, and tonemapped composite onto the output target.
 
 use crate::camera::Camera;
-use crate::sim::fx::{Decal, PKind};
+use crate::sim::fx::{Decal, PKind, Tracer};
 use crate::sim::world::{F_AIR, F_HEALING};
 use crate::sim::{World, CELL, MAP_SIZE, NAV_W, TEAM_COLORS};
 use bytemuck::{Pod, Zeroable};
@@ -16,6 +16,18 @@ const DECAL_RES: u32 = 4096;
 const MARK_KIND: u32 = 200;
 /// Instance flag (in the high byte of kind_flags): placement preview ghost.
 const GHOST_FLAG: u8 = 128;
+
+/// Troops the shader animates over time: a running speedster's arcs, the
+/// Reaper's cape, a cracked Shardplate, a bomber's light, healing and repairs.
+fn moves_by_itself(kind_flags: u32, hp: f32) -> bool {
+    use crate::sim::Kind;
+    (kind_flags >> 8) as u8 & F_HEALING != 0
+        || match Kind::from_u8(kind_flags as u8) {
+            Some(Kind::Flash | Kind::Reaper | Kind::Bomber) => true,
+            Some(Kind::Shardbearer) => hp < 0.6,
+            _ => false,
+        }
+}
 
 /// Barracks: bit 16 = filled; bits 17..24 = the troop kind it turns out.
 fn barracks_bits(u: &crate::sim::world::Unit) -> u32 {
@@ -150,6 +162,8 @@ pub struct Renderer {
     wall_version: u64,
     wall_hp_version: u64,
     wall_hp_time: f32,
+    /// The last frame had something in it that moves even while paused.
+    pub animated: bool,
     wall_staging: Vec<u8>,
     unit_buf: GrowBuffer,
     fx_buf: GrowBuffer,
@@ -459,6 +473,7 @@ impl Renderer {
             wall_version: 0,
             wall_hp_version: 0,
             wall_hp_time: 0.0,
+            animated: false,
             wall_staging: vec![0; NAV_W * NAV_W * 4],
             unit_buf: GrowBuffer::new(device, "units", vb, 1 << 20),
             fx_buf: GrowBuffer::new(device, "fx", vb, 1 << 20),
@@ -712,6 +727,8 @@ impl Renderer {
         // ---- unit instances
         let view_min = cam.screen_to_world(glam::Vec2::ZERO) - glam::Vec2::splat(9.0);
         let view_max = cam.screen_to_world(glam::Vec2::new(size.0 as f32, size.1 as f32)) + glam::Vec2::splat(9.0);
+        // Battle updates can be fewer than frames: draw in between them.
+        let (lag, ago) = (world.lag, world.lag_time());
         self.units_scratch.clear();
         self.units_scratch.par_extend(world.units.par_iter().filter_map(|u| {
             if u.pos.x < view_min.x || u.pos.y < view_min.y || u.pos.x > view_max.x || u.pos.y > view_max.y {
@@ -721,17 +738,21 @@ impl Renderer {
                 return None;
             }
             let s = u.kind.stats();
+            let l = u.look(lag);
             Some(UnitInstance {
-                pos: u.pos.to_array(),
-                dir: u.dir.to_array(),
+                pos: l.pos.to_array(),
+                dir: l.dir.to_array(),
                 radius: s.radius,
                 hp: (u.hp / s.hp).clamp(0.0, 1.0),
                 team: u.team as u32,
                 kind_flags: u.kind as u32 | (((u.flags & (F_HEALING | F_AIR)) as u32) << 8) | barracks_bits(u),
-                flash: u.flash,
-                hit: u.hit,
+                flash: l.flash,
+                hit: l.hit,
             })
         }));
+        // Anything in view that moves by itself, even with the battle paused?
+        self.animated = world.flags().any(|u| u.pos.cmpge(view_min).all() && u.pos.cmple(view_max).all())
+            || self.units_scratch.iter().any(|u| u.radius * cam.zoom > 1.0 && moves_by_itself(u.kind_flags, u.hp));
         // Flags fly above the crowd around them.
         self.units_scratch.extend(world.flags().map(|u| UnitInstance {
             pos: u.pos.to_array(),
@@ -751,7 +772,7 @@ impl Renderer {
             }
             let scout = u.kind == crate::sim::Kind::Scout;
             Some(UnitInstance {
-                pos: u.pos.to_array(),
+                pos: u.look(lag).pos.to_array(),
                 dir: [0.0, -1.0],
                 radius: if scout { 0.8 } else { 0.42 },
                 hp: if scout { 7.0 } else { 0.0 },
@@ -799,13 +820,14 @@ impl Renderer {
         // ---- fx instances: alpha-blended first, then additive
         self.fx_scratch.clear();
         for p in world.fx.particles.iter().filter(|p| !p.kind.additive()) {
-            self.fx_scratch.push(particle_instance(p));
+            self.fx_scratch.push(particle_instance(&p.back(ago)));
         }
         let n_alpha = self.fx_scratch.len() as u32;
         for p in world.fx.particles.iter().filter(|p| p.kind.additive()) {
-            self.fx_scratch.push(particle_instance(p));
+            self.fx_scratch.push(particle_instance(&p.back(ago)));
         }
         for tr in &world.tracers {
+            let tr = &Tracer { t: (tr.t - ago).max(0.0), ..*tr };
             if tr.style == 3 {
                 push_lightning(&mut self.fx_scratch, tr);
                 continue;

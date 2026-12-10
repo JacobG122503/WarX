@@ -15,6 +15,8 @@ use std::time::{Duration, Instant};
 
 /// Frame-rate cap (vsync also applies, so slower displays run at their own rate).
 const MAX_FPS: f64 = 120.0;
+/// How long to keep drawing after any input, so whatever it set off plays out.
+const STAY_AWAKE: Duration = Duration::from_millis(400);
 use winit::application::ApplicationHandler;
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
@@ -41,13 +43,67 @@ struct App {
     mods: winit::keyboard::ModifiersState,
     /// When the next frame is due (frame-rate cap).
     next_frame: Instant,
+    /// Keep drawing until then: input just came in.
+    awake_until: Instant,
+    /// When the UI next wants a frame, if it does.
+    ui_due: Option<Instant>,
+    /// The window is covered or minimized.
+    hidden: bool,
+    /// How the last frame came about.
+    pace: Pace,
+}
+
+/// What there is to do until something changes.
+#[derive(Clone, Copy, PartialEq)]
+enum Pace {
+    /// Draw at the full frame rate.
+    Full,
+    /// Only small ambient animations on screen: draw at half that.
+    Calm,
+    /// Nothing to draw, but a battle or its sounds go on.
+    Unseen,
+    /// Nothing at all.
+    Rest,
 }
 
 impl App {
+    fn pace(&self, now: Instant) -> Pace {
+        let (Some(game), Some(gfx)) = (&self.game, &self.gfx) else { return Pace::Full };
+        let resting = game.at_rest();
+        if self.hidden {
+            // Skips drawing only.
+        } else if !resting || now < self.awake_until || self.ui_due.is_some_and(|t| now >= t) {
+            return Pace::Full;
+        } else if gfx.renderer.animated || game.followed().is_some() {
+            return Pace::Calm;
+        }
+        let quiet = self.audio.as_ref().is_none_or(|a| a.is_quiet());
+        if resting && quiet { Pace::Rest } else { Pace::Unseen }
+    }
+
+    /// Move the game and its sounds along to now.
+    fn advance(&mut self, pace: Pace) {
+        let Some(game) = &mut self.game else { return };
+        let now = Instant::now();
+        // Time spent resting doesn't count.
+        let dt = if self.pace == Pace::Rest { 1.0 / MAX_FPS as f32 } else { (now - self.last_frame).as_secs_f32() };
+        self.last_frame = now;
+        if (self.pace, pace) == (Pace::Full, Pace::Full) {
+            game.note_frame(dt);
+        }
+        self.pace = pace;
+        game.update(dt);
+        if let Some(a) = &mut self.audio {
+            let time_scale = if game.phase == Phase::Running { game.speed } else { 1.0 };
+            a.update(&game.world.sounds, &game.cam, game.effective_volume(), dt, time_scale);
+        }
+        game.world.sounds.clear();
+    }
+
     fn new() -> Self {
         let egui_ctx = egui::Context::default();
         ui::setup_style(&egui_ctx);
-        Self { window: None, gfx: None, egui_ctx, egui_state: None, game: None, audio: None, last_frame: Instant::now(), mods: Default::default(), next_frame: Instant::now() }
+        Self { window: None, gfx: None, egui_ctx, egui_state: None, game: None, audio: None, last_frame: Instant::now(), mods: Default::default(), next_frame: Instant::now(), awake_until: Instant::now() + Duration::from_secs(1), ui_due: None, hidden: false, pace: Pace::Full }
     }
 
     fn init(&mut self, el: &ActiveEventLoop) {
@@ -125,27 +181,21 @@ impl App {
     }
 
     fn frame(&mut self) {
+        let now = Instant::now();
+        self.advance(match self.pace(now) {
+            Pace::Calm => Pace::Calm,
+            _ => Pace::Full,
+        });
         let (Some(window), Some(gfx), Some(game), Some(egui_state)) =
             (&self.window, &mut self.gfx, &mut self.game, &mut self.egui_state)
         else {
             return;
         };
-        let now = Instant::now();
-        let dt = (now - self.last_frame).as_secs_f32();
-        self.last_frame = now;
-
-        game.note_frame(dt);
-        game.update(dt);
-        if let Some(a) = &mut self.audio {
-            let time_scale = if game.phase == Phase::Running { game.speed } else { 1.0 };
-            a.update(&game.world.sounds, &game.cam, game.effective_volume(), dt, time_scale);
-        }
-        game.world.sounds.clear();
-
         let raw = egui_state.take_egui_input(window);
         let out = self.egui_ctx.run(raw, |ctx| ui::draw(ctx, game));
         game.pointer_over_ui = self.egui_ctx.is_pointer_over_area();
         egui_state.handle_platform_output(window, out.platform_output);
+        self.ui_due = out.viewport_output.get(&egui::ViewportId::ROOT).and_then(|v| now.checked_add(v.repaint_delay));
         let ppp = out.pixels_per_point;
         let jobs = self.egui_ctx.tessellate(out.shapes, ppp);
 
@@ -153,9 +203,11 @@ impl App {
             Ok(f) => f,
             Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
                 gfx.surface.configure(&gfx.device, &gfx.config);
+                self.awake_until = now + STAY_AWAKE;
                 return;
             }
             Err(e) => {
+                self.awake_until = now + STAY_AWAKE;
                 eprintln!("surface error: {e:?}");
                 return;
             }
@@ -271,6 +323,7 @@ impl App {
             KeyCode::KeyG => game.select(Tool::Defense(Tile::HalfWall)),
             KeyCode::KeyB => game.select(Tool::Troop(Kind::Barracks)),
             KeyCode::KeyL => game.select(Tool::Troop(Kind::Flag)),
+            KeyCode::KeyO => game.select(Tool::Fort),
             KeyCode::KeyN => game.select(Tool::Troop(Kind::Scout)),
             KeyCode::KeyK => game.select(Tool::Troop(Kind::Bomber)),
             KeyCode::KeyX => game.select(Tool::Erase),
@@ -308,7 +361,11 @@ impl ApplicationHandler for App {
             (Some(s), Some(w)) => s.on_window_event(w, &event).consumed,
             _ => false,
         };
+        if event != WindowEvent::RedrawRequested {
+            self.awake_until = Instant::now() + STAY_AWAKE;
+        }
         match event {
+            WindowEvent::Occluded(hidden) => self.hidden = hidden,
             WindowEvent::CloseRequested => el.exit(),
             WindowEvent::Resized(size) => self.resize(size.width, size.height),
             WindowEvent::RedrawRequested => self.frame(),
@@ -398,11 +455,29 @@ impl ApplicationHandler for App {
         let slack = Duration::from_micros(1500);
         let now = Instant::now();
         if now + slack >= self.next_frame {
+            let pace = self.pace(now);
+            let wait = if pace == Pace::Full { interval } else { interval * 2 };
             // Advance the clock; if we fell far behind, restart it from now.
-            self.next_frame = (self.next_frame + interval).max(now);
-            el.set_control_flow(ControlFlow::Poll);
-            if let Some(w) = &self.window {
-                w.request_redraw();
+            self.next_frame = (self.next_frame + wait).max(now);
+            match pace {
+                Pace::Full | Pace::Calm => {
+                    el.set_control_flow(ControlFlow::Poll);
+                    if let Some(w) = &self.window {
+                        w.request_redraw();
+                    }
+                }
+                Pace::Unseen => {
+                    self.advance(pace);
+                    el.set_control_flow(ControlFlow::WaitUntil(self.next_frame - slack));
+                }
+                Pace::Rest => {
+                    // Until there's input, or the UI has something to show.
+                    self.pace = pace;
+                    el.set_control_flow(match self.ui_due {
+                        Some(t) if !self.hidden => ControlFlow::WaitUntil(t),
+                        _ => ControlFlow::Wait,
+                    });
+                }
             }
         } else {
             // Sleep until the next frame is due instead of spinning.
@@ -499,6 +574,8 @@ fn screenshot(args: &[String]) {
         "formation" => scenarios::formation_test(&mut game.world),
         "scouts" => scenarios::scout_test(&mut game.world),
         "flag" => scenarios::flag_test(&mut game.world),
+        "fort" => scenarios::fort_test(&mut game.world, crate::sim::forts::Fort::Simple),
+        "fort2" => scenarios::fort_test(&mut game.world, crate::sim::forts::Fort::Advanced),
         "siege" => scenarios::siege_test(&mut game.world),
         "guards" => scenarios::guards_test(&mut game.world),
         "bombers" => scenarios::bombers_test(&mut game.world),
@@ -533,6 +610,11 @@ fn screenshot(args: &[String]) {
     }
     game.world.recount();
     match arg_value(args, "--tool").as_deref() {
+        Some("fort") => game.tool = Tool::Fort,
+        Some("fort2") => {
+            game.tool = Tool::Fort;
+            game.fort = crate::sim::forts::Fort::Advanced;
+        }
         Some("halfwall") => game.tool = Tool::Defense(Tile::HalfWall),
         Some(k) => game.tool = k.parse().ok().and_then(Kind::from_u8).map_or(Tool::None, Tool::Troop),
         None => {}

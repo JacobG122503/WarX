@@ -1,6 +1,7 @@
 //! Battle simulation: data-oriented, multithreaded, deterministic-ish.
 
 pub mod flow;
+pub mod forts;
 pub mod fx;
 pub mod grid;
 pub mod kinds;

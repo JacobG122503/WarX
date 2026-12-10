@@ -1,6 +1,7 @@
 //! egui overlay: tool palette (left), battle controls (top), armies (right),
 //! placement previews.
 
+use crate::sim::forts::{Fort, Gate};
 use crate::game::{fmt_num, Game, Phase, PlaceMode, Tool};
 use crate::scenarios;
 use crate::sim::{Kind, Tile, MAX_TEAMS, TEAM_COLORS, TEAM_NAMES};
@@ -261,6 +262,19 @@ fn paint_convert_icon(p: &egui::Painter, rect: Rect, team: Color32) {
     p.line_segment([Pos2::new(c.x - w, y2), Pos2::new(c.x - w + 4.0, y2 + 4.0)], s2);
 }
 
+/// A little keep with battlements and a flag on top.
+fn paint_fort_icon(p: &egui::Painter, r: Rect, team: Color32) {
+    let c = r.center() + Vec2::new(0.0, 3.0);
+    let stone = Color32::from_rgb(150, 152, 158);
+    p.rect_filled(Rect::from_center_size(c + Vec2::new(0.0, 2.0), Vec2::new(20.0, 11.0)), 0.0, stone);
+    for x in [-8.0, 0.0, 8.0] {
+        p.rect_filled(Rect::from_center_size(c + Vec2::new(x, -5.0), Vec2::new(4.0, 4.0)), 0.0, stone);
+    }
+    p.rect_filled(Rect::from_center_size(c + Vec2::new(0.0, 4.5), Vec2::new(5.0, 6.0)), 0.0, Color32::from_rgb(28, 30, 36));
+    p.line_segment([c + Vec2::new(0.0, -6.0), c + Vec2::new(0.0, -15.0)], Stroke::new(1.2_f32, TEXT));
+    p.rect_filled(Rect::from_min_size(c + Vec2::new(0.6, -15.0), Vec2::new(7.0, 4.5)), 0.0, team);
+}
+
 fn paint_tile_icon(p: &egui::Painter, rect: Rect, t: Option<Tile>) {
     match t {
         Some(Tile::Wall) => {
@@ -347,7 +361,6 @@ fn tool_card(
     resp
 }
 
-/// "Label  [slider] value" that always fits the panel width.
 /// Boxes that show up when they're empty, too.
 fn visible_checkboxes(ui: &mut egui::Ui) {
     let w = &mut ui.style_mut().visuals.widgets;
@@ -358,6 +371,7 @@ fn visible_checkboxes(ui: &mut egui::Ui) {
     }
 }
 
+/// "Label  [slider] value" that always fits the panel width.
 /// The slider covers the usual values; the number beside it takes any.
 fn slider_row(ui: &mut egui::Ui, label: &str, slider: egui::Slider<'_>) {
     ui.horizontal(|ui| {
@@ -723,6 +737,13 @@ fn left_panel(ctx: &egui::Context, game: &mut Game) {
                     game.select(Tool::Troop(*kind));
                 }
                 ui.add_space(1.0);
+                if *kind == Kind::Flag {
+                    let sel = game.tool == Tool::Fort;
+                    if tool_card(ui, sel, "Fort", "O", "Walls, wire, guns and a flag", |p, r| paint_fort_icon(p, r, team_c)).clicked() {
+                        game.select(Tool::Fort);
+                    }
+                    ui.add_space(1.0);
+                }
             }
 
             section(ui, "DEFENSES & TOOLS");
@@ -771,6 +792,7 @@ fn left_panel(ctx: &egui::Context, game: &mut Game) {
                 ("K", "suicide bomber"),
                 ("B", "barracks"),
                 ("L", "flag"),
+                ("O", "fort"),
                 ("X", "eraser"),
                 ("Click a troop", "follow it"),
                 ("T", "convert team"),
@@ -826,7 +848,7 @@ fn troop_subtitle(kind: Kind) -> String {
 /// Placement options for the selected tool, in a small window at the top left
 /// of the map, under the title bar. It goes away with the tool once something is placed.
 fn tool_options(ctx: &egui::Context, game: &mut Game) {
-    if !matches!(game.tool, Tool::Troop(k) if k != Kind::Flag) && !matches!(game.tool, Tool::Defense(_)) {
+    if !matches!(game.tool, Tool::Troop(k) if k != Kind::Flag) && !matches!(game.tool, Tool::Defense(_) | Tool::Fort) {
         return;
     }
     let free = ctx.available_rect().shrink(10.0);
@@ -856,6 +878,12 @@ fn tool_options(ctx: &egui::Context, game: &mut Game) {
                     if let Tool::Defense(_) = game.tool {
                         segmented(ui, &mut game.wall_line, &[(true, "Line"), (false, "Paint")]);
                         slider_row(ui, "Thickness", egui::Slider::new(&mut game.wall_radius, 1.0..=8.0).suffix(" m"));
+                        return;
+                    }
+                    if game.tool == Tool::Fort {
+                        segmented(ui, &mut game.fort, &[(Fort::Simple, "Simple"), (Fort::Advanced, "Advanced")]);
+                        ui.label(RichText::new("Gate").size(11.5).color(TEXT));
+                        segmented(ui, &mut game.fort_gate, &[(Gate::Up, "Up"), (Gate::Right, "Right"), (Gate::Down, "Down"), (Gate::Left, "Left")]);
                         return;
                     }
                     let Tool::Troop(kind) = game.tool else { return };
@@ -1111,6 +1139,20 @@ fn overlays(ctx: &egui::Context, game: &mut Game) {
                 }
                 painter.circle_stroke(mp, r.max(3.0), Stroke::new(1.5_f32, Color32::from_rgb(220, 220, 225)));
             }
+            // Placed on the press: nothing to preview until it's released.
+            Tool::Fort if game.drag.is_some() => {}
+            Tool::Fort => {
+                let cell = Vec2::splat(crate::sim::CELL * zoom_pt);
+                for (p, t) in game.fort.outline(mw, game.fort_gate) {
+                    let r = Rect::from_min_size(to_pt(game.cam.world_to_screen(p)), cell);
+                    let col = match t {
+                        Tile::Wall => Color32::from_rgba_unmultiplied(225, 225, 230, 130),
+                        Tile::Wire => Color32::from_rgba_unmultiplied(225, 225, 230, 25),
+                        _ => Color32::from_rgba_unmultiplied(225, 225, 230, 75),
+                    };
+                    painter.rect_filled(r, 0.0, col);
+                }
+            }
             Tool::Erase | Tool::Convert => {
                 let red = if game.tool == Tool::Convert { team_color32(game.team as usize) } else { Color32::from_rgb(235, 90, 80) };
                 if let Some((a, _)) = game.erase_preview() {
@@ -1153,7 +1195,7 @@ fn overlays(ctx: &egui::Context, game: &mut Game) {
 
     // Follow camera: ring the followed troop.
     if let Some(u) = game.followed() {
-        let c = to_pt(game.cam.world_to_screen(u.pos));
+        let c = to_pt(game.cam.world_to_screen(u.look(game.world.lag).pos));
         let r = (u.kind.stats().radius * zoom_pt * 1.6).max(7.0);
         let pulse = 0.6 + 0.4 * (game.time * 4.0).sin().abs();
         map_painter.circle_stroke(c, r, Stroke::new(1.5_f32, Color32::WHITE.linear_multiply(pulse)));

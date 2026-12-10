@@ -28,6 +28,7 @@ The first build takes a minute or two. After that it's fast.
 | K | Suicide Bomber |
 | B | Barracks |
 | L | Flag |
+| O | Fort |
 | T | Convert Team: drag a box over troops to switch them to the selected team |
 | ⌘Z / Shift+⌘Z (Ctrl+Z / Ctrl+Y) | Undo / redo edits made before the battle |
 | Q / E | Box / Brush placement |
@@ -99,6 +100,7 @@ Presets are stored in `~/Library/Application Support/WarX/presets/`.
 ### Vehicles
 
 - **Tank**: heavily armored cannon. Shells explode on impact, hurting every enemy nearby and smashing defenses.
+  With no way around a wall, it shells and grinds its way through.
   Drives over barbed wire and grinds through sandbags and walls.
 
 ### Emplacements
@@ -117,7 +119,16 @@ Presets are stored in `~/Library/Application Support/WarX/presets/`.
   more of them there are, and formations keep their shape. Defenders go after enemies who come within
   45 m of the flag or 20 m of their own spot, or who attack the flag, then return. If it's captured they go to the next nearest, or fight like everyone else until their color
   has a flag again. Barracks recruits defend if the troop dropped in had Defend checked. A team is still
-  in the battle while it holds a flag.
+  in the battle while it holds a flag. Defenders stay behind their walls: they step up to one to shoot
+  over it and only leave when the enemy reaches the flag.
+- **Fort** (O): walls, wire and guns with a flag in the middle, for you to fill with troops. The gate can
+  face any of four ways. The blueprints are text files in `src/forts/`.
+  - **Simple** (50 m across): half walls to shoot over, two machine guns behind the gate, and a
+    breastwork that makes attackers cross the whole yard.
+  - **Advanced** (130 m across): machine guns in the corner bastions sweep the walls. The gatehouse door
+    is off to the side and the yard behind it is raked by guns firing through the main wall. The only way on is through a wired,
+    zigzagging ward, around to an inner gate on the far side, then back again to the keep's door.
+    Mortars stand in the closed-off east yard, which has room for barracks.
 
 ### Special
 

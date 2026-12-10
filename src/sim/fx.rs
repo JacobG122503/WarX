@@ -4,6 +4,8 @@ use glam::Vec2;
 
 pub const MAX_PARTICLES: usize = 120_000;
 pub const MAX_TRACERS: usize = 80_000;
+/// Decals pile up while the window is hidden and nothing is drawn.
+const MAX_NEW_DECALS: usize = 400_000;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(u32)]
@@ -77,6 +79,14 @@ pub struct Fx {
     pub clear_decals: bool,
 }
 
+impl Particle {
+    /// How it looked `ago` seconds ago (but not before it appeared).
+    pub fn back(&self, ago: f32) -> Particle {
+        let ago = ago.min(self.max_life - self.life).max(0.0);
+        Particle { pos: self.pos - self.vel * ago, life: self.life + ago, size: self.size - self.grow * ago, ..*self }
+    }
+}
+
 impl Fx {
     #[inline]
     pub fn spawn(&mut self, p: Particle) {
@@ -87,7 +97,7 @@ impl Fx {
 
     #[inline]
     pub fn decal(&mut self, d: Decal) {
-        if self.new_decals.len() < 20_000 {
+        if self.new_decals.len() < MAX_NEW_DECALS {
             self.new_decals.push(d);
         }
     }
