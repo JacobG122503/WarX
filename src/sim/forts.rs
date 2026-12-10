@@ -2,8 +2,8 @@
 //! per cell:
 //!
 //! `#` wall, `H` half wall, `s` sandbags, `w` barbed wire, `.` bare ground,
-//! `M` MG nest, `O` mortar nest, `F` the flag (the middle of the fort), `f` any
-//! other flags, and a space for ground that is left as it is.
+//! `M` MG nest, `O` mortar nest, `F` the flag (the middle of the fort), and a
+//! space for ground that is left as it is.
 
 use super::kinds::Kind;
 use super::walls::{Tile, Walls};
@@ -142,14 +142,12 @@ fn parse(text: &str) -> Plan {
             },
         ));
         match ch {
-            'F' | 'f' => units.push((c, Kind::Flag)),
+            'F' => units.push((c, Kind::Flag)),
             'M' => units.push((c, Kind::MgNest)),
             'O' => units.push((c, Kind::MortarNest)),
             _ => {}
         }
     });
-    // The main flag first.
-    units.sort_by_key(|(c, _)| *c != IVec2::ZERO);
 
     let w = hi.x - lo.x + 1;
     let at = |c: IVec2| ((c.y - lo.y) * w + c.x - lo.x) as usize;
@@ -225,7 +223,7 @@ mod tests {
                     let plan = fort.plan();
                     assert_eq!(w.units.len(), plan.units.len());
                     assert!(w.units.iter().all(|u| u.team == 2));
-                    assert_eq!(w.flags().count(), if fort == Fort::Citadel { 7 } else { 1 });
+                    assert_eq!(w.flags().count(), 1);
                     let solid = plan.cells.iter().filter(|(_, t)| *t != Tile::Empty).count();
                     assert_eq!(w.walls.tile.iter().filter(|t| **t != 0).count(), solid);
                     let drawn: f32 = fort.outline(at, gate).map(|(a, b, _)| (b - a).element_product()).sum();
@@ -239,12 +237,12 @@ mod tests {
     }
 
     #[test]
-    fn a_garrison_stays_where_it_is_placed_and_falls_back_when_a_flag_is_lost() {
+    fn a_garrison_stays_where_it_is_placed_however_far_from_the_flag() {
         let mut w = World::new();
         let m = Vec2::splat(513.0);
         w.place_fort(Fort::Citadel, Gate::Down, 0, m);
         w.place_defend = true;
-        // By the main gate, far from any flag.
+        // By the main gate.
         let post = m + Vec2::new(-60.0, 290.0);
         for k in 0..5 {
             assert!(w.place(Kind::Swordsman, 0, post + Vec2::new(k as f32 * 2.0, 0.0), Vec2::Y));
@@ -255,12 +253,6 @@ mod tests {
         run(&mut w, 10);
         let men = |w: &World| -> Vec<Vec2> { w.units.iter().filter(|u| u.kind == Kind::Swordsman).map(|u| u.pos).collect() };
         assert!(men(&w).iter().all(|p| p.distance(post) < 10.0), "at their posts");
-        // The flag of their ward goes: they make for another.
-        let ward = w.units.iter().position(|u| u.kind == Kind::Flag && u.pos.distance(m + Vec2::new(-260.0, 260.0)) < 3.0).unwrap();
-        w.units[ward].hp = 0.0;
-        w.remove_units(|u| u.hp <= 0.0);
-        run(&mut w, 60);
-        assert!(men(&w).iter().all(|p| p.distance(post) > 100.0), "fell back");
     }
 
     #[test]

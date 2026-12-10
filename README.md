@@ -135,8 +135,7 @@ Presets are stored in `~/Library/Application Support/WarX/presets/`.
     Mortars stand in the closed-off east yard, which has room for barracks.
   - **Citadel** (690 m across): three rings of walls around a central castle and its keep, with 127 machine
     guns, 24 mortars and over 60 towers. Every gate is on a different side from the last, so the only way in is a
-    1.5 km walk through all of it, past cross-walls and wire. Six more flags stand in the wards: when one
-    falls, its defenders drop back to the next.
+    1.5 km walk through all of it, past cross-walls and wire.
 
 ### Special
 
