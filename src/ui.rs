@@ -747,7 +747,7 @@ fn troop_subtitle(kind: Kind) -> String {
     }
 }
 
-/// Placement options for the selected tool, in a small window at the top right
+/// Placement options for the selected tool, in a small window at the top left
 /// of the map, under the title bar. It goes away with the tool once something is placed.
 fn tool_options(ctx: &egui::Context, game: &mut Game) {
     let title = match game.tool {
@@ -758,8 +758,7 @@ fn tool_options(ctx: &egui::Context, game: &mut Game) {
     let free = ctx.available_rect().shrink(10.0);
     egui::Area::new(egui::Id::new("tool_options"))
         .order(egui::Order::Foreground)
-        .pivot(Align2::RIGHT_TOP)
-        .fixed_pos(free.right_top())
+        .fixed_pos(free.left_top())
         .constrain_to(free)
         .fade_in(false)
         .show(ctx, |ui| {
