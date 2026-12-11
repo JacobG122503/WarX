@@ -1,4 +1,4 @@
-//! Battle audio: procedurally synthesized weapon sounds, a small real-time
+//! Battle audio: weapon sounds, all synthesized but the blades, a small real-time
 //! mixer on the cpal audio thread, and a bed of distant gunfire whose density
 //! follows how much fighting is on screen.
 //!
@@ -19,6 +19,24 @@ const KINDS: usize = 16;
 /// Bank slots after the per-kind sounds: muffled far-away rifle shots.
 const DISTANT_BASE: usize = KINDS * VARIANTS;
 const DISTANT_VARIANTS: usize = 4;
+/// And after those, the sword hits past the first `VARIANTS`.
+const MORE_SWORDS: usize = DISTANT_BASE + DISTANT_VARIANTS;
+
+/// Blades clashing, recorded by StarNinjas (CC0): 16-bit mono WAVs.
+const SWORDS: [&[u8]; 8] = [
+    include_bytes!("../assets/sounds/sword_1.wav"),
+    include_bytes!("../assets/sounds/sword_2.wav"),
+    include_bytes!("../assets/sounds/sword_3.wav"),
+    include_bytes!("../assets/sounds/sword_4.wav"),
+    include_bytes!("../assets/sounds/sword_5.wav"),
+    include_bytes!("../assets/sounds/sword_6.wav"),
+    include_bytes!("../assets/sounds/sword_7.wav"),
+    include_bytes!("../assets/sounds/sword_8.wav"),
+];
+const SWORD_SR: f32 = 48_000.0;
+const WAV_HEADER: usize = 44;
+/// They were made with knives.
+const SWORD_PITCH: f32 = 0.8;
 const MAX_VOICES: usize = 48;
 /// Most voices the big sounds (booms, cannons, rockets...) may hold at once,
 /// so their long tails can never crowd out gunfire.
@@ -369,53 +387,26 @@ fn muffle(src: &[f32], sr: f32, cutoff: f32, extra: f32) -> Vec<f32> {
     finish(out, sr)
 }
 
-/// Sword: a fast whoosh, then a heavy, dull impact (blade on armor/shield)
-/// with a short damped metallic edge rather than a ringing bell tone.
-/// `size` 1 = a sword; bigger = a heavier blade: deeper, slower swing, longer ring.
-fn synth_sword(sr: f32, seed: u32, size: f32) -> Vec<f32> {
-    let n = (0.42 * size * sr) as usize;
-    let mut rng = Rng(seed.wrapping_mul(2246822519).max(1));
-    let pitch = (1.0 + rng.next() * 0.12) / size;
-    let swing = (0.11 + rng.next().abs() * 0.03) * size.sqrt();
-    let mut out = vec![0.0f32; n];
-    // State-variable band-pass for the whoosh.
-    let (mut lo, mut bp) = (0.0f32, 0.0f32);
-    let a_hit = lp_coef(2600.0 * pitch, sr);
-    let mut hit_lp = 0.0f32;
-    let partials = [(780.0, 0.5, 0.05), (1190.0, 0.35, 0.04), (1730.0, 0.25, 0.03), (2460.0, 0.15, 0.022)];
-    let mut thump_phase = 0.0f32;
-    for (i, o) in out.iter_mut().enumerate() {
-        let t = i as f32 / sr;
-        let nz = rng.next();
-        // Whoosh: noise swept upward through a band-pass, swelling then cut.
-        let mut s = 0.0;
-        if t < swing + 0.01 {
-            let x = (t / swing).min(1.0);
-            let fc = (350.0 + 2200.0 * x * x) * pitch;
-            let f = 2.0 * (PI * fc / sr).sin();
-            let q = 0.6;
-            let hp = nz - lo - q * bp;
-            bp += f * hp;
-            lo += f * bp;
-            // max(0): sin(PI) rounds to a tiny negative, and a negative
-            // base to a fractional power is NaN.
-            let env = (x * PI).sin().max(0.0).powf(1.5);
-            s += bp * env * 0.9;
-        }
-        // Impact.
-        let ti = t - swing;
-        if ti >= 0.0 {
-            hit_lp += a_hit * (nz - hit_lp);
-            let mut hit = hit_lp * 2.2 * (-ti / 0.012).exp();
-            let fth = 150.0 * pitch * (1.0 + 0.8 * (-ti / 0.008).exp());
-            thump_phase += fth / sr;
-            hit += (thump_phase * TAU).sin() * 0.9 * (-ti / 0.045).exp();
-            for (f, a, d) in partials {
-                hit += (ti * f * pitch * TAU).sin() * a * 0.5 * (-ti / d).exp();
-            }
-            s += hit * (ti / 0.0006).min(1.0);
-        }
-        *o = s;
+/// One of the sword recordings, played at `pitch` (below 1: a bigger blade).
+fn sword(sr: f32, k: usize, pitch: f32) -> Vec<f32> {
+    let wav = &SWORDS[k % SWORDS.len()][WAV_HEADER..];
+    let src: Vec<f32> = wav.chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]]) as f32 / 32768.0).collect();
+    let step = SWORD_SR * pitch / sr;
+    let n = ((src.len() - 1) as f32 / step) as usize;
+    (0..n)
+        .map(|i| {
+            let x = i as f32 * step;
+            let (j, f) = (x as usize, x.fract());
+            src[j] + (src[(j + 1).min(src.len() - 1)] - src[j]) * f
+        })
+        .collect()
+}
+
+/// A huge blade: the clash of a big piece of steel with some weight behind it.
+fn cleave(sr: f32, seed: u32, k: usize) -> Vec<f32> {
+    let mut out = sword(sr, k, 0.55);
+    for (o, x) in out.iter_mut().zip(synth_punch(sr, seed, 2.0)) {
+        *o += x * 0.5;
     }
     finish(out, sr)
 }
@@ -648,7 +639,7 @@ fn synth_rocket(sr: f32, seed: u32) -> Vec<f32> {
 
 /// Sample-bank index for a sound kind and variant.
 fn bank_index(kind: SoundKind, variant: usize) -> usize {
-    kind as usize * VARIANTS + variant
+    if variant < VARIANTS { kind as usize * VARIANTS + variant } else { MORE_SWORDS + variant - VARIANTS }
 }
 
 fn base_gain(kind: SoundKind) -> f32 {
@@ -657,14 +648,14 @@ fn base_gain(kind: SoundKind) -> f32 {
         SoundKind::Sniper => 0.85,
         SoundKind::Lmg => 0.24,
         SoundKind::Pistol => 0.16,
-        SoundKind::Clash => 0.30,
+        SoundKind::Clash => 0.20,
         SoundKind::Cannon => 1.0,
         SoundKind::Explosion => 0.9,
         SoundKind::Rocket => 0.7,
         SoundKind::Mortar => 0.75,
         SoundKind::Punch => 0.34,
         SoundKind::Zap => 0.8,
-        SoundKind::Cleave => 0.5,
+        SoundKind::Cleave => 0.30,
         SoundKind::Slam => 0.75,
         SoundKind::Thunder => 1.0,
         SoundKind::Splat => 0.36,
@@ -746,14 +737,14 @@ fn build_bank(sr: f32) -> Vec<Vec<f32>> {
                 1 => synth_gun(sr, seed, &sniper),
                 2 => synth_gun(sr, seed, &lmg),
                 3 => synth_gun(sr, seed, &pistol),
-                4 => synth_sword(sr, seed, 1.0),
+                4 => sword(sr, v as usize, SWORD_PITCH),
                 5 => synth_gun(sr, seed, &cannon),
                 6 => synth_explosion(sr, seed),
                 7 => synth_rocket(sr, seed),
                 8 => synth_gun(sr, seed, &mortar),
                 9 => synth_punch(sr, seed, 1.0),
                 10 => synth_zap(sr, seed),
-                11 => synth_sword(sr, seed, 1.7),
+                11 => cleave(sr, seed, v as usize + 3),
                 12 => synth_punch(sr, seed, 2.6),
                 13 => synth_thunder(sr, seed),
                 14 => synth_splat(sr, seed),
@@ -765,6 +756,7 @@ fn build_bank(sr: f32) -> Vec<Vec<f32>> {
         let src = synth_gun(sr, 900 + v * 13, &rifle);
         bank.push(muffle(&src, sr, 600.0 + v as f32 * 120.0, 0.6));
     }
+    bank.extend((VARIANTS..SWORDS.len()).map(|k| sword(sr, k, SWORD_PITCH)));
     bank
 }
 
@@ -910,7 +902,7 @@ impl Audio {
         // Big booms (and deaths) carry: they're attenuated less when zoomed out.
         let za = if own_rate(e.kind).is_some() { zoom_att.sqrt() } else { zoom_att };
         let gain = base_gain(e.kind) * za * edge * dist_att;
-        let variant = self.rng.usize(..VARIANTS);
+        let variant = self.rng.usize(..if e.kind == SoundKind::Clash { SWORDS.len() } else { VARIANTS });
         let rate = (0.93 + self.rng.f32() * 0.14) * self.speed_rate;
         let _ = self.tx.send(Msg::Play { sample: bank_index(e.kind, variant), gain, pan, rate });
     }
@@ -952,8 +944,10 @@ pub fn export_bank(dir: &std::path::Path) -> std::io::Result<()> {
     for (i, s) in bank.iter().enumerate() {
         let name = if i < DISTANT_BASE {
             format!("{}_{}.wav", names[i / VARIANTS], i % VARIANTS)
-        } else {
+        } else if i < MORE_SWORDS {
             format!("distant_{}.wav", i - DISTANT_BASE)
+        } else {
+            format!("sword_{}.wav", i - MORE_SWORDS + VARIANTS)
         };
         let mut buf = Vec::with_capacity(44 + s.len() * 2);
         let data_len = (s.len() * 2) as u32;
@@ -989,6 +983,24 @@ mod tests {
                 let bad = s.iter().position(|x| !x.is_finite());
                 assert!(bad.is_none(), "sr {sr}: sample {i} has a non-finite value at {:?}", bad);
             }
+        }
+    }
+
+    #[test]
+    fn sword_recordings_are_what_the_code_takes_them_for() {
+        for w in SWORDS {
+            let u16_at = |i: usize| u16::from_le_bytes([w[i], w[i + 1]]);
+            assert_eq!((u16_at(20), u16_at(22), u16_at(34)), (1, 1, 16), "16-bit mono PCM");
+            assert_eq!(u32::from_le_bytes([w[24], w[25], w[26], w[27]]) as f32, SWORD_SR);
+            assert_eq!(&w[WAV_HEADER - 8..WAV_HEADER - 4], b"data");
+        }
+        let bank = build_bank(44_100.0);
+        assert_eq!(bank.len(), bank_index(SoundKind::Clash, SWORDS.len() - 1) + 1);
+        for v in 0..SWORDS.len() {
+            let s = &bank[bank_index(SoundKind::Clash, v)];
+            // Hits right away.
+            let peak = |s: &[f32]| s.iter().fold(0.0f32, |m, x| m.max(x.abs()));
+            assert!(peak(&s[..1500]) > 0.6 && s.len() > 25_000);
         }
     }
 

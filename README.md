@@ -202,7 +202,7 @@ Troops that are fully walled off wait at the wall facing the enemy. They never b
 cargo run --release -- --bench 25000          # headless sim benchmark (4 teams x 25k)
 cargo run --release -- --shot out.png --scenario demo --seconds 30 --paused 1
 cargo run --release -- --shot out.png --bench-draw 40          # time drawing a frame, and each part of it
-cargo run --release -- --export-sounds sounds/                # write every synthesized sound as a WAV
+cargo run --release -- --export-sounds sounds/                # write every sound as a WAV
 ```
 
 ## Layout
@@ -211,6 +211,10 @@ cargo run --release -- --export-sounds sounds/                # write every synt
 - `src/render/`: wgpu renderer and WGSL shaders. Covers terrain, decals, troops, effects and bloom.
 - `src/ui.rs`: egui interface.
 - `src/game.rs`: tools, battle phases, input handling.
-- `src/audio.rs`: procedural gunfire, deaths and battle ambience (cpal).
+- `src/audio.rs`: procedural gunfire, deaths and battle ambience, and recorded swords (cpal).
 - `src/presets.rs`: saving and loading layouts.
 - `TODO.txt`: ideas for later.
+
+## Credits
+
+Sword sounds by [StarNinjas](https://opengameart.org/content/20-sword-sound-effects-attacks-and-clashes) (CC0).
