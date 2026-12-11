@@ -33,7 +33,13 @@ const SWORDS: [&[u8]; 8] = [
     include_bytes!("../assets/sounds/sword_7.wav"),
     include_bytes!("../assets/sounds/sword_8.wav"),
 ];
-const SWORD_SR: f32 = 48_000.0;
+/// 12-gauge shots from the Free Firearm Sound Library (CC0), the same format.
+const SHOTGUNS: [&[u8]; VARIANTS] = [
+    include_bytes!("../assets/sounds/shotgun_1.wav"),
+    include_bytes!("../assets/sounds/shotgun_2.wav"),
+    include_bytes!("../assets/sounds/shotgun_3.wav"),
+];
+const RECORDING_SR: f32 = 48_000.0;
 const WAV_HEADER: usize = 44;
 /// They were made with knives.
 const SWORD_PITCH: f32 = 0.8;
@@ -389,9 +395,12 @@ fn muffle(src: &[f32], sr: f32, cutoff: f32, extra: f32) -> Vec<f32> {
 
 /// One of the sword recordings, played at `pitch` (below 1: a bigger blade).
 fn sword(sr: f32, k: usize, pitch: f32) -> Vec<f32> {
-    let wav = &SWORDS[k % SWORDS.len()][WAV_HEADER..];
-    let src: Vec<f32> = wav.chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]]) as f32 / 32768.0).collect();
-    let step = SWORD_SR * pitch / sr;
+    recording(SWORDS[k % SWORDS.len()], sr, pitch)
+}
+
+fn recording(wav: &[u8], sr: f32, pitch: f32) -> Vec<f32> {
+    let src: Vec<f32> = wav[WAV_HEADER..].chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]]) as f32 / 32768.0).collect();
+    let step = RECORDING_SR * pitch / sr;
     let n = ((src.len() - 1) as f32 / step) as usize;
     (0..n)
         .map(|i| {
@@ -434,24 +443,22 @@ fn synth_punch(sr: f32, seed: u32, size: f32) -> Vec<f32> {
     finish(out, sr)
 }
 
-/// Shotgun: a broad, heavy boom, then the pump racked back and forth.
-fn synth_shotgun(sr: f32, seed: u32) -> Vec<f32> {
-    let mut out = synth_gun(sr, seed, &GunParams {
-        dur: 1.4, crack_decay: 0.011, crack_gain: 1.0, body_hz: 56.0, body_decay: 0.1, body_gain: 1.3,
-        tail_decay: 0.2, tail_lp: 900.0, tail_gain: 0.9, echoes: &[(0.13, 0.3), (0.31, 0.16)],
-    });
+/// Shotgun: a recorded blast and its echo, on top of a deep boom. The boom is
+/// driven hard, so that small speakers too have something low to play.
+fn synth_shotgun(sr: f32, seed: u32, k: usize) -> Vec<f32> {
+    let mut out = recording(SHOTGUNS[k % SHOTGUNS.len()], sr, 0.8);
     let mut rng = Rng(seed.wrapping_mul(2246822519).max(1));
-    let a = lp_coef(1500.0, sr);
-    for (at, hz, gain) in [(0.36, 1150.0, 0.13), (0.5, 1500.0, 0.17)] {
-        let at = at + rng.next() * 0.02;
-        let mut lp = 0.0f32;
-        for (i, o) in out.iter_mut().skip((at * sr) as usize).take((0.08 * sr) as usize).enumerate() {
-            let t = i as f32 / sr;
-            let nz = rng.next();
-            lp += a * (nz - lp);
-            let clack = (nz - lp) * (-t / 0.006).exp() + (t * hz * TAU).sin() * 0.5 * (-t / 0.012).exp() + lp * (-t / 0.02).exp();
-            *o += clack * gain;
-        }
+    let pitch = 1.0 + rng.next() * 0.06;
+    let (a, a_out) = (lp_coef(260.0, sr), lp_coef(700.0, sr));
+    let (mut ph, mut lp, mut lp2, mut soft) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+    for (i, o) in out.iter_mut().enumerate() {
+        let t = i as f32 / sr;
+        ph += pitch * (58.0 + 130.0 * (-t / 0.035).exp()) / sr;
+        lp += a * (rng.next() - lp);
+        lp2 += a * (lp - lp2);
+        let boom = (ph * TAU).sin() * 2.2 * (-t / 0.13).exp() + lp2 * 14.0 * (-t / 0.16).exp();
+        soft += a_out * ((boom * (t / 0.002).min(1.0)).tanh() - soft);
+        *o = *o * 0.5 + soft;
     }
     finish(out, sr)
 }
@@ -659,7 +666,7 @@ fn base_gain(kind: SoundKind) -> f32 {
         SoundKind::Slam => 0.75,
         SoundKind::Thunder => 1.0,
         SoundKind::Splat => 0.36,
-        SoundKind::Shotgun => 0.46,
+        SoundKind::Shotgun => 0.40,
     }
 }
 
@@ -748,7 +755,7 @@ fn build_bank(sr: f32) -> Vec<Vec<f32>> {
                 12 => synth_punch(sr, seed, 2.6),
                 13 => synth_thunder(sr, seed),
                 14 => synth_splat(sr, seed),
-                _ => synth_shotgun(sr, seed),
+                _ => synth_shotgun(sr, seed, v as usize),
             });
         }
     }
@@ -810,7 +817,7 @@ impl Audio {
     /// higher when sped up, and more of them get through. Scaled less than the
     /// true speed, and no further than at 4x, so it doesn't turn shrill.
     pub fn update(&mut self, events: &[SoundEvent], cam: &Camera, volume: f32, dt: f32, time_scale: f32) {
-        self.speed_rate = time_scale.min(4.0).powf(0.6);
+        self.speed_rate = time_scale.min(4.0).powf(0.6).max(0.35);
         // Density of individual shots follows the same curve.
         let sdt = dt * self.speed_rate;
         if (volume - self.last_master).abs() > 1e-4 {
@@ -907,7 +914,9 @@ impl Audio {
         let za = if own_rate(e.kind).is_some() { zoom_att.sqrt() } else { zoom_att };
         let gain = base_gain(e.kind) * za * edge * dist_att;
         let variant = self.rng.usize(..if e.kind == SoundKind::Clash { SWORDS.len() } else { VARIANTS });
-        let rate = (0.93 + self.rng.f32() * 0.14) * self.speed_rate;
+        // The player's own sound as always, however slow the rest.
+        let speed = if e.own { self.speed_rate.max(1.0) } else { self.speed_rate };
+        let rate = (0.93 + self.rng.f32() * 0.14) * speed;
         let _ = self.tx.send(Msg::Play { sample: bank_index(e.kind, variant), gain, pan, rate });
     }
 }
@@ -991,11 +1000,31 @@ mod tests {
     }
 
     #[test]
+    fn shotguns_are_mostly_bass() {
+        let sr = 48_000.0;
+        for (k, wav) in SHOTGUNS.iter().enumerate() {
+            // 16-bit mono at the rate the code plays it at.
+            assert_eq!(&wav[36..40], b"data");
+            assert_eq!(u16::from_le_bytes([wav[22], wav[23]]), 1);
+            assert_eq!(u32::from_le_bytes([wav[24], wav[25], wav[26], wav[27]]), RECORDING_SR as u32);
+            let s = synth_shotgun(sr, 1 + k as u32, k);
+            let a = lp_coef(250.0, sr);
+            let (mut lp, mut low, mut all) = (0.0f32, 0.0f32, 0.0f32);
+            for x in &s {
+                lp += a * (x - lp);
+                low += lp * lp;
+                all += x * x;
+            }
+            assert!(low / all > 0.5, "{}", low / all);
+        }
+    }
+
+    #[test]
     fn sword_recordings_are_what_the_code_takes_them_for() {
         for w in SWORDS {
             let u16_at = |i: usize| u16::from_le_bytes([w[i], w[i + 1]]);
             assert_eq!((u16_at(20), u16_at(22), u16_at(34)), (1, 1, 16), "16-bit mono PCM");
-            assert_eq!(u32::from_le_bytes([w[24], w[25], w[26], w[27]]) as f32, SWORD_SR);
+            assert_eq!(u32::from_le_bytes([w[24], w[25], w[26], w[27]]) as f32, RECORDING_SR);
             assert_eq!(&w[WAV_HEADER - 8..WAV_HEADER - 4], b"data");
         }
         let bank = build_bank(44_100.0);

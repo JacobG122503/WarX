@@ -853,6 +853,7 @@ fn left_panel(ctx: &egui::Context, game: &mut Game) {
                 ("E / two-finger click", "second ability"),
                 ("Q  /  F", "more abilities"),
                 ("Shift", "sprint"),
+                ("F as Flash", "Flashtime on / off"),
                 ("I", "immortal"),
                 ("P", "pause"),
                 ("Esc", "release"),
@@ -1408,7 +1409,7 @@ fn control_hud(ctx: &egui::Context, game: &mut Game, free: Rect) -> f32 {
     for (b, key, name) in chips {
         let r = Rect::from_min_size(Pos2::new(x, panel.top() + 56.0), Vec2::new(chip_w(&key, &name), 30.0));
         let ready = pilot::charge(&u, b);
-        let on = b == Button::Alt && game.scoped();
+        let on = b == Button::Alt && game.scoped() || b == Button::F && game.flashtime();
         p.rect_filled(r, 6.0, CARD_BG);
         if ready < 1.0 {
             p.rect_filled(Rect::from_min_size(r.min, Vec2::new(r.width() * ready, r.height())), 6.0, Color32::from_rgb(52, 58, 70));
@@ -1470,6 +1471,23 @@ fn sights(ctx: &egui::Context, game: &Game, u: &crate::sim::world::Unit, free: R
             }
         }
     }
+    // The edges darken as time slows down.
+    if game.slowed() > 0.0 {
+        let (dark, clear) = (Color32::from_rgba_unmultiplied(6, 8, 26, (game.slowed() * 190.0) as u8), Color32::TRANSPARENT);
+        let inner = free.shrink2(free.size() * 0.22);
+        let mut mesh = egui::Mesh::default();
+        for (r, col) in [(free, dark), (inner, clear)] {
+            for c in [r.left_top(), r.right_top(), r.right_bottom(), r.left_bottom()] {
+                mesh.colored_vertex(c, col);
+            }
+        }
+        for k in 0..4 {
+            let next = (k + 1) % 4;
+            mesh.add_triangle(k, next, 4 + k);
+            mesh.add_triangle(next, 4 + next, 4 + k);
+        }
+        p.add(mesh);
+    }
     let red = Color32::from_rgb(255, 84, 60);
     if let Some(t) = world.units.get(u.target as usize) {
         let c = to_pt(game.cam.world_to_screen(t.look(world.lag).pos));
@@ -1503,7 +1521,7 @@ fn sights(ctx: &egui::Context, game: &Game, u: &crate::sim::world::Unit, free: R
         arc(&p, c, 17.0, top, top + std::f32::consts::TAU * ready, Color32::WHITE);
     }
     if let Some((at, killed)) = world.score.hit {
-        let age = world.time - at;
+        let age = world.clock - at;
         if age < if killed { 0.35 } else { 0.15 } {
             for d in [Vec2::new(0.7, 0.7), Vec2::new(-0.7, 0.7), Vec2::new(0.7, -0.7), Vec2::new(-0.7, -0.7)] {
                 tick(d, 8.0, if killed { 18.0 } else { 14.0 }, if killed { red } else { Color32::WHITE });

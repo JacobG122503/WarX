@@ -66,6 +66,9 @@ struct Controls {
     /// Pressed since the last battle update, even if let go again already.
     tapped: [bool; 4],
     run: bool,
+    /// Flash: Flashtime is on, and how far time has slowed down for it (0 to 1).
+    flashtime: bool,
+    slowed: f32,
     /// Looking through the scope or binoculars, and how far the view has
     /// moved over because of that.
     scoped: bool,
@@ -77,6 +80,9 @@ struct Controls {
     zoom_to: Option<f32>,
 }
 
+/// Time goes by this much slower in Flashtime: Mach 2 comes to 20 m/s on the
+/// screen, and bullets crawl.
+const FLASHTIME: f32 = 0.03;
 /// With the scope up, the view moves over by this many times the cursor's
 /// distance from the middle.
 const SCOPE: f32 = 1.6;
@@ -547,6 +553,9 @@ impl Game {
         if b == Button::Alt && self.controlled().is_some_and(|u| matches!(u.kind, Kind::Sniper | Kind::Scout)) {
             self.controls.scoped = !self.controls.scoped;
         }
+        if b == Button::F && self.controlled().is_some_and(|u| u.kind == Kind::Flash) {
+            self.controls.flashtime = !self.controls.flashtime;
+        }
     }
 
     pub fn set_run(&mut self, held: bool) {
@@ -555,6 +564,33 @@ impl Game {
 
     pub fn scoped(&self) -> bool {
         self.controls.scoped
+    }
+
+    pub fn flashtime(&self) -> bool {
+        self.controls.flashtime
+    }
+
+    /// How far time has slowed down, 0 to 1.
+    pub fn slowed(&self) -> f32 {
+        self.controls.slowed
+    }
+
+    /// Battle seconds per second, at 1x speed.
+    pub fn time_scale(&self) -> f32 {
+        FLASHTIME.powf(self.controls.slowed)
+    }
+
+    /// In Flashtime the world only moves at its own pace while he's running flat out.
+    fn bend_time(&mut self, dt: f32) {
+        let k = &self.pan_keys;
+        let moving = k.up != k.down || k.left != k.right;
+        let c = &mut self.controls;
+        let slow = c.flashtime && !(c.run && moving);
+        let to = slow as i32 as f32;
+        c.slowed += (to - c.slowed) * (1.0 - (-dt * 14.0).exp());
+        if (to - c.slowed).abs() < 0.002 {
+            c.slowed = to;
+        }
     }
 
     /// What the player wants, for the next battle update.
@@ -568,6 +604,8 @@ impl Game {
             aim: self.mouse_world,
             held: std::array::from_fn(|i| tapped[i] || a[i] || b[i]),
             run: self.controls.run,
+            flashtime: self.controls.flashtime,
+            pace: 1.0 / self.time_scale(),
         }
     }
 
@@ -801,7 +839,10 @@ impl Game {
     // ------------------------------------------------------------------ per frame
 
     pub fn update(&mut self, dt: f32) {
-        self.time += dt;
+        if self.phase == Phase::Running {
+            self.bend_time(dt);
+        }
+        self.time += dt * self.time_scale();
         if let Some((_, t)) = &mut self.toast {
             *t -= dt;
             if *t <= 0.0 {
@@ -869,7 +910,7 @@ impl Game {
                 if controlling.is_some() {
                     self.world.hands = Some(self.hands());
                 }
-                self.world.update(self.owed, self.speed as usize);
+                self.world.update(self.owed * self.time_scale(), self.speed as usize);
                 self.update_len = self.owed;
                 self.owed = 0.0;
                 self.since_update = frame_dt;
@@ -1246,6 +1287,93 @@ mod tests {
         g.reset();
         play(&mut g, 0.1);
         assert!(g.controlled().is_none() && g.world.hands.is_none() && g.toast.is_none());
+    }
+
+    #[test]
+    fn flashtime_slows_the_world_down_but_not_him() {
+        let mut g = in_control(Kind::Flash);
+        g.world.spawn(Kind::Infantry, 1, Vec2::new(300.0, 100.0), Vec2::X);
+        let walker = |g: &Game| g.world.units.iter().find(|u| u.kind == Kind::Infantry).unwrap().pos;
+        let flash = |g: &Game| g.controlled().unwrap().pos;
+        play(&mut g, 1.0);
+        g.press(Button::F, Held::Key, true);
+        g.press(Button::F, Held::Key, false);
+        play(&mut g, 1.0);
+        assert!(g.flashtime() && g.slowed() == 1.0);
+
+        // Everyone else all but stands still while he runs about.
+        g.pan_keys.right = true;
+        let (a, b, t) = (flash(&g), walker(&g), g.world.time);
+        play(&mut g, 2.0);
+        let (he, they) = (flash(&g).distance(a), walker(&g).distance(b));
+        assert!((30.0..45.0).contains(&he) && they < 0.4, "{he} m, {they} m");
+        assert!((g.world.time - t - 0.06).abs() < 0.01, "{} s", g.world.time - t);
+
+        // At full speed time goes on as ever, until he slows down.
+        g.set_run(true);
+        play(&mut g, 0.5);
+        g.pan_keys = PanKeys { left: true, ..Default::default() };
+        let (b, t) = (walker(&g), g.world.time);
+        play(&mut g, 1.0);
+        assert!(g.slowed() == 0.0 && g.world.time - t > 0.98);
+        assert!(walker(&g).distance(b) > 2.5);
+        assert!(flash(&g).x < 400.0, "right across the map: {}", flash(&g));
+        g.pan_keys.left = false;
+        play(&mut g, 0.6);
+        assert!(g.slowed() == 1.0, "standing still with Shift down is slow, too");
+        g.set_run(false);
+
+        // Off again, and off whenever he's let go.
+        g.press(Button::F, Held::Key, true);
+        play(&mut g, 0.6);
+        assert!(g.slowed() == 0.0);
+        g.press(Button::F, Held::Key, true);
+        play(&mut g, 0.6);
+        g.let_go();
+        assert!(g.time_scale() == 1.0 && !g.flashtime());
+        let t = g.world.time;
+        play(&mut g, 1.0);
+        assert!(g.world.time - t > 0.98);
+    }
+
+    #[test]
+    fn in_flashtime_he_takes_out_whoever_he_passes() {
+        for steer in [false, true] {
+            let mut g = in_control(Kind::Flash);
+            for k in 0..40 {
+                g.world.spawn(Kind::Infantry, 1, A + Vec2::new(8.0 + (k % 10) as f32 * 1.5, (k / 10) as f32 * 1.5 - 2.0), -Vec2::X);
+            }
+            g.press(Button::F, Held::Key, true);
+            play(&mut g, 0.6);
+            g.mouse_moved(g.cam.world_to_screen(A + Vec2::new(15.0, 0.0)));
+            g.press(Button::Fire, Held::Key, true);
+            g.pan_keys.right = steer;
+            let t = g.world.time;
+            play(&mut g, 1.5);
+            assert!(g.world.score.kills >= 8, "steered {steer}: {}", g.world.score.kills);
+            assert!(g.world.time - t < 0.06);
+            assert!(g.world.units.iter().all(|u| u.pos.is_finite()));
+            // Hit markers go by his clock, too.
+            let (at, _) = g.world.score.hit.unwrap();
+            g.press(Button::Fire, Held::Key, false);
+            play(&mut g, 1.0);
+            assert!(g.world.clock - at > 0.9);
+        }
+    }
+
+    /// A crowd in slow motion doesn't sort itself out any faster than usual.
+    #[test]
+    fn crowds_move_in_slow_motion_too() {
+        let mut g = in_control(Kind::Flash);
+        for k in 0..100 {
+            g.world.spawn(Kind::Infantry, 0, Vec2::new(300.0 + (k % 10) as f32 * 0.4, 300.0 + (k / 10) as f32 * 0.4), Vec2::X);
+        }
+        g.press(Button::F, Held::Key, true);
+        g.controls.slowed = 1.0;
+        let before: Vec<Vec2> = g.world.units[2..].iter().map(|u| u.pos).collect();
+        play(&mut g, 1.0);
+        let most = g.world.units[2..].iter().zip(&before).map(|(u, p)| u.pos.distance(*p)).fold(0.0, f32::max);
+        assert!(most < 0.6, "{most} m");
     }
 
     /// Wherever Flash and Zeus get to in an instant, they stay on the screen.

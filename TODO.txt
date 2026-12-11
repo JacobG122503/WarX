@@ -2,3 +2,4 @@
 
 TODO
 - Maybe a friendly fire switch
+- Maybe scouts should only give info to last seen location of enemy. Not just in general where all of them are. 

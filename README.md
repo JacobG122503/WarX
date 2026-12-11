@@ -96,13 +96,19 @@ their way and stop at walls.
 | Tank | Cannon. The turret follows the cursor; it drives through walls | | | |
 | MG Truck, MG Nest | Machine gun | | | |
 | Mortar Truck, Mortar Nest | A shell on the spot you point at. The truck has to stand still | | | |
-| Flash | Blitz: dash from enemy to enemy, punching | Lightning | Infinite mass punch | |
+| Flash | Blitz: dash from enemy to enemy, punching | Lightning | Infinite mass punch | Flashtime on / off |
 | Reaper | Whip-blade | Leap up to 70 m, over walls | | |
 | Shardbearer | Shardblade, which also cuts walls | Lunge | | |
 | Zeus | Thunderbolt | Storm | Thunderclap | Ride the lightning up to 120 m |
 
-You can't walk through troops or vehicles, and only a vehicle pushes troops aside. Flash phases
-through everything, as he does by himself.
+You can't walk through troops or vehicles, but you push them along, friend or enemy, and they push
+whoever is behind them. Heavier ones move slower: soldiers can't budge a truck or a tank, while a tank
+pushes anything. Nobody is pushed through a wall. Flash phases through everything, as he does by
+himself.
+
+**Flashtime** is Mach 2 from Flash's point of view. The battle runs at 3% speed while he moves, aims
+and punches at a normal pace, and holding Space takes out whoever he passes. Holding Shift while
+moving brings time back to normal for as long as he runs at Mach 2; letting go slows it again.
 
 ## Intel
 
@@ -255,10 +261,11 @@ cargo run --release -- --export-sounds sounds/                # write every soun
 - `src/render/`: wgpu renderer and WGSL shaders. Covers terrain, decals, troops, effects and bloom.
 - `src/ui.rs`: egui interface.
 - `src/game.rs`: tools, battle phases, input handling.
-- `src/audio.rs`: procedural gunfire, deaths and battle ambience, and recorded swords (cpal).
+- `src/audio.rs`: procedural gunfire, deaths and battle ambience, and recorded swords and shotguns (cpal).
 - `src/presets.rs`: saving and loading layouts.
 - `TODO.txt`: ideas for later.
 
 ## Credits
 
-Sword sounds by [StarNinjas](https://opengameart.org/content/20-sword-sound-effects-attacks-and-clashes) (CC0).
+Sword sounds by [StarNinjas](https://opengameart.org/content/20-sword-sound-effects-attacks-and-clashes) (CC0).\
+Shotgun blasts from [The Free Firearm Sound Library](https://opengameart.org/content/the-free-firearm-sound-library) (CC0).

@@ -95,7 +95,7 @@ impl App {
         self.pace = pace;
         game.update(dt);
         if let Some(a) = &mut self.audio {
-            let time_scale = if game.phase == Phase::Running { game.speed } else { 1.0 };
+            let time_scale = if game.phase == Phase::Running { game.speed * game.time_scale() } else { 1.0 };
             a.update(&game.world.sounds, &game.cam, game.effective_volume(), dt, time_scale);
         }
         game.world.sounds.clear();

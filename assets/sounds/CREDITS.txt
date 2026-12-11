@@ -1,3 +1,7 @@
 sword_1.wav to sword_8.wav: trimmed and leveled from "20 Sword Sound Effects
 (Attacks and Clashes)" by StarNinjas, CC0 (public domain).
 https://opengameart.org/content/20-sword-sound-effects-attacks-and-clashes
+
+shotgun_1.wav to shotgun_3.wav: trimmed and leveled from "The Free Firearm Sound
+Library" (Mossberg and Benelli Nova shotguns), CC0 (public domain).
+https://opengameart.org/content/the-free-firearm-sound-library

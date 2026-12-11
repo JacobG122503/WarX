@@ -375,6 +375,13 @@ pub struct SoundEvent {
 
 const MAX_SOUND_EVENTS: usize = 100_000;
 
+/// Steps at least this long are ordinary ones, s (see `World::grain`).
+const FULL_STEP: f32 = 0.01;
+/// Flash leaves his trail in pieces of at least this length, m; longer ones in
+/// Flashtime, where it hangs in the air for longer and would blind.
+const TRAIL: f32 = 0.25;
+const SLOW_TRAIL: f32 = 2.0;
+
 fn attack_sound(kind: Kind) -> SoundKind {
     match kind {
         Kind::Sniper => SoundKind::Sniper,
@@ -548,6 +555,13 @@ pub struct World {
     pub score: pilot::Score,
     /// Nothing hurts the unit the player controls.
     pub immortal: bool,
+    /// Seconds gone by for the player, which Flash can stretch.
+    pub clock: f32,
+    /// Where Flash's trail has got to.
+    trail: Vec2,
+    /// For what happens at random every step: less often in steps shorter than
+    /// usual, so it doesn't pile up in slow motion.
+    grain: f32,
     /// What happens right now is the player's doing.
     by_player: bool,
     /// Indices of every barracks (rebuilt by recount, extended by spawn).
@@ -609,6 +623,9 @@ struct Ctx<'a> {
     scouted: &'a [f32],
     /// The unit the player controls, or NONE.
     driven: u32,
+    /// See `World::grain`.
+    grain: f32,
+    tick: u64,
 }
 
 impl Default for World {
@@ -649,6 +666,9 @@ impl World {
             hands: None,
             score: Default::default(),
             immortal: false,
+            clock: 0.0,
+            trail: Vec2::ZERO,
+            grain: 1.0,
             by_player: false,
             barracks: Vec::new(),
             flags: Vec::new(),
@@ -1201,6 +1221,8 @@ impl World {
         let t0 = Instant::now();
         self.tick += 1;
         self.time += dt;
+        self.clock += dt * self.hands.map_or(1.0, |h| h.pace());
+        self.grain = (dt / FULL_STEP).min(1.0);
         self.recount();
         // With two armies or more, everyone has better things to do than scouts.
         self.cgrid.build(&self.units, self.hunting != 0);
@@ -1285,6 +1307,8 @@ impl World {
                 scouts: &self.scouts,
                 scouted: &self.scouted,
                 driven,
+                grain: self.grain,
+                tick: self.tick,
             };
             const CHUNK: usize = 512;
             let events = self
@@ -1300,8 +1324,21 @@ impl World {
                     ev
                 })
                 .collect();
-            if let (Some(hands), Some(n)) = (&self.hands, self.next.get_mut(driven as usize)) {
-                *n = pilot::think(driven as usize, &ctx, hands, &mut own);
+            if let (Some(hands), true) = (&self.hands, (driven as usize) < self.next.len()) {
+                self.next[driven as usize] = pilot::think(driven as usize, &ctx, hands, &mut own);
+                pilot::barge(driven as usize, &ctx, &mut self.next);
+                let n = &self.next[driven as usize];
+                if n.kind == Kind::Flash {
+                    let from = ctx.units[driven as usize].pos;
+                    let piece = if hands.pace() > 1.5 { SLOW_TRAIL } else { TRAIL };
+                    if n.pos == from || self.trail.distance(from) > piece {
+                        self.trail = from;
+                    }
+                    if n.pos.distance(self.trail) > piece {
+                        own.push(Ev::Streak { from: self.trail, to: n.pos, team: n.team });
+                        self.trail = n.pos;
+                    }
+                }
             }
             events
         };
@@ -1635,6 +1672,13 @@ impl World {
         if self.hands.is_some() { self.follow } else { NONE }
     }
 
+    /// How much shorter the lights of the player's own doing last in Flashtime,
+    /// where they'd linger for seconds and pile up.
+    fn lasting(&self) -> f32 {
+        let pace = self.hands.filter(|_| self.by_player).map_or(1.0, |h| h.pace());
+        (4.0 / pace).min(1.0)
+    }
+
     fn sound(&mut self, pos: Vec2, kind: SoundKind) {
         if self.sounds.len() < MAX_SOUND_EVENTS {
             self.sounds.push(SoundEvent { pos, kind, own: self.by_player });
@@ -1668,7 +1712,7 @@ impl World {
                         from,
                         to,
                         t: 0.0,
-                        dur: 0.14,
+                        dur: 0.14 * self.lasting(),
                         target: NONE,
                         dmg: 0.0,
                         team,
@@ -1692,7 +1736,7 @@ impl World {
                 if u.hp > 0.0 {
                     u.hp = (u.hp + amount).min(max);
                     let p = u.pos;
-                    if r < 0.05 {
+                    if r < 0.05 * self.grain {
                         self.fx.spawn(Particle {
                             pos: p + Vec2::new(self.rng.f32() - 0.5, self.rng.f32() - 0.5),
                             vel: Vec2::new(0.0, -1.2),
@@ -1714,14 +1758,14 @@ impl World {
                 if u.hp > 0.0 && u.hp < max {
                     u.hp = (u.hp + amount).min(max);
                     let p = u.pos;
-                    if r < 0.08 {
+                    if r < 0.08 * self.grain {
                         self.weld_sparks(p);
                     }
                 }
             }
             Ev::RepairCell { cell, amount } => {
                 self.walls.repair(cell as usize, amount);
-                if self.rng.f32() < 0.06 {
+                if self.rng.f32() < 0.06 * self.grain {
                     let p = cell_center(cell as usize);
                     self.weld_sparks(p);
                 }
@@ -2344,13 +2388,14 @@ impl World {
         self.sound(su.pos, SoundKind::Punch);
         let c = team_lightning(su.team);
         let contact = su.pos + dir * (su.kind.stats().radius + 0.3);
+        let life = 0.12 * self.lasting();
         for _ in 0..3 {
             let side = Vec2::new(-dir.y, dir.x) * rr(&mut self.rng, -4.0, 4.0);
             self.fx.spawn(Particle {
                 pos: contact,
                 vel: side + dir * rr(&mut self.rng, 1.0, 4.0),
-                life: 0.12,
-                max_life: 0.12,
+                life,
+                max_life: life,
                 size: 0.1,
                 grow: 0.0,
                 drag: 6.0,
@@ -2481,7 +2526,7 @@ impl World {
             self.kills[from_team as usize] += 1;
         }
         if self.by_player {
-            self.score.hit(self.time, killed);
+            self.score.hit(self.clock, killed);
         }
         if hit == Hit::Soul && killed {
             // Eyes burn out: two wisps of dark smoke (blood still shows, so
@@ -2559,7 +2604,7 @@ impl World {
         u.hit = 1.0;
         let standing = u.hp > 0.0;
         if self.by_player {
-            self.score.hit(self.time, false);
+            self.score.hit(self.clock, false);
         }
         if standing {
             return;
@@ -2590,7 +2635,7 @@ impl World {
         let mut i = 0;
         while i < trs.len() {
             trs[i].t += dt;
-            if trs[i].style == 1 && self.rng.f32() < 0.6 {
+            if trs[i].style == 1 && self.rng.f32() < 0.6 * self.grain {
                 let tr = trs[i];
                 let k = (tr.t / tr.dur).min(1.0);
                 self.fx.spawn(Particle {
@@ -3750,8 +3795,8 @@ fn travel(i: usize, c: &Ctx, n: &mut Unit, mut desired: Vec2, marching: bool, ev
                 }
                 let o = &c.units[j as usize];
                 let mut min = s.radius + o.kind.stats().radius;
-                // (Nobody backs off from the player, who stops on contact.)
-                if drives && o.kind.is_vehicle() && j != c.driven {
+                // (Nobody backs off from the player, who pushes on contact.)
+                if drives && o.kind.is_vehicle() && j != c.driven && i as u32 != c.driven {
                     min += TANK_GAP;
                 }
                 let dv = u.pos - o.pos;
@@ -3826,8 +3871,8 @@ fn travel(i: usize, c: &Ctx, n: &mut Unit, mut desired: Vec2, marching: bool, ev
     }
     // Cap the shove per step: a dense crowd summing dozens of overlaps could
     // throw a unit a long way at once (jitter, columns, popping through cover).
-    let shove = push * 0.45;
-    let max_shove = s.radius * 0.35;
+    let shove = push * 0.45 * c.grain;
+    let max_shove = s.radius * 0.35 * c.grain;
     p += if shove.length_squared() > max_shove * max_shove { shove.normalize() * max_shove } else { shove };
     // Step around it, on whichever side is closer.
     if let (Some(dv), Some(dir)) = (post_ahead, heading) {
@@ -3842,7 +3887,9 @@ fn travel(i: usize, c: &Ctx, n: &mut Unit, mut desired: Vec2, marching: bool, ev
     // ---- walls
     let (p2, hit) = c.walls.collide(u.pos, p, if u.kind.is_truck() { trucks::WIDTH } else { s.radius });
     p = p2;
-    if is_tank && desired != Vec2::ZERO {
+    // In slow motion not every step, or the dust would pile up.
+    let grinds = (c.tick as f32 * c.grain).fract() < c.grain;
+    if is_tank && desired != Vec2::ZERO && grinds {
         // Tanks grind through whatever they drive into and flatten wire.
         let ahead = p + trucks::hull_dir(n) * s.radius;
         for (q, mult) in [(p, 3.0), (ahead, 3.0)] {
@@ -3850,12 +3897,12 @@ fn travel(i: usize, c: &Ctx, n: &mut Unit, mut desired: Vec2, marching: bool, ev
             if Walls::in_bounds(wx, wy) {
                 let cell = wy as usize * NAV_W + wx as usize;
                 if c.walls.tile[cell] == 3 {
-                    ev.push(Ev::Wall { cell: cell as u32, dmg: s.wall_damage * mult * dt, pos: q });
+                    ev.push(Ev::Wall { cell: cell as u32, dmg: s.wall_damage * mult * dt / c.grain, pos: q });
                 }
             }
         }
         if let Some(cell) = hit {
-            ev.push(Ev::Wall { cell: cell as u32, dmg: s.wall_damage * dt, pos: (cell_center(cell) + p) * 0.5 });
+            ev.push(Ev::Wall { cell: cell as u32, dmg: s.wall_damage * dt / c.grain, pos: (cell_center(cell) + p) * 0.5 });
         }
     }
     n.pos = p;

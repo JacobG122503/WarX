@@ -4,6 +4,9 @@
 
 use super::*;
 
+/// The most people one push is passed on by.
+const CHAIN: usize = 300;
+
 /// What the player can hold down. What each does depends on the troop.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Button {
@@ -24,11 +27,20 @@ pub struct Hands {
     pub held: [bool; 4],
     /// Sprinting.
     pub run: bool,
+    /// Flash sees the world the way it looks at Mach 2: he moves through it at
+    /// that speed all the time, while it all but stands still.
+    pub flashtime: bool,
+    /// How many of the player's seconds go by in one of the battle's.
+    pub pace: f32,
 }
 
 impl Hands {
     fn on(&self, b: Button) -> bool {
         self.held[b as usize]
+    }
+
+    pub(super) fn pace(&self) -> f32 {
+        self.pace.max(1.0)
     }
 }
 
@@ -69,7 +81,7 @@ pub fn abilities(kind: Kind) -> &'static [(Button, &'static str)] {
         Kind::Bomber => &[(Fire, "Detonate")],
         Kind::Tank => &[(Fire, "Cannon")],
         Kind::MortarNest | Kind::MortarTruck => &[(Fire, "Mortar")],
-        Kind::Flash => &[(Fire, "Blitz"), (Alt, "Lightning"), (Q, "Infinite mass punch")],
+        Kind::Flash => &[(Fire, "Blitz"), (Alt, "Lightning"), (Q, "Infinite mass punch"), (F, "Flashtime")],
         Kind::Reaper => &[(Fire, "Whip-blade"), (Alt, "Grav-boot leap")],
         Kind::Shardbearer => &[(Fire, "Shardblade"), (Alt, "Lunge")],
         Kind::Zeus => &[(Fire, "Thunderbolt"), (Alt, "Storm"), (Q, "Thunderclap"), (F, "Ride the lightning")],
@@ -234,7 +246,8 @@ pub(super) fn think(i: usize, c: &Ctx, hands: &Hands, ev: &mut Vec<Ev>) -> Unit 
     let u = &c.units[i];
     let mut n = *u;
     let s = u.kind.stats();
-    let dt = c.dt;
+    // By the player's own clock.
+    let dt = c.dt * hands.pace();
     let shooter = i as u32;
 
     n.cooldown = (n.cooldown - dt).max(-1.0);
@@ -245,7 +258,7 @@ pub(super) fn think(i: usize, c: &Ctx, hands: &Hands, ev: &mut Vec<Ev>) -> Unit 
     n.idle = 0.0;
     n.squad = NONE;
     n.flags &= F_AIR;
-    n.hp = (n.hp + s.regen * dt).min(s.hp.max(n.hp));
+    n.hp = (n.hp + s.regen * c.dt).min(s.hp.max(n.hp));
     // Taken over in the middle of a leap or lunge at someone: see it through.
     let airborne = n.task == TASK_LEAP;
     let lunging = n.task == TASK_LUNGE;
@@ -313,13 +326,16 @@ pub(super) fn think(i: usize, c: &Ctx, hands: &Hands, ev: &mut Vec<Ev>) -> Unit 
                 n.vel = v;
             } else {
                 // Up to speed in an instant or so, and stopped at once.
-                let want = go * if hands.run { s.speed } else { CRUISE };
-                let quick = if want.length() > u.vel.length() { 5.0 } else { 25.0 };
+                let want = go * if hands.run || hands.flashtime { s.speed } else { CRUISE };
+                let quick = if want.length() <= u.vel.length() {
+                    25.0
+                } else if hands.flashtime {
+                    15.0
+                } else {
+                    5.0
+                };
                 n.vel = u.vel.lerp(want, 1.0 - (-dt * quick).exp());
-                n.pos = edge(u.pos + n.vel * dt);
-                if n.pos.distance(u.pos) > 0.25 {
-                    ev.push(Ev::Streak { from: u.pos, to: n.pos, team: u.team });
-                }
+                n.pos = edge(u.pos + n.vel * c.dt);
             }
         }
         _ if u.kind.is_static() => n.vel = Vec2::ZERO,
@@ -332,7 +348,6 @@ pub(super) fn think(i: usize, c: &Ctx, hands: &Hands, ev: &mut Vec<Ev>) -> Unit 
                 go * pace
             };
             let ran_into = travel(i, c, &mut n, desired, true, ev);
-            bump(i, c, &mut n);
             if lunging {
                 if let Some(cell) = ran_into {
                     cut(cell, &n, ev);
@@ -436,45 +451,126 @@ pub(super) fn think(i: usize, c: &Ctx, hands: &Hands, ev: &mut Vec<Ev>) -> Unit 
     n
 }
 
-/// Stop dead at whoever is in the way, instead of pressing into them: slide
-/// along them at most. Vehicles only stop for other vehicles and such, as troops
-/// get out of their way.
-fn bump(i: usize, c: &Ctx, n: &mut Unit) {
-    let u = &c.units[i];
-    let r = u.kind.stats().radius;
-    let reach = r + Kind::Tank.stats().radius + n.pos.distance(u.pos);
-    let ((x0, y0), (x1, y1)) = (Walls::cell_of(u.pos - reach), Walls::cell_of(u.pos + reach));
-    let around: Vec<&Unit> = (y0.max(0)..=y1.min(NAV_W as i32 - 1))
+/// How readily `o` gives way to a push from a `pusher`: 1 goes along at full
+/// speed, 0 doesn't budge.
+fn gives(pusher: Kind, o: &Unit) -> f32 {
+    if o.kind.is_static() || o.task == TASK_LEAP {
+        return 0.0;
+    }
+    let share = (pusher.stats().radius / o.kind.stats().radius).powi(4);
+    if share < 0.05 { 0.0 } else { share.min(1.0) }
+}
+
+/// Everyone within reach of a move from `a` to `b` by someone `r` wide.
+fn around(c: &Ctx, a: Vec2, b: Vec2, r: f32) -> Vec<u32> {
+    let reach = r + Kind::Tank.stats().radius + a.distance(b) + 0.5;
+    let ((x0, y0), (x1, y1)) = (Walls::cell_of(a - reach), Walls::cell_of(a + reach));
+    (y0.max(0)..=y1.min(NAV_W as i32 - 1))
         .flat_map(|y| (x0.max(0)..=x1.min(NAV_W as i32 - 1)).map(move |x| y as usize * NAV_W + x as usize))
-        .flat_map(|cell| c.cgrid.cell(cell))
-        .filter(|j| **j as usize != i)
-        .map(|j| &c.units[*j as usize])
-        .filter(|o| !u.kind.is_vehicle() || o.kind.is_machine())
-        .collect();
-    let mut to = n.pos;
-    let mut blocked = false;
-    for round in 0..4 {
+        .flat_map(|cell| c.cgrid.cell(cell).iter().copied())
+        .collect()
+}
+
+/// How far `i` gets from `from` toward `to` before it runs into any of `others`:
+/// it slides along them at most. If they overlap already they get no closer.
+fn stop_at(from: Vec2, to: Vec2, r: f32, others: &[(Vec2, f32)]) -> Vec2 {
+    let mut p = to;
+    for _ in 0..4 {
         let mut clear = true;
-        for o in &around {
-            // As close as they are, if they already overlap, but no closer.
-            let min = (r + o.kind.stats().radius).min(u.pos.distance(o.pos));
-            let off = to - o.pos;
+        for &(at, ro) in others {
+            let min = (r + ro).min(from.distance(at));
+            let off = p - at;
             if off.length() < min - 1e-3 {
                 clear = false;
-                to = o.pos + off.try_normalize().unwrap_or((u.pos - o.pos).normalize_or(Vec2::X)) * min;
+                p = at + off.try_normalize().unwrap_or((from - at).normalize_or(Vec2::X)) * min;
             }
         }
         if clear {
-            break;
-        }
-        blocked = true;
-        if round == 3 {
-            // Nowhere to squeeze through.
-            to = u.pos;
+            return p;
         }
     }
-    if blocked {
-        n.pos = c.walls.collide(u.pos, to, r).0;
+    // Nowhere to squeeze through.
+    from
+}
+
+/// The player walks into people: shove them along, and whoever is behind them,
+/// as far as their weight and the walls let them go. What doesn't budge stops
+/// the player. Runs once everyone else has moved.
+pub(super) fn barge(i: usize, c: &Ctx, next: &mut [Unit]) {
+    let u = &c.units[i];
+    let kind = u.kind;
+    if kind.is_static() || kind == Kind::Flash || u.task == TASK_LEAP || next[i].task == TASK_LEAP {
+        return;
+    }
+    let width = |k: Kind| if k.is_truck() { trucks::WIDTH } else { k.stats().radius };
+    let r = kind.stats().radius;
+    let to = next[i].pos;
+    let step = to - u.pos;
+    let most = step.length() + 0.02;
+
+    // ---- pass the push on from one to the next, outward
+    // Who was pushed, and from where.
+    let mut pushed: Vec<(u32, Vec2)> = Vec::new();
+    if step.length() > 1e-4 {
+        let mut k = 0;
+        // (The first to push is the player.)
+        let mut by = (i as u32, u.pos);
+        loop {
+            let (a, was) = by;
+            let (now, ra) = (next[a as usize].pos, next[a as usize].kind.stats().radius);
+            for j in around(c, was, now, ra) {
+                let o = next[j as usize];
+                let give = gives(kind, &o);
+                if j as usize == i || j == a || give == 0.0 || (o.pos - was).dot(now - was) <= 0.0 {
+                    continue;
+                }
+                // A packed crowd may stay as packed as it was.
+                let full = ra + o.kind.stats().radius;
+                let min = if a as usize == i { full } else { full.min(was.distance(o.pos)) };
+                let off = o.pos - now;
+                let deep = min - off.length();
+                if deep <= 1e-4 {
+                    continue;
+                }
+                let away = off.try_normalize().unwrap_or(step.normalize_or(Vec2::X));
+                let ro = o.kind.stats().radius;
+                let p = (o.pos + away * (deep.min(most) * give)).clamp(Vec2::splat(ro), Vec2::splat(MAP_SIZE - ro));
+                let p = c.walls.collide(o.pos, outside_buildings(j as usize, c, p, ro), width(o.kind)).0;
+                if !pushed.iter().any(|(k, _)| *k == j) {
+                    pushed.push((j, o.pos));
+                }
+                next[j as usize].pos = p;
+            }
+            if k == pushed.len() || k == CHAIN {
+                break;
+            }
+            by = pushed[k];
+            k += 1;
+        }
+    }
+
+    // ---- and back inward: nobody gets closer to whoever wouldn't move
+    let bodies = |next: &[Unit], a: usize, from: Vec2, to: Vec2, r: f32, all: bool| -> Vec<(Vec2, f32)> {
+        around(c, from, to, r)
+            .into_iter()
+            .map(|j| j as usize)
+            .filter(|j| *j != a && *j != i && (all || next[*j].kind.is_machine()))
+            .map(|j| (next[j].pos, next[j].kind.stats().radius))
+            .collect()
+    };
+    for &(j, from) in pushed.iter().rev() {
+        let o = next[j as usize];
+        let ro = o.kind.stats().radius;
+        let p = stop_at(from, o.pos, ro, &bodies(next, j as usize, from, o.pos, ro, true));
+        if p != o.pos {
+            next[j as usize].pos = c.walls.collide(from, p, width(o.kind)).0;
+        }
+    }
+    // Nothing on foot holds up a vehicle.
+    let p = stop_at(u.pos, to, r, &bodies(next, i, u.pos, to, r, !kind.is_vehicle()));
+    if p != to {
+        let n = &mut next[i];
+        n.pos = c.walls.collide(u.pos, p, width(kind)).0;
         n.vel = (n.pos - u.pos) / c.dt;
     }
 }
@@ -552,6 +648,26 @@ fn blitz(i: usize, c: &Ctx, n: &mut Unit, hands: &Hands, target: Option<u32>, ev
     }
     let s = n.kind.stats();
     let from = n.pos;
+    if hands.flashtime && !mass {
+        // At this pace there's time to pick a way through them: whoever he comes
+        // past gets it, and he only runs at someone if he isn't told where to go.
+        let near = enemy_by(c, n.team, from, s.range + s.radius, |_| true);
+        if let Some(target) = near.filter(|_| n.cooldown <= 0.0) {
+            ev.push(Ev::Punch { shooter: i as u32, target, mass });
+            n.cooldown = s.cooldown;
+            n.flash = 1.0;
+            n.flags |= F_ENGAGED;
+        }
+        if hands.go != Vec2::ZERO || near.is_some() {
+            return near.filter(|_| hands.go == Vec2::ZERO).map(|_| Vec2::ZERO);
+        }
+        let t = &c.units[target? as usize];
+        let dir = (t.pos - from).normalize_or(n.dir);
+        let run = (t.pos.distance(from) - s.radius - t.kind.stats().radius).clamp(0.0, s.speed * c.dt);
+        n.pos = from + dir * run;
+        n.dir = dir;
+        return Some(dir * s.speed);
+    }
     let target = target?;
     let t = &c.units[target as usize];
     if t.pos.distance(from) > BLITZ_REACH + t.kind.stats().radius {
@@ -562,9 +678,6 @@ fn blitz(i: usize, c: &Ctx, n: &mut Unit, hands: &Hands, target: Option<u32>, ev
     let run = (t.pos.distance(from) - reach * 0.7).max(0.0);
     n.pos = from + dir * run;
     n.dir = dir;
-    if run > 0.25 {
-        ev.push(Ev::Streak { from, to: n.pos, team: n.team });
-    }
     if mass || n.cooldown <= 0.0 {
         ev.push(Ev::Punch { shooter: i as u32, target, mass });
         n.cooldown = s.cooldown;
@@ -1047,40 +1160,69 @@ mod tests {
         assert!(trucks::hull_dir(&u).y.abs() > 0.95 && u.dir.x > 0.95);
     }
 
-    /// Troops and vehicles are as solid for the player as for anyone else, and
-    /// aren't shoved aside either. (Flash phases through everything.)
+    /// `kind` walking east into a solid row of `other`, `deep` rows of it.
+    fn row(kind: Kind, team: u8, other: Kind, deep: usize) -> World {
+        let mut w = pilot(kind);
+        let (r, ro) = (kind.stats().radius, other.stats().radius);
+        let n = if other.is_vehicle() { 5 } else { 13 };
+        for d in 0..deep {
+            for k in 0..n {
+                let p = Vec2::new(r + ro + 2.0 + d as f32 * ro * 2.1, (k - n / 2) as f32 * ro * 2.1);
+                w.spawn(other, team, HERE + p, Vec2::X);
+            }
+        }
+        w.units.iter_mut().for_each(|u| u.omni = false);
+        w.hands.as_mut().unwrap().go = Vec2::X;
+        w
+    }
+
+    /// The player shoves whoever is in the way, if they aren't far heavier, and
+    /// never ends up inside anyone. (Flash phases through everything.)
     #[test]
-    fn nobody_is_walked_through_or_shoved() {
+    fn the_player_pushes_people_aside_but_never_walks_through_them() {
         for kind in Kind::ALL.into_iter().filter(|k| can_control(*k) && !k.is_static() && *k != Kind::Flash) {
-            for (team, other) in [(0, Kind::Infantry), (0, Kind::Tank), (1, Kind::Tank)] {
-                let mut w = pilot(kind);
+            for (team, other) in [(0, Kind::Infantry), (1, Kind::Infantry), (0, Kind::MgTruck), (0, Kind::Tank)] {
+                let mut w = row(kind, team, other, 1);
                 let (r, ro) = (kind.stats().radius, other.stats().radius);
-                // A solid row across the way.
-                let n = if other == Kind::Tank { 5 } else { 13 };
-                for k in 0..n {
-                    let p = HERE + Vec2::new(r + ro + 2.0, (k - n / 2) as f32 * ro * 2.1);
-                    w.spawn(other, team, p, Vec2::X);
-                }
-                w.units.iter_mut().for_each(|u| u.omni = false);
                 let before: Vec<Vec2> = w.units.iter().map(|u| u.pos).collect();
-                w.hands.as_mut().unwrap().go = Vec2::X;
+                let mut closest = f32::MAX;
                 for _ in 0..240 {
                     w.step(DT);
                     let u = me(&w);
                     w.units.iter_mut().for_each(|u| u.cooldown = 10.0);
-                    let closest = w.units[2..].iter().map(|o| o.pos.distance(u.pos)).fold(f32::MAX, f32::min);
-                    assert!(closest > (r + ro) * if kind.is_vehicle() { 0.75 } else { 0.95 }, "{kind:?} is {closest} m from a {other:?}");
+                    closest = w.units[2..].iter().map(|o| o.pos.distance(u.pos)).fold(closest, f32::min);
                 }
                 let moved = w.units[2..].iter().zip(&before[2..]).map(|(u, p)| u.pos.distance(*p)).fold(0.0, f32::max);
-                println!("{kind:?} into {other:?}: {moved} m");
-                // Tanks this close together make some room by themselves.
-                // Troops do get out of a vehicle's way.
-                if !kind.is_vehicle() || other == Kind::Tank {
-                    assert!(moved < 0.25 || other == Kind::Tank && moved < 0.9, "{kind:?} shoved a {other:?} {moved} m");
-                    assert!(me(&w).pos.x < HERE.x + r + ro + 2.0, "{kind:?} got through");
+                let got = me(&w).pos.x - HERE.x;
+                println!("{kind:?} into {team} {other:?}: moved {moved:.2}, got {got:.2}, closest {:.2}", closest / (r + ro));
+                assert!(closest > (r + ro) * 0.9, "{kind:?} is {closest} m from a {other:?}");
+                if other == Kind::Infantry {
+                    assert!(moved > 0.5 && got > 2.0 + r + ro, "{kind:?} can't push a {other:?}");
+                } else if !kind.is_vehicle() && kind != Kind::Zeus && other == Kind::Tank {
+                    assert!(moved < 0.9 && got < 2.1, "{kind:?} pushed a {other:?}");
                 }
             }
         }
+    }
+
+    /// A crowd with its back to the wall has nowhere to go, and isn't pushed
+    /// through the wall or into itself.
+    #[test]
+    fn a_cornered_crowd_doesnt_budge() {
+        let mut w = row(Kind::Infantry, 0, Kind::Infantry, 3);
+        let wall = HERE.x + 7.0;
+        w.walls.paint_line(Vec2::new(wall, 480.0), Vec2::new(wall, 520.0), 1.0, Tile::Wall);
+        // Boxed in on the sides as well.
+        for y in [492.0, 508.0] {
+            w.walls.paint_line(Vec2::new(501.5, y), Vec2::new(wall, y), 1.0, Tile::Wall);
+        }
+        for _ in 0..1200 {
+            w.step(DT);
+        }
+        assert!(w.units.iter().filter(|u| u.team == 0).all(|u| u.pos.x < wall), "through the wall");
+        let u = me(&w);
+        let closest = w.units[2..].iter().map(|o| o.pos.distance(u.pos)).fold(f32::MAX, f32::min);
+        assert!(closest > 0.8, "{closest} m");
     }
 
     /// Where there's room to pass, they slide along whoever they brush against.
