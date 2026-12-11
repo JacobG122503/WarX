@@ -4,6 +4,7 @@
 use crate::sim::forts::{Fort, Gate};
 use crate::game::{fmt_num, Game, Phase, PlaceMode, Tool};
 use crate::scenarios;
+use crate::sim::world::pilot::{self, Button};
 use crate::sim::{Kind, Tile, MAX_TEAMS, TEAM_COLORS, TEAM_NAMES};
 use egui::{
     Align2, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Margin, Pos2, Rect, RichText, Sense,
@@ -660,7 +661,7 @@ fn top_bar(ctx: &egui::Context, game: &mut Game) {
                     Phase::Paused => ("▶  RESUME", Color32::from_rgb(52, 140, 70)),
                 };
                 let b = egui::Button::new(RichText::new(label).size(15.5).family(bold()).color(Color32::WHITE)).fill(fill);
-                if ui.add_sized([156.0, 30.0], b).on_hover_text("Space").clicked() {
+                if ui.add_sized([156.0, 30.0], b).on_hover_text(if game.controlled().is_some() { "P" } else { "Space" }).clicked() {
                     game.start_or_toggle();
                 }
                 ui.add_space(6.0);
@@ -842,13 +843,30 @@ fn left_panel(ctx: &egui::Context, game: &mut Game) {
                 ("H  /  J", "hide menus"),
                 ("M", "mute"),
             ] {
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new(k).size(13.0).color(TEXT));
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(RichText::new(d).size(13.0).color(TEXT_DIM));
-                    });
-                });
+                key_row(ui, k, d);
             }
+            section(ui, "IN CONTROL OF A TROOP");
+            for (k, d) in [
+                ("W A S D", "move"),
+                ("Cursor", "aim"),
+                ("Space / click", "attack"),
+                ("E / two-finger click", "second ability"),
+                ("Q  /  F", "more abilities"),
+                ("Shift", "Flash: full speed"),
+                ("P", "pause"),
+                ("Esc", "release"),
+            ] {
+                key_row(ui, k, d);
+            }
+        });
+    });
+}
+
+fn key_row(ui: &mut egui::Ui, key: &str, what: &str) {
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(key).size(13.0).color(TEXT));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.label(RichText::new(what).size(13.0).color(TEXT_DIM));
         });
     });
 }
@@ -866,7 +884,7 @@ fn troop_subtitle(kind: Kind) -> String {
     } else if kind == Kind::Zeus {
         format!("HP {}  ·  {} m  ·  calls storms", s.hp as i32, s.range as i32)
     } else if kind == Kind::Shardbearer {
-        format!("HP {}  ·  cuts walls  ·  regrows", s.hp as i32)
+        format!("HP {}  ·  cuts walls", s.hp as i32)
     } else if kind == Kind::Scout {
         format!("HP {}  ·  sees {} m  ·  {:.1} m/s", s.hp as i32, s.acquire as i32, s.speed)
     } else if kind == Kind::Bomber {
@@ -1250,6 +1268,21 @@ fn overlays(ctx: &egui::Context, game: &mut Game) {
     // Centered over the free map area.
     let free = ctx.available_rect();
     let center_off = free.center() - ctx.screen_rect().center();
+    let mut bottom = 28.0;
+    if game.controlled().is_some() {
+        bottom += control_hud(ctx, game, free) + 12.0;
+    } else if game.can_take_control() {
+        let label = RichText::new("TAKE CONTROL").size(16.0).family(bold()).color(Color32::WHITE);
+        let button = egui::Button::new(label).fill(Color32::from_rgb(196, 64, 40)).stroke(Stroke::new(1.0_f32, Color32::from_white_alpha(60)));
+        let r = egui::Area::new(egui::Id::new("take_control"))
+            .anchor(Align2::CENTER_BOTTOM, [center_off.x, -bottom])
+            .fade_in(false)
+            .show(ctx, |ui| ui.add_sized([190.0, 42.0], button));
+        if r.inner.clicked() {
+            game.take_control();
+        }
+        bottom += 54.0;
+    }
 
     // Small, unobtrusive scale bar tucked into the bottom-left corner.
     {
@@ -1269,7 +1302,7 @@ fn overlays(ctx: &egui::Context, game: &mut Game) {
     if let Some((msg, t)) = &game.toast {
         let a = (*t).min(1.0);
         egui::Area::new(egui::Id::new("toast"))
-            .anchor(Align2::CENTER_BOTTOM, [center_off.x, -28.0])
+            .anchor(Align2::CENTER_BOTTOM, [center_off.x, -bottom])
             .interactable(false)
             .show(ctx, |ui| {
                 egui::Frame::default()
@@ -1314,6 +1347,154 @@ fn overlays(ctx: &egui::Context, game: &mut Game) {
                         });
                     });
             });
+    }
+}
+
+/// The key for each of a troop's buttons.
+fn key_name(b: Button) -> &'static str {
+    match b {
+        Button::Fire => "SPACE",
+        Button::Alt => "E",
+        Button::Q => "Q",
+        Button::F => "F",
+    }
+}
+
+/// While controlling a troop: its state and abilities along the bottom, and the
+/// sights. Returns how high the panel is.
+fn control_hud(ctx: &egui::Context, game: &mut Game, free: Rect) -> f32 {
+    let Some(u) = game.controlled().copied() else { return 0.0 };
+    let s = u.kind.stats();
+    sights(ctx, game, &u, free);
+
+    // Painted, not a widget: clicks here still belong to the map.
+    let p = ctx.layer_painter(egui::LayerId::new(egui::Order::Middle, egui::Id::new("control_hud")));
+    let text = |t: &str, size: f32, family: FontFamily| p.layout_no_wrap(t.to_owned(), FontId::new(size, family), Color32::WHITE);
+    let chips: Vec<_> = pilot::abilities(u.kind)
+        .iter()
+        .map(|&(b, name)| (b, text(key_name(b), 12.0, bold()), text(name, 14.0, semi())))
+        .collect();
+    let (pad, gap, inset) = (12.0, 8.0, 8.0);
+    let chip_w = |key: &egui::Galley, name: &egui::Galley| inset * 2.0 + (key.size().x + 10.0).max(22.0) + 7.0 + name.size().x;
+    let row: f32 = chips.iter().map(|(_, k, n)| chip_w(k, n) + gap).sum::<f32>() - gap;
+    let name = text(&u.kind.name().to_uppercase(), 16.0, bold());
+    let n = game.world.score.kills as usize;
+    let kills = text(&format!("{} {}", fmt_num(n), if n == 1 { "KILL" } else { "KILLS" }), 14.0, bold());
+    let w = row.max(name.size().x + kills.size().x + 40.0).max(270.0) + pad * 2.0;
+    let h = 96.0;
+    let panel = Rect::from_min_size(Pos2::new(free.center().x - w * 0.5, free.bottom() - 28.0 - h), Vec2::new(w, h));
+    p.rect_filled(panel, 9.0, PANEL_BG.to_opaque());
+    let team = team_color32(u.team as usize);
+    p.rect_stroke(panel, 9.0, Stroke::new(1.0_f32, team.linear_multiply(0.6)), egui::StrokeKind::Inside);
+
+    let y = panel.top() + 9.0;
+    p.galley_with_override_text_color(Pos2::new(panel.left() + pad, y), name, team);
+    p.galley_with_override_text_color(Pos2::new(panel.right() - pad - kills.size().x, y + 1.0), kills, ACCENT);
+
+    // Health.
+    let bar = Rect::from_min_size(Pos2::new(panel.left() + pad, panel.top() + 34.0), Vec2::new(w - pad * 2.0, 14.0));
+    let k = (u.hp / s.hp).clamp(0.0, 1.0);
+    p.rect_filled(bar, 4.0, Color32::from_rgb(40, 22, 22));
+    let full = egui::lerp(egui::Rgba::from(Color32::from_rgb(205, 52, 40))..=egui::Rgba::from(Color32::from_rgb(72, 170, 82)), (k * 1.4 - 0.2).clamp(0.0, 1.0));
+    p.rect_filled(Rect::from_min_size(bar.min, Vec2::new(bar.width() * k, bar.height())), 4.0, full);
+    let hp = format!("{} / {}", fmt_num(u.hp.ceil().max(0.0) as usize), fmt_num(s.hp as usize));
+    p.text(bar.center(), Align2::CENTER_CENTER, hp, FontId::new(11.5, bold()), Color32::WHITE);
+
+    // Abilities, each filling up as it recharges.
+    let mut x = panel.center().x - row * 0.5;
+    for (b, key, name) in chips {
+        let r = Rect::from_min_size(Pos2::new(x, panel.top() + 56.0), Vec2::new(chip_w(&key, &name), 30.0));
+        let ready = pilot::charge(&u, b);
+        let on = b == Button::Alt && game.scoped();
+        p.rect_filled(r, 6.0, CARD_BG);
+        if ready < 1.0 {
+            p.rect_filled(Rect::from_min_size(r.min, Vec2::new(r.width() * ready, r.height())), 6.0, Color32::from_rgb(52, 58, 70));
+        }
+        let edge = if on { ACCENT } else if ready >= 1.0 { Color32::from_rgb(86, 94, 110) } else { BORDER };
+        p.rect_stroke(r, 6.0, Stroke::new(1.0_f32, edge), egui::StrokeKind::Inside);
+        let cap = Rect::from_min_size(r.min + Vec2::new(inset, 6.0), Vec2::new((key.size().x + 10.0).max(22.0), 18.0));
+        let bright = ready >= 1.0;
+        p.rect_filled(cap, 4.0, if bright { Color32::from_rgb(222, 226, 232) } else { Color32::from_rgb(92, 98, 110) });
+        p.galley_with_override_text_color(cap.center() - key.size() * 0.5, key, Color32::from_rgb(16, 18, 22));
+        let at = Pos2::new(cap.right() + 7.0, r.center().y - name.size().y * 0.5);
+        p.galley_with_override_text_color(at, name, if bright { TEXT } else { TEXT_DIM });
+        x += r.width() + gap;
+    }
+
+    let release = egui::Button::new(RichText::new("RELEASE").size(12.5).family(bold()).color(TEXT)).fill(PANEL_BG.to_opaque()).stroke(Stroke::new(1.0_f32, BORDER));
+    let clicked = egui::Area::new(egui::Id::new("release_control"))
+        .order(egui::Order::Foreground)
+        .fixed_pos(Pos2::new(panel.right() + 8.0, panel.bottom() - 30.0))
+        .constrain_to(free)
+        .fade_in(false)
+        .show(ctx, |ui| ui.add_sized([78.0, 30.0], release).on_hover_text("Esc").clicked())
+        .inner;
+    if clicked {
+        game.let_go();
+    }
+    h
+}
+
+/// Crosshair, how far the weapon reaches, and who it's locked on to.
+fn sights(ctx: &egui::Context, game: &Game, u: &crate::sim::world::Unit, free: Rect) {
+    let ppp = ctx.pixels_per_point();
+    let to_pt = |px: glam::Vec2| Pos2::new(px.x / ppp, px.y / ppp);
+    let zoom = game.cam.zoom / ppp;
+    let p = ctx.layer_painter(egui::LayerId::background()).with_clip_rect(free);
+    let world = &game.world;
+    let own = to_pt(game.cam.world_to_screen(u.look(world.lag).pos));
+    // Which one it is, in a crowd.
+    let top = own - Vec2::new(0.0, (u.kind.stats().radius * zoom * 1.6).max(7.0) + 5.0);
+    arrow_head(&p, top + Vec2::new(0.0, 1.5), Vec2::Y, 13.0, Color32::from_black_alpha(170));
+    arrow_head(&p, top, Vec2::Y, 10.0, Color32::WHITE);
+
+    if let Some((near, far)) = pilot::reach(u.kind) {
+        let c = own;
+        for r in [near, far] {
+            if r > 0.0 {
+                p.circle_stroke(c, r * zoom, Stroke::new(1.0_f32, Color32::from_white_alpha(34)));
+            }
+        }
+    }
+    let red = Color32::from_rgb(255, 84, 60);
+    if let Some(t) = world.units.get(u.target as usize) {
+        let c = to_pt(game.cam.world_to_screen(t.look(world.lag).pos));
+        let r = (t.kind.stats().radius * zoom * 1.7).max(8.0);
+        for k in 0..4 {
+            let a = (k as f32 + 0.5) * std::f32::consts::FRAC_PI_2;
+            arc(&p, c, r, a - 0.4, a + 0.4, red);
+        }
+    }
+
+    if game.pointer_over_ui || game.tool != Tool::None || game.phase != Phase::Running {
+        return;
+    }
+    ctx.set_cursor_icon(egui::CursorIcon::None);
+    let c = to_pt(game.mouse_px);
+    let ready = pilot::charge(u, Button::Fire);
+    let tick = |d: Vec2, a: f32, b: f32, col: Color32| {
+        p.line_segment([c + d * (a - 1.0), c + d * (b + 1.0)], Stroke::new(3.5_f32, Color32::from_black_alpha(150)));
+        p.line_segment([c + d * a, c + d * b], Stroke::new(1.5_f32, col));
+    };
+    let col = if u.target != crate::sim::NONE { red } else { Color32::WHITE };
+    for d in [Vec2::X, Vec2::Y, -Vec2::X, -Vec2::Y] {
+        tick(d, 5.0, 11.0, col);
+    }
+    p.circle_filled(c, 2.0, Color32::from_black_alpha(150));
+    p.circle_filled(c, 1.2, col);
+    // Not for what's ready again in the blink of an eye.
+    if ready < 1.0 && u.kind.stats().cooldown > 0.3 {
+        let top = -std::f32::consts::FRAC_PI_2;
+        p.circle_stroke(c, 17.0, Stroke::new(3.0_f32, Color32::from_black_alpha(90)));
+        arc(&p, c, 17.0, top, top + std::f32::consts::TAU * ready, Color32::WHITE);
+    }
+    if let Some((at, killed)) = world.score.hit {
+        let age = world.time - at;
+        if age < if killed { 0.35 } else { 0.15 } {
+            for d in [Vec2::new(0.7, 0.7), Vec2::new(-0.7, 0.7), Vec2::new(0.7, -0.7), Vec2::new(-0.7, -0.7)] {
+                tick(d, 8.0, if killed { 18.0 } else { 14.0 }, if killed { red } else { Color32::WHITE });
+            }
+        }
     }
 }
 
@@ -1408,6 +1589,39 @@ mod tests {
         assert!(ctx.wants_keyboard_input());
         click_at(&ctx, &mut g, Pos2::new(700.0, 600.0));
         assert!(!ctx.wants_keyboard_input());
+    }
+
+    #[test]
+    fn take_control_and_release_with_the_buttons() {
+        let (ctx, mut g) = set_up(Tool::None);
+        g.fit_frames = 0;
+        let at = glam::Vec2::splat(500.0);
+        g.world.spawn(Kind::Sniper, 0, at, glam::Vec2::X);
+        g.world.spawn(Kind::Barracks, 1, glam::Vec2::splat(900.0), glam::Vec2::X);
+        g.cam.center = at;
+        g.world.recount();
+        // Below the middle of the map area, where the button will be.
+        let spot = Pos2::new((g.cam.free_min.x + g.cam.free_max.x) * 0.5, 900.0 - 49.0);
+        click_at(&ctx, &mut g, spot);
+        assert!(g.world.hands.is_none(), "not without following anyone");
+        g.world.follow = 0;
+        (0..3).for_each(|_| frame(&ctx, &mut g, vec![]));
+        click_at(&ctx, &mut g, spot);
+        assert!(g.controlled().is_some() && g.phase == Phase::Running);
+        // The panel in its place doesn't get in the way of shooting.
+        frame(&ctx, &mut g, vec![Event::PointerMoved(spot)]);
+        frame(&ctx, &mut g, vec![]);
+        assert!(!ctx.is_pointer_over_area());
+        // Every kind's panel fits between the side panels.
+        for kind in Kind::ALL.into_iter().filter(|k| pilot::can_control(*k)) {
+            g.world.units[0].kind = kind;
+            (0..3).for_each(|_| frame(&ctx, &mut g, vec![]));
+            let r = ctx.memory(|m| m.area_rect(egui::Id::new("release_control"))).unwrap();
+            assert!(r.right() <= g.cam.free_max.x, "{kind:?}: {r}");
+        }
+        let r = ctx.memory(|m| m.area_rect(egui::Id::new("release_control"))).unwrap();
+        click_at(&ctx, &mut g, r.center());
+        assert!(g.controlled().is_none() && g.followed().is_some());
     }
 
     #[test]

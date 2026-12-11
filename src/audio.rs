@@ -844,6 +844,10 @@ impl Audio {
             }
             // Only shots make it sound like a battle.
             count += (e.kind != SoundKind::Splat) as usize;
+            if e.own {
+                self.play(e, a, b, center, size, zoom_att);
+                continue;
+            }
             if own_rate(e.kind).is_some() {
                 let t = &mut self.own_tokens[e.kind as usize];
                 if *t >= 1.0 {

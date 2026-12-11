@@ -1,5 +1,7 @@
 //! The battle world: units, defenses, combat resolution.
 
+#[path = "pilot.rs"]
+pub mod pilot;
 #[path = "trucks.rs"]
 mod trucks;
 #[path = "zeus.rs"]
@@ -50,9 +52,9 @@ const HOLD_PATIENCE: f32 = 25.0;
 pub struct Unit {
     pub pos: Vec2,
     pub vel: Vec2,
-    /// Unit facing vector. Trucks: where the weapon on the back points.
+    /// Unit facing vector. Trucks and tanks: where the gun points.
     pub dir: Vec2,
-    /// Trucks: the way the truck itself points (an angle).
+    /// Trucks and tanks: the way the vehicle itself points (an angle).
     pub hull: f32,
     pub hp: f32,
     pub cooldown: f32,
@@ -367,12 +369,46 @@ pub enum SoundKind {
 pub struct SoundEvent {
     pub pos: Vec2,
     pub kind: SoundKind,
+    /// The player's own doing: always to be heard.
+    pub own: bool,
 }
 
 const MAX_SOUND_EVENTS: usize = 100_000;
 
+fn attack_sound(kind: Kind) -> SoundKind {
+    match kind {
+        Kind::Sniper => SoundKind::Sniper,
+        Kind::Heavy => SoundKind::Lmg,
+        Kind::Medic | Kind::Scout => SoundKind::Pistol,
+        Kind::Swordsman => SoundKind::Clash,
+        Kind::Infantry => SoundKind::Rifle,
+        Kind::Tank => SoundKind::Cannon,
+        Kind::Rocket => SoundKind::Rocket,
+        Kind::MortarNest | Kind::MortarTruck => SoundKind::Mortar,
+        Kind::MgNest | Kind::MgTruck => SoundKind::Lmg,
+        Kind::Engineer => SoundKind::Pistol,
+        Kind::Flash => SoundKind::Punch,
+        Kind::Reaper => SoundKind::Clash,
+        Kind::Shardbearer => SoundKind::Cleave,
+        Kind::Zeus => SoundKind::Thunder,
+        Kind::Shotgunner => SoundKind::Shotgun,
+        Kind::Barracks | Kind::Bomber | Kind::Flag => SoundKind::Rifle,
+    }
+}
+
+/// Where a shot goes and what it does there; see the same fields of `Tracer`.
+struct Shot {
+    to: Vec2,
+    target: u32,
+    dmg: f32,
+    wall: u32,
+    live: bool,
+}
+
 enum Ev {
     Fire { shooter: u32, target: u32 },
+    /// The player's shot, at a spot instead of at someone.
+    Shoot { shooter: u32, at: Vec2 },
     Heal { target: u32, amount: f32 },
     Wall { cell: u32, dmg: f32, pos: Vec2 },
     /// Tank firing point-blank at the wall in its way.
@@ -383,13 +419,14 @@ enum Ev {
     Build { cell: u32, tile: u8 },
     /// Flash strike; `mass` = infinite mass punch.
     Punch { shooter: u32, target: u32, mass: bool },
-    Lightning { shooter: u32, target: u32 },
+    /// `at`: where it goes if there's no `target` (NONE).
+    Lightning { shooter: u32, target: u32, at: Vec2 },
     /// Speedster lightning trail from a step of movement.
     Streak { from: Vec2, to: Vec2, team: u8 },
     /// Reaper landing from a leap.
     Slam { pos: Vec2, team: u8 },
     /// Zeus: a thrown bolt, a storm, a thunderclap, a trip by lightning.
-    Thunderbolt { shooter: u32, target: u32 },
+    Thunderbolt { shooter: u32, target: u32, at: Vec2 },
     Storm { pos: Vec2, team: u8 },
     Clap { shooter: u32 },
     Ride { from: Vec2, to: Vec2, team: u8 },
@@ -505,6 +542,12 @@ pub struct World {
     pub rev: u64,
     /// The unit the camera follows (kept valid across compaction), or NONE.
     pub follow: u32,
+    /// What the player has the followed unit do, while they control it, and
+    /// how it's going.
+    pub hands: Option<pilot::Hands>,
+    pub score: pilot::Score,
+    /// What happens right now is the player's doing.
+    by_player: bool,
     /// Indices of every barracks (rebuilt by recount, extended by spawn).
     barracks: Vec<u32>,
     /// The same for flags.
@@ -562,6 +605,8 @@ struct Ctx<'a> {
     learned: [u8; MAX_TEAMS],
     scouts: &'a [u32],
     scouted: &'a [f32],
+    /// The unit the player controls, or NONE.
+    driven: u32,
 }
 
 impl Default for World {
@@ -599,6 +644,9 @@ impl World {
             sounds: Vec::new(),
             rev: 0,
             follow: NONE,
+            hands: None,
+            score: Default::default(),
+            by_player: false,
             barracks: Vec::new(),
             flags: Vec::new(),
             bmap: vec![NONE; NAV_W * NAV_W],
@@ -658,7 +706,7 @@ impl World {
             task_cell: 0,
             special: 0.0,
             garrison: EMPTY_GARRISON,
-            rate: self.place_rate,
+            rate: if kind == Kind::Barracks { self.place_rate } else { 0.0 },
             cap: self.place_cap,
             home: NONE,
             squad: NONE,
@@ -1031,6 +1079,7 @@ impl World {
 
     pub fn clear_all(&mut self) {
         self.follow = NONE;
+        self.hands = None;
         self.units.clear();
         self.squads.clear();
         self.place_intel = true;
@@ -1063,6 +1112,7 @@ impl World {
     pub fn restore(&mut self, s: &Snapshot) {
         let v = self.walls.version;
         self.follow = NONE;
+        self.hands = None;
         self.units = s.units.clone();
         self.squads = s.squads.clone();
         self.walls = s.walls.clone();
@@ -1207,6 +1257,8 @@ impl World {
         // and emits events that are applied serially afterwards.
         let n = self.units.len();
         self.next.resize(n, Unit::default());
+        let driven = self.driven();
+        let mut own = Vec::new();
         let events: Vec<Vec<Ev>> = {
             let ctx = Ctx {
                 units: &self.units,
@@ -1227,9 +1279,11 @@ impl World {
                 learned: self.learned,
                 scouts: &self.scouts,
                 scouted: &self.scouted,
+                driven,
             };
             const CHUNK: usize = 512;
-            self.next
+            let events = self
+                .next
                 .par_chunks_mut(CHUNK)
                 .enumerate()
                 .map(|(ci, out)| {
@@ -1240,7 +1294,11 @@ impl World {
                     }
                     ev
                 })
-                .collect()
+                .collect();
+            if let (Some(hands), Some(n)) = (&self.hands, self.next.get_mut(driven as usize)) {
+                *n = pilot::think(driven as usize, &ctx, hands, &mut own);
+            }
+            events
         };
         std::mem::swap(&mut self.units, &mut self.next);
 
@@ -1249,6 +1307,9 @@ impl World {
                 self.apply(e);
             }
         }
+        self.by_player = true;
+        own.into_iter().for_each(|e| self.apply(e));
+        self.by_player = false;
 
         self.run_barracks(dt);
         self.run_storms(dt);
@@ -1444,10 +1505,10 @@ impl World {
                     .get(u.target as usize)
                     .filter(|t| t.pos.distance(u.pos) <= t.kind.stats().radius + s.radius + s.range + 0.5)
                     .map_or(NONE, |_| u.target);
-                if self.sounds.len() < MAX_SOUND_EVENTS {
-                    self.sounds.push(SoundEvent { pos: u.pos, kind: SoundKind::Explosion });
-                }
+                self.sound(u.pos, SoundKind::Explosion);
+                self.by_player = i as u32 == self.driven();
                 self.blast(u.pos, s.splash, s.damage, u.team, s.pierce, direct, Hit::Vest);
+                self.by_player = false;
                 for k in 0..5 {
                     let (off, size) = if k == 0 { (0.0, 3.0) } else { (rr(&mut self.rng, 1.2, 3.2), rr(&mut self.rng, 1.0, 2.0)) };
                     let dir = Vec2::from_angle(self.rng.f32() * std::f32::consts::TAU);
@@ -1556,28 +1617,36 @@ impl World {
         }
     }
 
+    /// The unit the player controls, or NONE.
+    pub fn driven(&self) -> u32 {
+        if self.hands.is_some() { self.follow } else { NONE }
+    }
+
+    fn sound(&mut self, pos: Vec2, kind: SoundKind) {
+        if self.sounds.len() < MAX_SOUND_EVENTS {
+            self.sounds.push(SoundEvent { pos, kind, own: self.by_player });
+        }
+    }
+
     fn apply(&mut self, e: Ev) {
         match e {
             Ev::Fire { shooter, target } => self.fire(shooter as usize, target as usize),
+            Ev::Shoot { shooter, at } => self.shoot(shooter as usize, at),
             Ev::Shell { shooter, cell } => {
                 let u = self.units[shooter as usize];
                 let s = u.kind.stats();
-                if self.sounds.len() < MAX_SOUND_EVENTS {
-                    self.sounds.push(SoundEvent { pos: u.pos, kind: SoundKind::Cannon });
-                }
+                self.sound(u.pos, SoundKind::Cannon);
                 let center = Vec2::new((cell as usize % NAV_W) as f32 + 0.5, (cell as usize / NAV_W) as f32 + 0.5) * CELL;
                 self.explode(center - u.dir * CELL * 0.4, s.splash, s.damage, u.team, s.pierce, NONE);
             }
             Ev::Punch { shooter, target, mass } => self.punch(shooter as usize, target as usize, mass),
-            Ev::Lightning { shooter, target } => self.lightning(shooter as usize, target as usize),
-            Ev::Thunderbolt { shooter, target } => self.thunderbolt(shooter as usize, target as usize),
+            Ev::Lightning { shooter, target, at } => self.lightning(shooter as usize, target, at),
+            Ev::Thunderbolt { shooter, target, at } => self.thunderbolt(shooter as usize, target, at),
             Ev::Storm { pos, team } => self.call_storm(pos, team),
             Ev::Clap { shooter } => self.thunderclap(shooter as usize),
             Ev::Ride { from, to, team } => self.ride(from, to, team),
             Ev::Slam { pos, team } => {
-                if self.sounds.len() < MAX_SOUND_EVENTS {
-                    self.sounds.push(SoundEvent { pos, kind: SoundKind::Slam });
-                }
+                self.sound(pos, SoundKind::Slam);
                 self.blast(pos, SLAM_RADIUS, SLAM_DMG, team, 0.2, NONE, Hit::Ranged);
             }
             Ev::Streak { from, to, team } => {
@@ -1598,6 +1667,8 @@ impl World {
                         pierce: 0.0,
                         scout: false,
                         style: 3,
+                        live: false,
+                        own: false,
                     });
                 }
             }
@@ -1734,30 +1805,10 @@ impl World {
         let d = delta.length().max(1e-3);
         let dir = delta / d;
 
-        if self.sounds.len() < MAX_SOUND_EVENTS {
-            let kind = match su.kind {
-                Kind::Sniper => SoundKind::Sniper,
-                Kind::Heavy => SoundKind::Lmg,
-                Kind::Medic | Kind::Scout => SoundKind::Pistol,
-                Kind::Swordsman => SoundKind::Clash,
-                Kind::Infantry => SoundKind::Rifle,
-                Kind::Tank => SoundKind::Cannon,
-                Kind::Rocket => SoundKind::Rocket,
-                Kind::MortarNest | Kind::MortarTruck => SoundKind::Mortar,
-                Kind::MgNest | Kind::MgTruck => SoundKind::Lmg,
-                Kind::Engineer => SoundKind::Pistol,
-                Kind::Flash => SoundKind::Punch,
-                Kind::Reaper => SoundKind::Clash,
-                Kind::Shardbearer => SoundKind::Cleave,
-                Kind::Zeus => SoundKind::Thunder,
-                Kind::Shotgunner => SoundKind::Shotgun,
-                Kind::Barracks | Kind::Bomber | Kind::Flag => SoundKind::Rifle,
-            };
-            self.sounds.push(SoundEvent { pos: su.pos, kind });
-        }
+        self.sound(su.pos, attack_sound(su.kind));
 
         if su.kind == Kind::Shotgunner {
-            self.buckshot(s, t, dir);
+            self.buckshot(s, t as u32, dir);
             return;
         }
         if st.melee && su.kind.cleave() > 1 {
@@ -1823,7 +1874,110 @@ impl World {
         };
         // Shells deal their damage through the explosion, wherever they land.
         let dmg = if st.splash > 0.0 { st.damage * rr(&mut self.rng, 0.9, 1.1) } else { dmg };
+        self.launch(&su, muzzle, Shot { to, target, dmg, wall, live: false });
+    }
 
+    /// The player's shot: it goes where they point, and hits whoever it meets.
+    /// Shells come down there; bullets fly on as far as they go.
+    fn shoot(&mut self, s: usize, at: Vec2) {
+        let su = self.units[s];
+        let st = su.kind.stats();
+        if su.hp <= 0.0 {
+            return;
+        }
+        self.sound(su.pos, attack_sound(su.kind));
+        let d = at.distance(su.pos);
+        if su.kind == Kind::Shotgunner {
+            self.buckshot(s, NONE, (at - su.pos).normalize_or(su.dir));
+            return;
+        }
+        let dmg = st.damage * rr(&mut self.rng, 0.85, 1.15);
+        let muzzle = muzzle_of(&su);
+        if st.indirect {
+            let off = Vec2::from_angle(self.rng.f32() * TAU) * self.rng.f32() * 1.5;
+            let to = su.pos + (at - su.pos).normalize_or(su.dir) * d.clamp(st.min_range, st.range) + off;
+            self.launch(&su, muzzle, Shot { to, target: NONE, dmg, wall: NONE, live: false });
+            return;
+        }
+        // Somebody or something closer than the end of the barrel.
+        let blocked = self.first_met(su.team, su.pos, muzzle).is_some();
+        let from = if blocked { su.pos } else { muzzle };
+        let near = d < from.distance(su.pos) + 2.0;
+        let aim = if near { su.dir } else { (at - from).normalize_or(su.dir) };
+        let off = (rr(&mut self.rng, -1.0, 1.0) + rr(&mut self.rng, -1.0, 1.0)) * 0.5 * pilot::spread(su.kind);
+        let far = if st.splash > 0.0 { at.distance(from).min(st.range) } else { st.range };
+        let to = from + Vec2::from_angle(off).rotate(aim) * far;
+        self.launch(&su, from, Shot { to, target: NONE, dmg, wall: NONE, live: true });
+    }
+
+    /// The first enemy of `team` or wall on the way from `a` to `b`: where, and
+    /// the unit or the wall cell (the other is NONE).
+    fn first_met(&self, team: u8, a: Vec2, b: Vec2) -> Option<(Vec2, u32, u32)> {
+        let len = a.distance(b);
+        let dir = (b - a).try_normalize()?;
+        let (mut dist, mut unit, mut wall) = (len, NONE, NONE);
+        let mut d = 0.0;
+        while d <= len {
+            let (x, y) = Walls::cell_of(a + dir * d);
+            if Walls::in_bounds(x, y) && blocks_los(self.walls.get(x, y)) {
+                (dist, wall) = (d, (y as usize * NAV_W + x as usize) as u32);
+                break;
+            }
+            d += CELL * 0.1;
+        }
+        // Troops are up to this big, and have moved since the grid was made.
+        let wide = Vec2::splat(4.0);
+        let ((x0, y0), (x1, y1)) = (Walls::cell_of(a.min(b) - wide), Walls::cell_of(a.max(b) + wide));
+        for y in y0.max(0)..=y1.min(NAV_W as i32 - 1) {
+            for x in x0.max(0)..=x1.min(NAV_W as i32 - 1) {
+                for &j in self.cgrid.cell(y as usize * NAV_W + x as usize) {
+                    let Some(u) = self.units.get(j as usize).filter(|u| u.team != team && u.hp > 0.0) else { continue };
+                    let at = u.pos - a;
+                    let (along, off) = (at.dot(dir), at.perp_dot(dir));
+                    let r = u.kind.stats().radius + 0.15;
+                    if off.abs() >= r {
+                        continue;
+                    }
+                    let half = (r * r - off * off).sqrt();
+                    if along + half > 0.0 && along - half < dist {
+                        (dist, unit, wall) = ((along - half).max(0.0), j, NONE);
+                    }
+                }
+            }
+        }
+        (unit != NONE || wall != NONE).then(|| (a + dir * dist, unit, wall))
+    }
+
+    /// Stop a live shot at whatever it came across in the last `dt`.
+    fn meet(&mut self, tr: &mut Tracer, dt: f32) {
+        let on = |t: f32| tr.from.lerp(tr.to, (t / tr.dur).clamp(0.0, 1.0));
+        let Some((at, unit, wall)) = self.first_met(tr.team, on(tr.t - dt), on(tr.t)) else { return };
+        let dir = (tr.to - tr.from).normalize_or_zero();
+        tr.to = at;
+        tr.dur = tr.t;
+        tr.target = unit;
+        tr.wall = wall;
+        if tr.splash > 0.0 {
+            return;
+        }
+        if let Some(u) = self.units.get(unit as usize) {
+            let cover = self.walls.cover(u.pos, dir).filter(|_| self.rng.f32() > 0.45);
+            if let Some(cell) = cover {
+                (tr.target, tr.wall) = (NONE, cell as u32);
+                tr.dmg *= 0.5;
+            } else {
+                tr.dmg *= 1.0 - u.kind.stats().armor * (1.0 - tr.pierce);
+            }
+        } else {
+            tr.dmg *= 0.5;
+        }
+    }
+
+    /// Send a shot on its way, with everything there is to see of it.
+    fn launch(&mut self, su: &Unit, from: Vec2, shot: Shot) {
+        let st = su.kind.stats();
+        let muzzle = muzzle_of(su);
+        let Shot { to, target, dmg, wall, live } = shot;
         let style = match su.kind {
             Kind::Rocket => 1,
             Kind::MortarNest | Kind::MortarTruck => 2,
@@ -1840,9 +1994,9 @@ impl World {
             _ => (0.06, [2.3, 1.7, 0.85], 5.0),
         };
         if self.tracers.len() < MAX_TRACERS {
-            let dist = muzzle.distance(to);
+            let dist = from.distance(to);
             self.tracers.push(Tracer {
-                from: muzzle,
+                from,
                 to,
                 t: 0.0,
                 dur: (dist / st.bullet_speed).max(0.016),
@@ -1857,6 +2011,8 @@ impl World {
                 pierce: st.pierce,
                 scout: su.kind == Kind::Scout,
                 style,
+                live,
+                own: self.by_player,
             });
         }
         if matches!(su.kind, Kind::Rocket | Kind::MortarNest | Kind::MortarTruck) {
@@ -1949,7 +2105,7 @@ impl World {
     /// A shotgun blast: every pellet flies its own way and hits the first enemy
     /// (or wall) on it. All of them find a target up close; further out they
     /// spread over whoever stands around it.
-    fn buckshot(&mut self, s: usize, t: usize, aim: Vec2) {
+    fn buckshot(&mut self, s: usize, t: u32, aim: Vec2) {
         let su = self.units[s];
         let st = su.kind.stats();
         let far = st.range + st.radius + 2.0;
@@ -1963,11 +2119,13 @@ impl World {
                 near.push((j, u.pos - su.pos, u.kind.stats().radius));
             }
         };
-        consider(t as u32, &self.units[t]);
+        if let Some(u) = self.units.get(t as usize) {
+            consider(t, u);
+        }
         for y in y0.max(0)..=y1.min(NAV_W as i32 - 1) {
             for x in x0.max(0)..=x1.min(NAV_W as i32 - 1) {
                 for &j in self.cgrid.cell(y as usize * NAV_W + x as usize) {
-                    if let Some(u) = self.units.get(j as usize).filter(|_| j as usize != t) {
+                    if let Some(u) = self.units.get(j as usize).filter(|_| j != t) {
                         consider(j, u);
                     }
                 }
@@ -2027,6 +2185,8 @@ impl World {
                     pierce: st.pierce,
                     scout: false,
                     style: 0,
+                    live: false,
+                    own: self.by_player,
                 });
             }
         }
@@ -2134,9 +2294,7 @@ impl World {
             // Infinite mass punch: struck at near light speed, armor is irrelevant.
             self.damage_unit(t, IMP_DMG, su.team, dir, Hit::Speedster);
             self.blast_fx(tu.pos, 2.5, false);
-            if self.sounds.len() < MAX_SOUND_EVENTS {
-                self.sounds.push(SoundEvent { pos: tu.pos, kind: SoundKind::Explosion });
-            }
+            self.sound(tu.pos, SoundKind::Explosion);
         } else {
             // A super-speed flurry: the target, plus whoever else is within
             // arm's reach gets hit in the same instant.
@@ -2170,9 +2328,7 @@ impl World {
                 self.damage_unit(j, dmg, su.team, (o.pos - su.pos).normalize_or_zero(), Hit::Speedster);
             }
         }
-        if self.sounds.len() < MAX_SOUND_EVENTS {
-            self.sounds.push(SoundEvent { pos: su.pos, kind: SoundKind::Punch });
-        }
+        self.sound(su.pos, SoundKind::Punch);
         let c = team_lightning(su.team);
         let contact = su.pos + dir * (su.kind.stats().radius + 0.3);
         for _ in 0..3 {
@@ -2192,17 +2348,19 @@ impl World {
     }
 
     /// Speedster throws lightning: an instant bolt that blasts a small area.
-    fn lightning(&mut self, s: usize, t: usize) {
+    fn lightning(&mut self, s: usize, t: u32, at: Vec2) {
         let su = self.units[s];
-        let tu = self.units[t];
-        if tu.hp <= 0.0 || su.hp <= 0.0 {
+        let tu = self.units.get(t as usize);
+        if tu.is_some_and(|tu| tu.hp <= 0.0) || su.hp <= 0.0 {
             return;
         }
+        let at = tu.map_or(at, |tu| tu.pos);
+        let hit = if tu.is_some_and(|tu| tu.kind == Kind::Zeus) { Hit::Bolt } else { Hit::Speedster };
         let c = team_lightning(su.team);
         if self.tracers.len() < MAX_TRACERS {
             self.tracers.push(Tracer {
                 from: su.pos,
-                to: tu.pos,
+                to: at,
                 t: 0.0,
                 dur: 0.25,
                 target: NONE,
@@ -2216,13 +2374,13 @@ impl World {
                 pierce: 0.0,
                 scout: false,
                 style: 3,
+                live: false,
+                own: false,
             });
         }
-        if self.sounds.len() < MAX_SOUND_EVENTS {
-            self.sounds.push(SoundEvent { pos: tu.pos, kind: SoundKind::Zap });
-        }
+        self.sound(at, SoundKind::Zap);
         self.fx.spawn(Particle {
-            pos: tu.pos,
+            pos: at,
             vel: Vec2::ZERO,
             life: 0.16,
             max_life: 0.16,
@@ -2232,8 +2390,7 @@ impl World {
             color: [c[0], c[1], c[2], 1.0],
             kind: PKind::Glow,
         });
-        let hit = if tu.kind == Kind::Zeus { Hit::Bolt } else { Hit::Speedster };
-        self.blast(tu.pos, LIGHTNING_SPLASH, LIGHTNING_DMG, su.team, 0.5, t as u32, hit);
+        self.blast(at, LIGHTNING_SPLASH, LIGHTNING_DMG, su.team, 0.5, t, hit);
     }
 
     fn damage_unit(&mut self, t: usize, dmg: f32, from_team: u8, dir: Vec2, hit: Hit) {
@@ -2306,6 +2463,9 @@ impl World {
         }
         if killed {
             self.kills[from_team as usize] += 1;
+        }
+        if self.by_player {
+            self.score.hit(self.time, killed);
         }
         if hit == Hit::Soul && killed {
             // Eyes burn out: two wisps of dark smoke (blood still shows, so
@@ -2381,9 +2541,14 @@ impl World {
         }
         u.hp -= dmg;
         u.hit = 1.0;
-        if u.hp > 0.0 {
+        let standing = u.hp > 0.0;
+        if self.by_player {
+            self.score.hit(self.time, false);
+        }
+        if standing {
             return;
         }
+        let u = &mut self.units[t];
         u.hp = u.kind.stats().hp;
         u.team = from_team;
         u.flash = 1.0;
@@ -2424,8 +2589,12 @@ impl World {
                     kind: PKind::Smoke,
                 });
             }
+            if trs[i].live {
+                self.meet(&mut trs[i], dt);
+            }
             if trs[i].t >= trs[i].dur {
                 let tr = trs.swap_remove(i);
+                self.by_player = tr.own;
                 let dir = (tr.to - tr.from).normalize_or_zero();
                 if tr.style < 3 && !tr.scout {
                     self.under_fire(tr.to, NEAR_MISS, tr.team);
@@ -2479,6 +2648,7 @@ impl World {
                         });
                     }
                 }
+                self.by_player = false;
             } else {
                 i += 1;
             }
@@ -2509,9 +2679,7 @@ impl World {
     /// Shell impact: damages enemy troops and defenses in a radius.
     /// `direct`: the unit the shot hit squarely (takes full damage), or NONE.
     fn explode(&mut self, at: Vec2, radius: f32, dmg: f32, team: u8, pierce: f32, direct: u32) {
-        if self.sounds.len() < MAX_SOUND_EVENTS {
-            self.sounds.push(SoundEvent { pos: at, kind: SoundKind::Explosion });
-        }
+        self.sound(at, SoundKind::Explosion);
         self.blast(at, radius, dmg, team, pierce, direct, Hit::Ranged);
     }
 
@@ -2674,9 +2842,7 @@ impl World {
             self.losses[u.team as usize] += 1;
             if u.kind == Kind::Barracks {
                 self.blast_fx(u.pos, 5.0, false);
-                if self.sounds.len() < MAX_SOUND_EVENTS {
-                    self.sounds.push(SoundEvent { pos: u.pos, kind: SoundKind::Explosion });
-                }
+                self.sound(u.pos, SoundKind::Explosion);
                 for k in 0..3 {
                     let off = Vec2::from_angle(k as f32 * 2.1 + self.rng.f32()) * 1.6;
                     self.fx.decal(Decal {
@@ -2692,9 +2858,7 @@ impl World {
             }
             if u.kind.is_vehicle() {
                 self.blast_fx(u.pos, u.kind.stats().radius * 2.2, false);
-                if self.sounds.len() < MAX_SOUND_EVENTS {
-                    self.sounds.push(SoundEvent { pos: u.pos, kind: SoundKind::Explosion });
-                }
+                self.sound(u.pos, SoundKind::Explosion);
                 self.fx.decal(Decal {
                     pos: u.pos,
                     size: u.kind.stats().radius * 2.1,
@@ -2705,9 +2869,7 @@ impl World {
                 });
                 continue;
             }
-            if self.sounds.len() < MAX_SOUND_EVENTS {
-                self.sounds.push(SoundEvent { pos: u.pos, kind: SoundKind::Splat });
-            }
+            self.sound(u.pos, SoundKind::Splat);
             let tc = TEAM_COLORS[u.team as usize];
             let s = u.kind.stats();
             self.fx.decal(Decal {
@@ -3150,7 +3312,7 @@ fn think_flash(i: usize, c: &Ctx, ev: &mut Vec<Ev>) -> Unit {
     let dirv = delta / d;
     n.dir = dirv;
     if !tu.kind.is_machine() && n.special <= 0.0 && (LIGHTNING_MIN..=LIGHTNING_RANGE).contains(&d) {
-        ev.push(Ev::Lightning { shooter: i as u32, target: tgt });
+        ev.push(Ev::Lightning { shooter: i as u32, target: tgt, at: tu.pos });
         n.special = LIGHTNING_COOLDOWN;
         n.flash = 1.0;
         return n;
@@ -3530,9 +3692,161 @@ fn keep_slot(c: &Ctx, u: &Unit, q: &Squad) -> Vec2 {
     c.flow.dir(way, u.pos, c.walls).map_or(Vec2::ZERO, |d| d * speed)
 }
 
+/// Move a step, `desired` being the velocity it wants: around and past everyone
+/// else (`marching`: without waiting for whoever is ahead), and never through
+/// buildings or walls. Returns the wall cell it ran into, if any.
+fn travel(i: usize, c: &Ctx, n: &mut Unit, mut desired: Vec2, marching: bool, ev: &mut Vec<Ev>) -> Option<usize> {
+    let u = &c.units[i];
+    let s = u.kind.stats();
+    let dt = c.dt;
+    let lunging = n.task == TASK_LUNGE;
+    let is_tank = u.kind == Kind::Tank;
+    let drives = u.kind.is_vehicle();
+    // Tanks and plate-wearers trample wire.
+    let tramples = is_tank || matches!(u.kind, Kind::Shardbearer | Kind::Zeus);
+
+    // ---- separation from neighbours (allies and enemies)
+    let (cx, cy) = Walls::cell_of(u.pos);
+    let mut push = Vec2::ZERO;
+    // Something in the way that won't budge (a nest, a flag, a friend standing
+    // there, a tank): offset from it.
+    let mut post_ahead: Option<Vec2> = None;
+    // How fast the friends right in front are getting along.
+    let heading = desired.try_normalize();
+    let queues = heading.filter(|_| !marching);
+    let gap = if queues.is_some() { YIELD_GAP } else { 0.0 };
+    let mut pace = f32::MAX;
+    let (near, most) = if drives { (2, 400) } else { (1, 100) };
+    let footing = firmness(u);
+    let mut checked = 0;
+    'outer: for yy in (cy - near)..=(cy + near) {
+        for xx in (cx - near)..=(cx + near) {
+            if !Walls::in_bounds(xx, yy) {
+                continue;
+            }
+            for &j in c.cgrid.cell(yy as usize * NAV_W + xx as usize) {
+                if j as usize == i {
+                    continue;
+                }
+                checked += 1;
+                if checked > most {
+                    break 'outer;
+                }
+                let o = &c.units[j as usize];
+                let mut min = s.radius + o.kind.stats().radius;
+                // (Nobody backs off from the player, who stops on contact.)
+                if drives && o.kind.is_vehicle() && j != c.driven {
+                    min += TANK_GAP;
+                }
+                let dv = u.pos - o.pos;
+                let d2 = dv.length_squared();
+                if d2 >= (min + gap) * (min + gap) {
+                    continue;
+                }
+                if let Some(dir) = queues.filter(|_| o.team == u.team) {
+                    let front = -dv.dot(dir);
+                    if front > 0.0 && front * front > 0.5 * d2 {
+                        if stands(o) {
+                            post_ahead = Some(dv);
+                        } else {
+                            pace = pace.min(o.vel.dot(dir).max(0.0));
+                        }
+                    }
+                }
+                if d2 < min * min {
+                    if o.kind.is_static() && dv.dot(desired) < 0.0 {
+                        post_ahead = Some(dv);
+                    }
+                    let other = firmness(o);
+                    // Tanks do nudge each other along, or the first to stop in
+                    // a breach would keep the rest out.
+                    let w = if drives && o.kind.is_vehicle() { 1.0 } else { other / (footing + other) * 2.0 };
+                    if d2 > 1e-10 {
+                        let l = d2.sqrt();
+                        push += dv / l * (min - l) * w;
+                    } else {
+                        let a = (i as f32) * 2.399;
+                        push += Vec2::new(a.cos(), a.sin()) * 0.05;
+                    }
+                }
+            }
+        }
+    }
+    // Wait behind friends instead of walking into their backs, but keep
+    // edging forward: whoever isn't moving at all is there to stay.
+    if !lunging {
+        desired = desired.clamp_length_max(pace.max(s.speed * EDGE));
+    }
+
+    // ---- integrate velocity
+    let mult = if c.walls.at(u.pos) == 3 && !tramples { 0.35 } else { 1.0 };
+    if lunging {
+        // A plate-powered bound: full speed at once.
+        n.vel = desired;
+    } else {
+        let a = 1.0 - (-dt * if u.kind.is_truck() { 3.0 } else { 9.0 }).exp();
+        n.vel = n.vel.lerp(desired * mult, a);
+    }
+    let mut p = u.pos + n.vel * dt;
+
+    // Blocked by the crowd ahead: slide sideways around it instead of shoving
+    // straight into the backs in front. Fronts widen into lines rather than
+    // the whole army funnelling into one long column. The player picks their
+    // own way around.
+    if let Some(dd) = heading.filter(|_| i as u32 != c.driven) {
+        let back = push.dot(dd);
+        if back < 0.0 {
+            let perp = Vec2::new(-dd.y, dd.x);
+            let lat = push.dot(perp);
+            let sign = if lat.abs() > 0.02 { lat.signum() } else if u.seed & 1 == 0 { 1.0 } else { -1.0 };
+            push += perp * sign * (-back) * 1.6;
+        }
+    }
+    // Cap the shove per step: a dense crowd summing dozens of overlaps could
+    // throw a unit a long way at once (jitter, columns, popping through cover).
+    let shove = push * 0.45;
+    let max_shove = s.radius * 0.35;
+    p += if shove.length_squared() > max_shove * max_shove { shove.normalize() * max_shove } else { shove };
+    // Step around it, on whichever side is closer.
+    if let (Some(dv), Some(dir)) = (post_ahead, heading) {
+        let side = dir.perp_dot(dv);
+        let sign = if side.abs() > 1e-3 { side.signum() } else if u.seed & 1 == 0 { 1.0 } else { -1.0 };
+        p += dir.perp() * sign * s.speed * 0.8 * dt;
+    }
+
+    // ---- buildings: solid, never pushed
+    p = outside_buildings(i, c, p, s.radius);
+
+    // ---- walls
+    let (p2, hit) = c.walls.collide(u.pos, p, if u.kind.is_truck() { trucks::WIDTH } else { s.radius });
+    p = p2;
+    if is_tank && desired != Vec2::ZERO {
+        // Tanks grind through whatever they drive into and flatten wire.
+        let ahead = p + trucks::hull_dir(n) * s.radius;
+        for (q, mult) in [(p, 3.0), (ahead, 3.0)] {
+            let (wx, wy) = Walls::cell_of(q);
+            if Walls::in_bounds(wx, wy) {
+                let cell = wy as usize * NAV_W + wx as usize;
+                if c.walls.tile[cell] == 3 {
+                    ev.push(Ev::Wall { cell: cell as u32, dmg: s.wall_damage * mult * dt, pos: q });
+                }
+            }
+        }
+        if let Some(cell) = hit {
+            ev.push(Ev::Wall { cell: cell as u32, dmg: s.wall_damage * dt, pos: (cell_center(cell) + p) * 0.5 });
+        }
+    }
+    n.pos = p;
+    hit
+}
+
 /// One unit's decision + movement for this tick. Pure function of the
 /// previous world state.
 fn think(i: usize, c: &Ctx, ev: &mut Vec<Ev>) -> Unit {
+    if i as u32 == c.driven {
+        // Up to the player, see pilot::think.
+        return c.units[i];
+    }
     match c.units[i].kind {
         Kind::Flash => return think_flash(i, c, ev),
         Kind::Zeus => return zeus::think(i, c, ev),
@@ -4008,160 +4322,21 @@ fn think(i: usize, c: &Ctx, ev: &mut Vec<Ev>) -> Unit {
     let mut breach = None;
     if u.kind.is_static() {
         n.vel = Vec2::ZERO;
-    } else {
-    let is_tank = u.kind == Kind::Tank;
-    let drives = u.kind.is_vehicle();
-    // Tanks and plate-wearers trample wire.
-    let tramples = is_tank || u.kind == Kind::Shardbearer;
-
-    // ---- separation from neighbours (allies and enemies)
-    let (cx, cy) = Walls::cell_of(u.pos);
-    let mut push = Vec2::ZERO;
-    // Something in the way that won't budge (a nest, a flag, a friend standing
-    // there, a tank): offset from it.
-    let mut post_ahead: Option<Vec2> = None;
-    // How fast the friends right in front are getting along.
-    let heading = desired.try_normalize();
-    let queues = heading.filter(|_| squad.is_none());
-    let gap = if queues.is_some() { YIELD_GAP } else { 0.0 };
-    let mut pace = f32::MAX;
-    let (near, most) = if drives { (2, 400) } else { (1, 100) };
-    let footing = firmness(u);
-    let mut checked = 0;
-    'outer: for yy in (cy - near)..=(cy + near) {
-        for xx in (cx - near)..=(cx + near) {
-            if !Walls::in_bounds(xx, yy) {
-                continue;
-            }
-            for &j in c.cgrid.cell(yy as usize * NAV_W + xx as usize) {
-                if j as usize == i {
-                    continue;
-                }
-                checked += 1;
-                if checked > most {
-                    break 'outer;
-                }
-                let o = &c.units[j as usize];
-                let mut min = s.radius + o.kind.stats().radius;
-                if drives && o.kind.is_vehicle() {
-                    min += TANK_GAP;
-                }
-                let dv = u.pos - o.pos;
-                let d2 = dv.length_squared();
-                if d2 >= (min + gap) * (min + gap) {
-                    continue;
-                }
-                if let Some(dir) = queues.filter(|_| o.team == u.team) {
-                    let front = -dv.dot(dir);
-                    if front > 0.0 && front * front > 0.5 * d2 {
-                        if stands(o) {
-                            post_ahead = Some(dv);
-                        } else {
-                            pace = pace.min(o.vel.dot(dir).max(0.0));
-                        }
-                    }
-                }
-                if d2 < min * min {
-                    if o.kind.is_static() && dv.dot(desired) < 0.0 {
-                        post_ahead = Some(dv);
-                    }
-                    let other = firmness(o);
-                    // Tanks do nudge each other along, or the first to stop in
-                    // a breach would keep the rest out.
-                    let w = if drives && o.kind.is_vehicle() { 1.0 } else { other / (footing + other) * 2.0 };
-                    if d2 > 1e-10 {
-                        let l = d2.sqrt();
-                        push += dv / l * (min - l) * w;
-                    } else {
-                        let a = (i as f32) * 2.399;
-                        push += Vec2::new(a.cos(), a.sin()) * 0.05;
-                    }
-                }
-            }
-        }
-    }
-    // Wait behind friends instead of walking into their backs, but keep
-    // edging forward: whoever isn't moving at all is there to stay.
-    if !lunging {
-        desired = desired.clamp_length_max(pace.max(s.speed * EDGE));
-    }
-
-    // ---- integrate velocity
-    let mult = if c.walls.at(u.pos) == 3 && !tramples { 0.35 } else { 1.0 };
-    if lunging {
-        // A plate-powered bound: full speed at once.
-        n.vel = desired;
-    } else {
-        let a = 1.0 - (-dt * if u.kind.is_truck() { 3.0 } else { 9.0 }).exp();
-        n.vel = n.vel.lerp(desired * mult, a);
-    }
-    let mut p = u.pos + n.vel * dt;
-
-    // Blocked by the crowd ahead: slide sideways around it instead of shoving
-    // straight into the backs in front. Fronts widen into lines rather than
-    // the whole army funnelling into one long column.
-    if let Some(dd) = heading {
-        let back = push.dot(dd);
-        if back < 0.0 {
-            let perp = Vec2::new(-dd.y, dd.x);
-            let lat = push.dot(perp);
-            let sign = if lat.abs() > 0.02 { lat.signum() } else if u.seed & 1 == 0 { 1.0 } else { -1.0 };
-            push += perp * sign * (-back) * 1.6;
-        }
-    }
-    // Cap the shove per step: a dense crowd summing dozens of overlaps could
-    // throw a unit a long way at once (jitter, columns, popping through cover).
-    let shove = push * 0.45;
-    let max_shove = s.radius * 0.35;
-    p += if shove.length_squared() > max_shove * max_shove { shove.normalize() * max_shove } else { shove };
-    // Step around it, on whichever side is closer.
-    if let (Some(dv), Some(dir)) = (post_ahead, heading) {
-        let side = dir.perp_dot(dv);
-        let sign = if side.abs() > 1e-3 { side.signum() } else if u.seed & 1 == 0 { 1.0 } else { -1.0 };
-        p += dir.perp() * sign * s.speed * 0.8 * dt;
-    }
-
-    // ---- buildings: solid, never pushed
-    p = outside_buildings(i, c, p, s.radius);
-
-    // ---- walls
-    let (p2, hit) = c.walls.collide(u.pos, p, if u.kind.is_truck() { trucks::WIDTH } else { s.radius });
-    p = p2;
-    if is_tank && desired != Vec2::ZERO {
-        // Tanks grind through whatever they drive into and flatten wire.
-        let ahead = p + n.dir * s.radius;
-        for (q, mult) in [(p, 3.0), (ahead, 3.0)] {
-            let (wx, wy) = Walls::cell_of(q);
-            if Walls::in_bounds(wx, wy) {
-                let cell = wy as usize * NAV_W + wx as usize;
-                if c.walls.tile[cell] == 3 {
-                    ev.push(Ev::Wall { cell: cell as u32, dmg: s.wall_damage * mult * dt, pos: q });
-                }
-            }
-        }
-        if let Some(cell) = hit {
-            let cxw = (cell % NAV_W) as f32;
-            let cyw = (cell / NAV_W) as f32;
-            let center = Vec2::new((cxw + 0.5) * CELL, (cyw + 0.5) * CELL);
-            ev.push(Ev::Wall { cell: cell as u32, dmg: s.wall_damage * dt, pos: (center + p) * 0.5 });
-            if fire_at == NONE && n.dir.dot((center - p).normalize_or_zero()) > 0.6 {
+    } else if let Some(cell) = travel(i, c, &mut n, desired, squad.is_some(), ev) {
+        let into = (cell_center(cell) - n.pos).normalize_or_zero();
+        if desired == Vec2::ZERO {
+            // Just leaning on it.
+        } else if u.kind == Kind::Tank {
+            if fire_at == NONE && n.dir.dot(into) > 0.6 {
                 breach = Some(cell as u32);
             }
-        }
-    } else if let Some(cell) = hit {
-        // Shardbearers just cut through whatever wall is in the way.
-        let cutter = u.kind == Kind::Shardbearer && desired != Vec2::ZERO;
-        if cutter && n.cooldown <= 0.0 {
-            let cxw = (cell % NAV_W) as f32;
-            let cyw = (cell / NAV_W) as f32;
-            let center = Vec2::new((cxw + 0.5) * CELL, (cyw + 0.5) * CELL);
-            ev.push(Ev::Wall { cell: cell as u32, dmg: s.wall_damage, pos: (center + p) * 0.5 });
+        } else if u.kind == Kind::Shardbearer && n.cooldown <= 0.0 {
+            // Shardbearers just cut through whatever wall is in the way.
+            ev.push(Ev::Wall { cell: cell as u32, dmg: s.wall_damage, pos: (cell_center(cell) + n.pos) * 0.5 });
             n.cooldown = 0.9;
             n.flash = 1.0;
-            face = Some((center - p).normalize_or_zero());
+            face = Some(into);
         }
-    }
-    n.pos = p;
     }
 
     // ---- facing
@@ -4177,6 +4352,9 @@ fn think(i: usize, c: &Ctx, ev: &mut Vec<Ev>) -> Unit {
             let turn = 1.0 - (-dt * 12.0).exp();
             n.dir = n.dir.lerp(w, turn).try_normalize().unwrap_or(w);
         }
+    }
+    if u.kind == Kind::Tank {
+        n.hull = n.dir.to_angle();
     }
 
     // ---- shoot

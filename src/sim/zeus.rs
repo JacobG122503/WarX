@@ -12,7 +12,7 @@ const CHAIN_DMG: f32 = 190.0;
 
 /// A storm is called on a crowd this thick (enemies in an 8 m square).
 const STORM_CROWD: usize = 8;
-const STORM_COOLDOWN: f32 = 13.0;
+pub(super) const STORM_COOLDOWN: f32 = 13.0;
 const STORM_RADIUS: f32 = 18.0;
 const STORM_SECS: f32 = 5.0;
 /// Seconds between strikes, and what each does.
@@ -26,13 +26,13 @@ const CLAP_NEAR: f32 = 4.0;
 const CLAP_RADIUS: f32 = 8.0;
 const CLAP_DMG: f32 = 150.0;
 const CLAP_PUSH: f32 = 38.0;
-const CLAP_COOLDOWN: f32 = 2.5;
+pub(super) const CLAP_COOLDOWN: f32 = 2.5;
 
 /// With nobody around for this long he rides the lightning, this far at a time.
 const RIDE_IDLE: f32 = 1.5;
-const RIDE_MAX: f32 = 120.0;
+pub(super) const RIDE_MAX: f32 = 120.0;
 /// After a ride he throws nothing, and rides nowhere, for this long.
-const RIDE_REST: f32 = 0.8;
+pub(super) const RIDE_REST: f32 = 0.8;
 /// He walks around a wall if that takes him at most this many times the
 /// straight distance, and a few steps. Otherwise he rides over it.
 const DETOUR: f32 = 1.3;
@@ -44,6 +44,8 @@ pub(super) struct Storm {
     team: u8,
     left: f32,
     next: f32,
+    /// The player called it.
+    own: bool,
 }
 
 /// Bright, tinted with the team's color.
@@ -67,7 +69,7 @@ fn path(c: &Ctx, u: &Unit, way: Option<usize>, dir: Vec2, d: f32, near: f32) -> 
 }
 
 /// Open ground at `p`, or as close to it as there is.
-fn landing(i: usize, c: &Ctx, p: Vec2, radius: f32) -> Option<Vec2> {
+pub(super) fn landing(i: usize, c: &Ctx, p: Vec2, radius: f32) -> Option<Vec2> {
     let open = |q: &Vec2| {
         let room = Vec2::splat(radius + 0.5);
         q.cmpge(room).all()
@@ -158,7 +160,7 @@ pub(super) fn think(i: usize, c: &Ctx, ev: &mut Vec<Ev>) -> Unit {
                 n.flash = 1.0;
                 n.cooldown = n.cooldown.max(0.5);
             } else if n.cooldown <= 0.0 {
-                ev.push(Ev::Thunderbolt { shooter: i as u32, target: tgt });
+                ev.push(Ev::Thunderbolt { shooter: i as u32, target: tgt, at: tu.pos });
                 n.cooldown = s.cooldown;
                 n.flash = 1.0;
             }
@@ -248,13 +250,9 @@ impl World {
                 pierce: 0.0,
                 scout: false,
                 style: 4,
+                live: false,
+                own: false,
             });
-        }
-    }
-
-    fn rumble(&mut self, pos: Vec2, kind: SoundKind) {
-        if self.sounds.len() < MAX_SOUND_EVENTS {
-            self.sounds.push(SoundEvent { pos, kind });
         }
     }
 
@@ -288,21 +286,24 @@ impl World {
         self.fx.decal(Decal { pos: at, size: radius * 0.8, rot, color: [0.06, 0.06, 0.07, 0.55], kind: 2, seed });
     }
 
-    pub(super) fn thunderbolt(&mut self, s: usize, t: usize) {
-        let (su, tu) = (self.units[s], self.units[t]);
+    /// Throw one at `t`, or at the spot `at` if that's nobody.
+    pub(super) fn thunderbolt(&mut self, s: usize, t: u32, at: Vec2) {
+        let su = self.units[s];
+        let tu = self.units.get(t as usize);
         let st = su.kind.stats();
-        if su.hp <= 0.0 || tu.hp <= 0.0 {
+        if su.hp <= 0.0 || tu.is_some_and(|tu| tu.hp <= 0.0) {
             return;
         }
-        let dir = (tu.pos - su.pos).normalize_or(su.dir);
+        let at = tu.map_or(at, |tu| tu.pos);
+        let dir = (at - su.pos).normalize_or(su.dir);
         let hand = su.pos + dir * st.radius * 1.2 + Vec2::new(-dir.y, dir.x) * st.radius * 0.7;
-        self.arc(hand, tu.pos, su.team, 0.24, 0.42);
-        self.rumble(tu.pos, SoundKind::Thunder);
-        self.blast(tu.pos, st.splash, st.damage, su.team, st.pierce, t as u32, Hit::Bolt);
+        self.arc(hand, at, su.team, 0.24, 0.42);
+        self.sound(at, SoundKind::Thunder);
+        self.blast(at, st.splash, st.damage, su.team, st.pierce, t, Hit::Bolt);
 
         // On from man to man.
-        let mut struck = vec![t as u32];
-        let mut from = tu.pos;
+        let mut struck = vec![t];
+        let mut from = at;
         let foes = self.present & !(1 << su.team);
         for _ in 0..CHAIN {
             let (j, _) = self.tgrid.nearest(&self.units, from, CHAIN_REACH, foes, false, |j, _| self.units[j as usize].hp > 0.0 && !struck.contains(&j));
@@ -319,13 +320,14 @@ impl World {
     }
 
     pub(super) fn call_storm(&mut self, pos: Vec2, team: u8) {
-        self.storms.push(Storm { pos, team, left: STORM_SECS, next: 0.4 });
-        self.rumble(pos, SoundKind::Thunder);
+        self.storms.push(Storm { pos, team, left: STORM_SECS, next: 0.4, own: self.by_player });
+        self.sound(pos, SoundKind::Thunder);
     }
 
     pub(super) fn run_storms(&mut self, dt: f32) {
         let mut storms = std::mem::take(&mut self.storms);
         for storm in &mut storms {
+            self.by_player = storm.own;
             storm.left -= dt;
             storm.next -= dt;
             // Dark clouds rolling over the spot.
@@ -345,10 +347,11 @@ impl World {
                 let at = if j == NONE { spot } else { self.units[j as usize].pos };
                 let sky = at + Vec2::new(rr(&mut self.rng, -5.0, 5.0), -26.0);
                 self.arc(sky, at, storm.team, 0.24, 0.42);
-                self.rumble(at, SoundKind::Thunder);
+                self.sound(at, SoundKind::Thunder);
                 self.blast(at, STRIKE_RADIUS, STRIKE_DMG, storm.team, 0.5, NONE, Hit::Bolt);
             }
         }
+        self.by_player = false;
         storms.retain(|s| s.left > 0.0);
         storms.append(&mut self.storms);
         self.storms = storms;
@@ -359,7 +362,7 @@ impl World {
         if su.hp <= 0.0 {
             return;
         }
-        self.rumble(su.pos, SoundKind::Slam);
+        self.sound(su.pos, SoundKind::Slam);
         self.bolt_fx(su.pos, CLAP_RADIUS * 0.8, su.team);
         let (cx, cy) = Walls::cell_of(su.pos);
         let r = (CLAP_RADIUS / CELL) as i32 + 1;
@@ -392,7 +395,7 @@ impl World {
             self.arc(p + Vec2::new(3.0, -28.0), p, team, 0.34, 0.5);
             self.bolt_fx(p, 4.0, team);
         }
-        self.rumble(to, SoundKind::Thunder);
+        self.sound(to, SoundKind::Thunder);
     }
 }
 

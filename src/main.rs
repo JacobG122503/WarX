@@ -7,8 +7,9 @@ mod scenarios;
 mod sim;
 mod ui;
 
-use game::{Game, Phase, PlaceMode, Tool};
+use game::{Game, Held, Phase, PlaceMode, Tool};
 use glam::Vec2;
+use sim::world::pilot::Button;
 use sim::{Kind, Tile};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -285,6 +286,10 @@ impl App {
             KeyCode::KeyD | KeyCode::ArrowRight => game.pan_keys.right = pressed,
             _ => {}
         }
+        if game.controlled().is_some() {
+            control_key(game, code, pressed);
+            return;
+        }
         if !pressed {
             return;
         }
@@ -349,6 +354,33 @@ impl App {
             }
             _ => {}
         }
+    }
+}
+
+/// Keys while playing as a troop. The rest do nothing then: a slip of the
+/// finger shouldn't reset the battle.
+fn control_key(game: &mut Game, code: KeyCode, pressed: bool) {
+    match code {
+        KeyCode::Space if game.phase != Phase::Running => {
+            if pressed {
+                game.start_or_toggle();
+            }
+        }
+        KeyCode::Space => game.press(Button::Fire, Held::Key, pressed),
+        KeyCode::KeyE => game.press(Button::Alt, Held::Key, pressed),
+        KeyCode::KeyQ => game.press(Button::Q, Held::Key, pressed),
+        KeyCode::KeyF => game.press(Button::F, Held::Key, pressed),
+        KeyCode::ShiftLeft | KeyCode::ShiftRight => game.set_run(pressed),
+        _ if !pressed => {}
+        KeyCode::KeyP => game.start_or_toggle(),
+        KeyCode::Escape if game.tool != Tool::None => game.select(Tool::None),
+        KeyCode::Escape => game.let_go(),
+        KeyCode::KeyH => game.show_left = !game.show_left,
+        KeyCode::KeyJ => game.show_right = !game.show_right,
+        KeyCode::KeyM => game.muted = !game.muted,
+        KeyCode::Equal | KeyCode::NumpadAdd => game.zoom_by(1.25, game.cam.free_center()),
+        KeyCode::Minus | KeyCode::NumpadSubtract => game.zoom_by(0.8, game.cam.free_center()),
+        _ => {}
     }
 }
 
@@ -426,10 +458,16 @@ impl ApplicationHandler for App {
                     g.set_keep_tool(m.state().shift_key());
                 }
             }
+            WindowEvent::Focused(false) => {
+                if let Some(g) = &mut self.game {
+                    g.release_all();
+                }
+            }
             WindowEvent::KeyboardInput { event, .. } => {
-                // Don't fire hotkeys while typing a preset name.
+                // Don't fire hotkeys while typing a preset name, but never miss
+                // a key being let go.
                 let _ = egui_consumed;
-                if !self.egui_ctx.wants_keyboard_input() {
+                if !self.egui_ctx.wants_keyboard_input() || event.state == ElementState::Released {
                     if let PhysicalKey::Code(code) = event.physical_key {
                         let repeatable = matches!(
                             code,
@@ -624,6 +662,33 @@ fn screenshot(args: &[String]) {
         }
     }
     game.world.recount();
+    // Play as the first troop of a kind (its number): `--control K`, aiming
+    // `--aim x,y` meters away and holding the buttons `--press 0,1` for
+    // `--for` seconds.
+    if let Some(kind) = arg_value(args, "--control").and_then(|k| k.parse().ok()).and_then(Kind::from_u8) {
+        let list = |name: &str| -> Vec<f32> { arg_value(args, name).iter().flat_map(|v| v.split(',')).filter_map(|v| v.parse().ok()).collect() };
+        game.fit_frames = 0;
+        (game.cam.free_min, game.cam.free_max) = (Vec2::new(262.0, 46.0) * ppp, Vec2::new(w as f32 - 236.0 * ppp, h as f32));
+        game.world.follow = game.world.units.iter().position(|u| u.kind == kind).expect("nobody like that") as u32;
+        game.pointer_over_ui = false;
+        if arg_value(args, "--look").is_none() {
+            game.take_control();
+        }
+        game.pan_keys.right = arg_value(args, "--go").is_some();
+        let press = list("--press");
+        for f in 0..(arg_value(args, "--for").and_then(|v| v.parse::<f32>().ok()).unwrap_or(0.5) * 60.0) as usize {
+            if let [x, y] = list("--aim")[..] {
+                game.mouse_moved(game.cam.free_center() + Vec2::new(x, y) * game.cam.zoom);
+            }
+            for (i, b) in [Button::Fire, Button::Alt, Button::Q, Button::F].into_iter().enumerate() {
+                if f == 0 && press.contains(&(i as f32)) {
+                    game.press(b, Held::Key, true);
+                }
+            }
+            game.update(1.0 / 60.0);
+            decals.append(&mut game.world.fx.new_decals);
+        }
+    }
     match arg_value(args, "--tool").as_deref() {
         Some("fort") => game.tool = Tool::Fort,
         Some("fort2") => {
@@ -825,4 +890,36 @@ fn main() {
     event_loop.set_control_flow(ControlFlow::Poll);
     let mut app = App::new();
     event_loop.run_app(&mut app).expect("run app");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keys_in_control_of_a_troop() {
+        let mut g = Game::new(Vec2::new(1600.0, 1000.0));
+        g.world.spawn(Kind::Zeus, 0, Vec2::splat(500.0), Vec2::X);
+        g.world.spawn(Kind::Barracks, 1, Vec2::splat(900.0), Vec2::X);
+        g.world.follow = 0;
+        g.take_control();
+        for code in [KeyCode::KeyR, KeyCode::KeyX, KeyCode::Digit1, KeyCode::KeyT, KeyCode::KeyB] {
+            control_key(&mut g, code, true);
+            control_key(&mut g, code, false);
+            assert!(g.controlled().is_some() && g.tool == Tool::None && g.phase == Phase::Running, "{code:?}");
+        }
+        // F is an ability here, not "fit the map".
+        (0..120).for_each(|_| g.update(1.0 / 120.0));
+        g.mouse_moved(g.cam.world_to_screen(Vec2::new(460.0, 500.0)));
+        control_key(&mut g, KeyCode::KeyF, true);
+        (0..120).for_each(|_| g.update(1.0 / 120.0));
+        assert!(g.controlled().unwrap().pos.x < 480.0);
+        // P pauses; Space goes on, and only then attacks.
+        control_key(&mut g, KeyCode::KeyP, true);
+        assert!(g.phase == Phase::Paused);
+        control_key(&mut g, KeyCode::Space, true);
+        assert!(g.phase == Phase::Running);
+        control_key(&mut g, KeyCode::Escape, true);
+        assert!(g.controlled().is_none() && g.followed().is_some());
+    }
 }

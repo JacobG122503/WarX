@@ -15,7 +15,7 @@ The first build takes a minute or two. After that it's fast.
 | Input | Action |
 |---|---|
 | Drag with nothing selected | Move the map |
-| Click a troop with nothing selected | Follow it with the camera (Esc, F or moving the map stops) |
+| Click a troop with nothing selected | Follow it with the camera (Esc, F or moving the map stops). TAKE CONTROL plays as it |
 | Two-finger trackpad swipe, right / middle drag, WASD, arrows | Move the map |
 | Pinch / mouse wheel / + − | Zoom (toward the cursor) |
 | Pick a troop or defense, then drag | Place it. The tool is put away afterwards |
@@ -60,6 +60,48 @@ same way: drag a box and everything inside it is removed.
 Troops spread out over the enemy line rather than all going for the nearest few enemies. They prefer
 enemies straight ahead and ones few others are already fighting, so fronts meet as lines instead of
 wedges.
+
+## Taking control
+
+Follow a troop and press TAKE CONTROL at the bottom of the map to play as it. The battle starts or
+resumes if it isn't running, at 1× speed. It has the same health, weapons and cooldowns as when it
+fights by itself. Barracks and flags can't be played as.
+
+| Input | Action |
+|---|---|
+| WASD, arrows | Move |
+| Cursor | Aim |
+| Space, or click | Attack. Hold to keep attacking |
+| E, or right click (two-finger click) | Second ability |
+| Q / F | Further abilities |
+| Shift | Flash: full speed (Mach 2) |
+| Pinch / mouse wheel / + − | Zoom |
+| P | Pause / resume |
+| Esc, or RELEASE | Hand it back to itself, still following it |
+
+Everything works from the keyboard and a trackpad: two-finger swipes do nothing while playing as a
+troop, and aim locks on to an enemy close to where you point (red brackets). Shots hit whoever is in
+their way and stop at walls.
+
+| Troop | Attack | E | Q | F |
+|---|---|---|---|---|
+| Infantry, Heavy, Shotgunner, Rocket Soldier | Their gun | | | |
+| Sniper | Rifle | Scope on / off: look further toward the cursor | | |
+| Swordsman | Sword | | | |
+| Medic | Pistol | Hold: heal a friend within 6 m | | |
+| Scout | Pistol | Binoculars on / off | | |
+| Engineer | Pistol | Hold: repair | Hold: build sandbags | Hold: build a wall |
+| Suicide Bomber | Detonate | | | |
+| Tank | Cannon. The turret follows the cursor; it drives through walls | | | |
+| MG Truck, MG Nest | Machine gun | | | |
+| Mortar Truck, Mortar Nest | A shell on the spot you point at. The truck has to stand still | | | |
+| Flash | Blitz: dash from enemy to enemy, punching | Lightning | Infinite mass punch | |
+| Reaper | Whip-blade | Leap up to 70 m, over walls | | |
+| Shardbearer | Shardblade, which also cuts walls | Lunge | | |
+| Zeus | Thunderbolt | Storm | Thunderclap | Ride the lightning up to 120 m |
+
+You can't walk through troops or vehicles, and only a vehicle pushes troops aside. Flash phases
+through everything, as he does by himself.
 
 ## Intel
 
@@ -163,8 +205,8 @@ Trucks have light armor, can't break through walls and are slowed by barbed wire
 - **Shardbearer**: a knight in powered plate, inspired by the Stormlight Archive.
   - **The plate:** charged plate is weightless to its wearer and boosts strength and speed. He
     sprints at 8.5 m/s, tramples barbed wire, and lunges 4–18 m to arrive swinging. The plate
-    turns 97% of bullet damage and stops ordinary blades outright. It regrows at 40 HP/s, and
-    glowing cracks spread across it as it takes damage.
+    turns 97% of bullet damage and stops ordinary blades outright. Glowing
+    cracks spread across it as it takes damage.
   - **The blade:** it passes through living bodies without a wound and severs the soul. Any
     clean hit kills a person outright, however armored, and the eyes burn out in dark smoke. Each swing can hit up to 4 people. Steel and stone simply part: vehicles
     and emplacements take 600 damage per swing, and walls are cut straight through.
@@ -202,6 +244,7 @@ Troops that are fully walled off wait at the wall facing the enemy. They never b
 cargo run --release -- --bench 25000          # headless sim benchmark (4 teams x 25k)
 cargo run --release -- --shot out.png --scenario demo --seconds 30 --paused 1
 cargo run --release -- --shot out.png --bench-draw 40          # time drawing a frame, and each part of it
+cargo run --release -- --shot out.png --scenario demo --control 1 --aim 30,0 --press 0 --for 2     # play as a Sniper
 cargo run --release -- --export-sounds sounds/                # write every sound as a WAV
 ```
 

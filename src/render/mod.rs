@@ -33,9 +33,9 @@ fn moves_by_itself(kind_flags: u32, hp: f32) -> bool {
 }
 
 /// Barracks: bit 16 = filled; bits 17..24 = the troop kind it turns out.
-/// Trucks: bits 16..32 = the way the hull points, in 65536ths of a turn.
+/// Trucks and tanks: bits 16..32 = the way the hull points, in 65536ths of a turn.
 fn high_bits(u: &crate::sim::world::Unit, l: &crate::sim::world::Look) -> u32 {
-    if u.kind.is_truck() {
+    if u.kind.is_vehicle() {
         (((l.hull / std::f32::consts::TAU).rem_euclid(1.0) * 65536.0) as u32).min(65535) << 16
     } else if u.kind == crate::sim::Kind::Barracks && u.garrison != crate::sim::world::EMPTY_GARRISON {
         (1 << 16) | ((u.garrison as u32) << 17)

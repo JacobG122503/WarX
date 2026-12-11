@@ -35,7 +35,7 @@ fn is_truck(kind: u32) -> bool {
     return kind == 19u || kind == 20u;
 }
 
-// Which way a truck itself points; `dir` is its weapon.
+// Which way a truck or tank itself points; `dir` is its gun.
 fn hull_dir(kind_flags: u32) -> vec2<f32> {
     let a = f32(kind_flags >> 16u) * (6.2831853 / 65536.0);
     return vec2<f32>(cos(a), sin(a));
@@ -175,7 +175,7 @@ fn fs_unit(in: UOut) -> @location(0) vec4<f32> {
     }
 
     if (kind == 5u) {
-        return health_bar(draw_tank(in.dir, q, team, flash, hit, aa), q, rpx, hp, aa);
+        return health_bar(draw_tank(hull_dir(in.kind_flags), in.dir, q, team, flash, hit, aa), q, rpx, hp, aa);
     }
     if (is_truck(kind)) {
         return health_bar(draw_truck(hull_dir(in.kind_flags), in.dir, q, team, flash, hit, aa, kind), q, rpx, hp, aa);
@@ -588,12 +588,11 @@ fn draw_flag(q: vec2<f32>, team: vec3<f32>, flash: f32, hit: f32, aa: f32) -> ve
     return col;
 }
 
-fn draw_tank(fwd: vec2<f32>, q_in: vec2<f32>, team: vec3<f32>, flash: f32, hit: f32, aa_in: f32) -> vec4<f32> {
+fn draw_tank(hull_fwd: vec2<f32>, aim: vec2<f32>, q_in: vec2<f32>, team: vec3<f32>, flash: f32, hit: f32, aa_in: f32) -> vec4<f32> {
     // Drawn a bit smaller than the quad so the hull fits the collision circle.
     let q = q_in / 0.86;
     let aa = aa_in / 0.86;
-    let rt = vec2<f32>(-fwd.y, fwd.x);
-    let f = vec2<f32>(dot(q, fwd), dot(q, rt));
+    var f = vec2<f32>(dot(q, hull_fwd), dot(q, vec2<f32>(-hull_fwd.y, hull_fwd.x)));
     let L = normalize(vec2<f32>(-0.6, -0.8));
     let lit = 0.85 + 0.3 * clamp(dot(q, L) * 0.6, -1.0, 1.0);
     var col = vec4<f32>(0.0);
@@ -614,6 +613,7 @@ fn draw_tank(fwd: vec2<f32>, q_in: vec2<f32>, team: vec3<f32>, flash: f32, hit: 
     col = over(col, vec3<f32>(0.05, 0.05, 0.05), cov(deck, aa) * 0.75);
 
     // Barrel (recoils when firing) with a muzzle brake.
+    f = vec2<f32>(dot(q, aim), dot(q, vec2<f32>(-aim.y, aim.x)));
     let recoil = flash * 0.3;
     let barrel = sd_box(f - vec2<f32>(1.2 - recoil, 0.0), vec2<f32>(0.9, 0.075)) - 0.02;
     col = over(col, vec3<f32>(0.08, 0.085, 0.08), cov(barrel, aa));

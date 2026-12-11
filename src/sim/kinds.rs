@@ -379,17 +379,17 @@ pub static STATS: [Stats; KIND_COUNT] = [
         min_range: 0.0,
         indirect: false,
         repair: 0.0,
-        regen: 6.0,
+        regen: 0.0,
     },
     // Inspired by the Stormlight Archive. Charged plate weighs nothing to its
     // wearer and boosts strength and speed, so they sprint and lunge across the
-    // field; it only cracks under heavy or repeated blows and regrows. The
+    // field; it only cracks under heavy or repeated blows. The
     // blade cuts stone and steel, and passes through the living without a wound:
     // it severs the soul, so any clean hit on a person kills (see cleave()).
     // `damage` is what each swing does to vehicles and emplacements.
     Stats {
         name: "Shardbearer",
-        blurb: "Weightless powered plate: sprints, lunges, shrugs off bullets and regrows. The blade kills any person in one strike and cuts steel and stone.",
+        blurb: "Weightless powered plate: sprints, lunges and shrugs off bullets. The blade kills any person in one strike and cuts steel and stone.",
         hp: 2600.0,
         speed: 8.5,
         radius: 0.7,
@@ -410,7 +410,7 @@ pub static STATS: [Stats; KIND_COUNT] = [
         min_range: 0.0,
         indirect: false,
         repair: 0.0,
-        regen: 40.0,
+        regen: 0.0,
     },
     // A building, not a soldier: placed empty, it turns out one troop a second
     // of whatever type is dropped into it, until it is knocked down.

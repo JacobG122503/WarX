@@ -70,6 +70,10 @@ pub struct Tracer {
     pub scout: bool,
     /// 0 bullet, 1 rocket (smoke trail), 2 mortar shell (arcs).
     pub style: u8,
+    /// Nobody in particular was aimed at: it hits whatever it meets on its way.
+    pub live: bool,
+    /// Fired by the player.
+    pub own: bool,
 }
 
 #[derive(Default)]

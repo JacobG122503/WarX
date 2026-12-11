@@ -3,6 +3,7 @@
 use crate::camera::Camera;
 use crate::scenarios;
 use crate::sim::forts::{Fort, Gate};
+use crate::sim::world::pilot::{self, Button, Hands};
 use crate::sim::world::Snapshot;
 use crate::sim::{Kind, Tile, World, MAP_SIZE};
 use glam::Vec2;
@@ -50,6 +51,41 @@ pub struct PanKeys {
     pub right: bool,
 }
 
+/// Where a button is held down: it's let go once neither holds it any more.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Held {
+    Mouse = 0,
+    Key = 1,
+}
+
+/// The player's side of controlling a troop.
+#[derive(Default)]
+struct Controls {
+    /// By `Held`, then by `Button`.
+    held: [[bool; 4]; 2],
+    /// Pressed since the last battle update, even if let go again already.
+    tapped: [bool; 4],
+    run: bool,
+    /// Looking through the scope or binoculars, and how far the view has
+    /// moved over because of that.
+    scoped: bool,
+    lean: Vec2,
+    /// After a jump across the map: how far the view is still behind.
+    behind: Vec2,
+    last_at: Option<Vec2>,
+    /// Zooming in to this.
+    zoom_to: Option<f32>,
+}
+
+/// With the scope up, the view moves over by this many times the cursor's
+/// distance from the middle.
+const SCOPE: f32 = 1.6;
+/// Taking over a troop from further out than this zooms in to this many meters
+/// of map across the screen.
+const CONTROL_VIEW: f32 = 110.0;
+/// The view catches up with jumps longer than this, m.
+const JUMP: f32 = 6.0;
+
 /// Undo history depth, and a rough memory ceiling for it.
 const MAX_HISTORY: usize = 60;
 const MAX_HISTORY_BYTES: usize = 600 << 20;
@@ -91,6 +127,7 @@ pub struct Game {
     pub pointer_over_ui: bool,
     pub panning: bool,
     pub pan_keys: PanKeys,
+    controls: Controls,
     pub time: f32,
     pub initial_teams: u32,
     pub winner: Option<Option<u8>>,
@@ -169,6 +206,7 @@ impl Game {
             pointer_over_ui: false,
             panning: false,
             pan_keys: PanKeys::default(),
+            controls: Controls::default(),
             time: 0.0,
             initial_teams: 0,
             winner: None,
@@ -444,7 +482,116 @@ impl Game {
     }
 
     pub fn stop_following(&mut self) {
+        if self.world.hands.is_some() {
+            self.let_go();
+        }
         self.world.follow = crate::sim::NONE;
+    }
+
+    // ------------------------------------------------------------------ control
+
+    pub fn can_take_control(&self) -> bool {
+        self.world.hands.is_none() && self.followed().is_some_and(|u| pilot::can_control(u.kind))
+    }
+
+    /// The unit the player controls, if any.
+    pub fn controlled(&self) -> Option<&crate::sim::world::Unit> {
+        self.world.hands.and_then(|_| self.followed())
+    }
+
+    /// Play as the followed troop. Gets the battle going if it isn't.
+    pub fn take_control(&mut self) {
+        if !self.can_take_control() {
+            return;
+        }
+        if self.phase != Phase::Running {
+            self.start_or_toggle();
+        }
+        if self.phase != Phase::Running {
+            return;
+        }
+        self.select(Tool::None);
+        self.speed = 1.0;
+        self.toast = None;
+        self.controls = Controls::default();
+        let wide = (self.cam.free_max.x - self.cam.free_min.x).max(64.0);
+        self.controls.zoom_to = Some(wide / CONTROL_VIEW).filter(|z| *z > self.cam.zoom);
+        self.world.score = Default::default();
+        self.world.hands = Some(Hands { aim: self.mouse_world, ..Default::default() });
+    }
+
+    /// Leave the troop to itself again, but keep following it.
+    pub fn let_go(&mut self) {
+        self.world.hands = None;
+        self.controls = Controls::default();
+        // Or the keys still held would move the map away.
+        self.pan_keys = PanKeys::default();
+    }
+
+    /// Nothing is held down any more (the window lost the keyboard).
+    pub fn release_all(&mut self) {
+        self.pan_keys = PanKeys::default();
+        self.controls.held = Default::default();
+        self.controls.run = false;
+    }
+
+    /// One of the controlled troop's buttons went down or up.
+    pub fn press(&mut self, b: Button, by: Held, down: bool) {
+        self.controls.held[by as usize][b as usize] = down;
+        if !down || self.phase != Phase::Running {
+            return;
+        }
+        self.controls.tapped[b as usize] = true;
+        if b == Button::Alt && self.controlled().is_some_and(|u| matches!(u.kind, Kind::Sniper | Kind::Scout)) {
+            self.controls.scoped = !self.controls.scoped;
+        }
+    }
+
+    pub fn set_run(&mut self, held: bool) {
+        self.controls.run = held;
+    }
+
+    pub fn scoped(&self) -> bool {
+        self.controls.scoped
+    }
+
+    /// What the player wants, for the next battle update.
+    fn hands(&mut self) -> Hands {
+        let k = &self.pan_keys;
+        let axis = |plus: bool, minus: bool| plus as i32 as f32 - minus as i32 as f32;
+        let tapped = std::mem::take(&mut self.controls.tapped);
+        let [a, b] = self.controls.held;
+        Hands {
+            go: Vec2::new(axis(k.right, k.left), axis(k.down, k.up)).normalize_or_zero(),
+            aim: self.mouse_world,
+            held: std::array::from_fn(|i| tapped[i] || a[i] || b[i]),
+            run: self.controls.run,
+        }
+    }
+
+    /// Keep the view on the controlled troop, which is at `at`.
+    fn watch(&mut self, at: Vec2, dt: f32) {
+        let c = &mut self.controls;
+        if let Some(to) = c.zoom_to {
+            self.cam.zoom += (to - self.cam.zoom) * (1.0 - (-dt * 6.0).exp());
+            if self.cam.zoom > to * 0.99 {
+                c.zoom_to = None;
+            }
+        }
+        // By where the cursor is on the screen, so the view doesn't chase itself.
+        let off = (self.mouse_px - self.cam.free_center()) / self.cam.zoom;
+        let want = if c.scoped { off * SCOPE } else { Vec2::ZERO };
+        c.lean += (want - c.lean) * (1.0 - (-dt * 10.0).exp());
+        let moved = at - c.last_at.replace(at).unwrap_or(at);
+        // Flash is all over the place: a view right on him would shake.
+        if moved.length() > JUMP || self.world.units.get(self.world.follow as usize).is_some_and(|u| u.kind == Kind::Flash) {
+            c.behind -= moved;
+        }
+        c.behind *= (-dt * 12.0).exp();
+        // Never so far that the troop leaves the screen.
+        let most = (self.cam.free_max - self.cam.free_min).min_element().max(64.0) * 0.3 / self.cam.zoom;
+        c.behind = c.behind.clamp_length_max(most);
+        self.cam.look_at(at + c.lean + c.behind);
     }
 
     /// Follow the unit under the cursor (a click with nothing selected).
@@ -487,6 +634,10 @@ impl Game {
     pub fn left_pressed(&mut self) {
         let p = self.mouse_world;
         self.press_px = self.mouse_px;
+        if self.tool == Tool::None && self.controlled().is_some() {
+            self.press(Button::Fire, Held::Mouse, true);
+            return;
+        }
         if self.tool == Tool::None {
             self.left_panning = true;
             self.panning = true;
@@ -519,6 +670,7 @@ impl Game {
     }
 
     pub fn left_released(&mut self) {
+        self.press(Button::Fire, Held::Mouse, false);
         if self.left_panning {
             self.left_panning = false;
             self.panning = false;
@@ -591,6 +743,12 @@ impl Game {
 
     /// Right / middle button drag pans (works with any tool selected).
     pub fn right_button(&mut self, pressed: bool, over_ui: bool) {
+        if self.controlled().is_some() {
+            if !(pressed && over_ui) {
+                self.press(Button::Alt, Held::Mouse, pressed);
+            }
+            return;
+        }
         if pressed {
             self.panning = !over_ui;
         } else {
@@ -600,6 +758,10 @@ impl Game {
 
     /// Two-finger trackpad swipe.
     pub fn pan_by(&mut self, d: Vec2) {
+        // The view stays with a controlled troop, wherever fingers brush.
+        if self.controlled().is_some() {
+            return;
+        }
         self.cam.pan_pixels(d);
         self.mouse_world = self.cam.screen_to_world(self.mouse_px);
     }
@@ -609,6 +771,7 @@ impl Game {
     }
 
     pub fn zoom_by(&mut self, factor: f32, at_px: Vec2) {
+        self.controls.zoom_to = None;
         self.cam.zoom_at(at_px, factor);
         self.mouse_world = self.cam.screen_to_world(self.mouse_px);
     }
@@ -644,6 +807,11 @@ impl Game {
             }
         }
 
+        if self.world.hands.is_some() && self.followed().is_none() {
+            self.let_go();
+        }
+        let controlling = self.controlled().map(|u| u.kind);
+
         // Keyboard panning (speed scales with zoom so it feels constant on screen).
         let mut pan = Vec2::ZERO;
         if self.pan_keys.up {
@@ -658,7 +826,7 @@ impl Game {
         if self.pan_keys.right {
             pan.x -= 1.0;
         }
-        if pan != Vec2::ZERO {
+        if pan != Vec2::ZERO && controlling.is_none() {
             self.stop_following();
             self.cam.pan_pixels(pan * 900.0 * dt);
             self.mouse_world = self.cam.screen_to_world(self.mouse_px);
@@ -696,6 +864,9 @@ impl Game {
             self.since_update += frame_dt;
             self.owed = (self.owed + frame_dt).min(MAX_UPDATE);
             if self.owed >= UPDATE_EVERY {
+                if controlling.is_some() {
+                    self.world.hands = Some(self.hands());
+                }
                 self.world.update(self.owed, self.speed as usize);
                 self.update_len = self.owed;
                 self.owed = 0.0;
@@ -714,13 +885,25 @@ impl Game {
         }
 
         if following && self.world.follow == crate::sim::NONE {
-            self.toast("The troop you were following was killed");
+            match controlling {
+                Some(kind) => {
+                    let end = if kind == Kind::Bomber { "blew up" } else { "was killed" };
+                    let n = self.world.score.kills as usize;
+                    self.toast(format!("Your {} {end} · {} {}", kind.name(), fmt_num(n), if n == 1 { "kill" } else { "kills" }));
+                    self.let_go();
+                }
+                None => self.toast("The troop you were following was killed"),
+            }
         }
         // Follow camera: keep the followed unit in the middle of the view.
         if self.world.follow != crate::sim::NONE {
             match self.followed().map(|u| u.look(self.world.lag).pos) {
                 Some(p) => {
-                    self.cam.look_at(p);
+                    if controlling.is_some() {
+                        self.watch(p, dt);
+                    } else {
+                        self.cam.look_at(p);
+                    }
                     self.mouse_world = self.cam.screen_to_world(self.mouse_px);
                 }
                 None => self.stop_following(),
@@ -913,6 +1096,175 @@ mod tests {
                 let updates = (g.world.tick - t0) as f32 / speed;
                 assert_eq!(updates, 60.0 * updates_per_frame);
             }
+        }
+    }
+
+    /// A troop under control at A, with somebody to fight far off.
+    fn in_control(kind: Kind) -> Game {
+        let mut g = game(Tool::None, PlaceMode::Box);
+        g.fit_frames = 0;
+        g.world.spawn(kind, 0, A, Vec2::X);
+        g.world.spawn(Kind::Barracks, 1, Vec2::new(950.0, 950.0), Vec2::X);
+        g.cam.center = A;
+        drag(&mut g, A, A);
+        g.take_control();
+        assert!(g.controlled().is_some_and(|u| u.kind == kind));
+        g
+    }
+
+    fn play(g: &mut Game, secs: f32) {
+        for _ in 0..(secs * 120.0) as usize {
+            g.update(1.0 / 120.0);
+        }
+    }
+
+    #[test]
+    fn taking_control_starts_the_battle() {
+        let g = in_control(Kind::Infantry);
+        assert!(g.phase == Phase::Running && g.speed == 1.0);
+        // Paused: goes on. With nobody to fight: stays in setup.
+        let mut g = in_control(Kind::Infantry);
+        g.let_go();
+        assert!(g.controlled().is_none() && g.followed().is_some());
+        g.start_or_toggle();
+        g.speed = 10.0;
+        g.take_control();
+        assert!(g.phase == Phase::Running && g.speed == 1.0 && g.controlled().is_some());
+        let mut g = game(Tool::None, PlaceMode::Box);
+        g.world.spawn(Kind::Infantry, 0, A, Vec2::X);
+        drag(&mut g, A, A);
+        g.take_control();
+        assert!(g.phase == Phase::Setup && g.controlled().is_none() && g.toast.is_some());
+        // Nothing to play as.
+        let mut g = game(Tool::None, PlaceMode::Box);
+        g.world.spawn(Kind::Flag, 0, A, Vec2::X);
+        drag(&mut g, A, A);
+        assert!(g.followed().is_some() && !g.can_take_control());
+    }
+
+    #[test]
+    fn keys_move_the_troop_and_the_view_goes_along() {
+        let mut g = in_control(Kind::Infantry);
+        g.pan_keys.up = true;
+        play(&mut g, 2.0);
+        let at = g.controlled().expect("keys don't stop it").pos;
+        assert!(at.y < A.y - 6.0 && (at.x - A.x).abs() < 0.1, "up the screen: {at}");
+        let mid = g.cam.screen_to_world(g.cam.free_center());
+        assert!(mid.distance(at) < 0.2);
+        // Two-finger swipes and right drags don't move the view away.
+        g.pan_by(Vec2::new(300.0, 0.0));
+        g.right_button(true, false);
+        g.mouse_moved(Vec2::new(1200.0, 300.0));
+        g.right_button(false, false);
+        g.update(1.0 / 120.0);
+        assert!(g.controlled().is_some());
+        assert!(g.cam.screen_to_world(g.cam.free_center()).distance(at) < 0.5);
+        // Letting go with the key still down leaves the view where it is.
+        g.let_go();
+        play(&mut g, 0.5);
+        assert!(g.followed().is_some());
+    }
+
+    #[test]
+    fn space_and_click_both_fire_however_short() {
+        for by in [Held::Key, Held::Mouse] {
+            let mut g = in_control(Kind::Sniper);
+            let shots = |g: &Game| g.world.tracers.iter().filter(|t| t.own).count();
+            play(&mut g, 4.0);
+            assert_eq!(shots(&g), 0);
+            // Down and up again between two frames.
+            for down in [true, false] {
+                match by {
+                    Held::Key => g.press(Button::Fire, by, down),
+                    Held::Mouse if down => g.left_pressed(),
+                    Held::Mouse => g.left_released(),
+                }
+            }
+            play(&mut g, 0.02);
+            assert_eq!(shots(&g), 1, "{by:?}");
+            play(&mut g, 5.0);
+            assert_eq!(shots(&g), 0, "{by:?}: just the one");
+            assert!(g.controlled().is_some());
+        }
+        // While paused it's not saved up for later.
+        let mut g = in_control(Kind::Sniper);
+        play(&mut g, 4.0);
+        g.start_or_toggle();
+        g.left_pressed();
+        g.left_released();
+        g.start_or_toggle();
+        play(&mut g, 0.1);
+        assert!(g.world.tracers.is_empty());
+    }
+
+    #[test]
+    fn a_tool_picked_meanwhile_still_places() {
+        let mut g = in_control(Kind::Infantry);
+        g.select(Tool::Troop(Kind::Tank));
+        g.place_mode = PlaceMode::Single;
+        let p = g.cam.center + Vec2::new(8.0, 0.0);
+        drag(&mut g, p, p);
+        assert_eq!(g.world.counts[0][Kind::Tank as usize], 1);
+        assert!(g.controlled().is_some() && g.tool == Tool::None);
+    }
+
+    #[test]
+    fn the_scope_looks_toward_the_cursor() {
+        let mut g = in_control(Kind::Sniper);
+        g.mouse_moved(g.cam.free_center() + Vec2::new(500.0, 0.0));
+        play(&mut g, 1.0);
+        let from = g.mouse_world.x;
+        for k in 1..=2 {
+            g.press(Button::Alt, Held::Key, true);
+            g.press(Button::Alt, Held::Key, false);
+            play(&mut g, 2.0);
+            let off = g.mouse_world.x - from;
+            assert!(if k == 1 { off > 30.0 } else { off.abs() < 0.5 }, "press {k}: {off} m further");
+            assert!((g.controlled().unwrap().dir - Vec2::X).length() < 0.01);
+        }
+    }
+
+    #[test]
+    fn dying_ends_it_with_a_word_and_resetting_without() {
+        let mut g = in_control(Kind::Infantry);
+        g.pan_keys.left = true;
+        play(&mut g, 0.1);
+        g.world.score.kills = 12;
+        let i = g.world.follow as usize;
+        g.world.units[i].hp = -1.0;
+        play(&mut g, 0.5);
+        assert!(g.controlled().is_none() && g.followed().is_none() && g.world.hands.is_none());
+        assert_eq!(g.toast.as_ref().unwrap().0, "Your Infantry was killed · 12 kills");
+        assert!(g.cam.center.distance(A) < 2.0, "the key still held doesn't drag the map off");
+
+        let mut g = in_control(Kind::Infantry);
+        play(&mut g, 0.1);
+        g.reset();
+        play(&mut g, 0.1);
+        assert!(g.controlled().is_none() && g.world.hands.is_none() && g.toast.is_none());
+    }
+
+    /// Wherever Flash and Zeus get to in an instant, they stay on the screen.
+    #[test]
+    fn the_view_keeps_up_with_jumps() {
+        let mut g = in_control(Kind::Zeus);
+        play(&mut g, 2.0);
+        g.mouse_moved(g.cam.world_to_screen(A + Vec2::new(35.0, 0.0)));
+        g.press(Button::F, Held::Key, true);
+        for k in 0..60 {
+            g.update(1.0 / 120.0);
+            g.press(Button::F, Held::Key, false);
+            let px = g.cam.world_to_screen(g.controlled().unwrap().look(g.world.lag).pos);
+            assert!((px - g.cam.free_center()).length() < 400.0, "frame {k}: {px}");
+        }
+        assert!(g.controlled().unwrap().pos.x > A.x + 30.0);
+        let mut g = in_control(Kind::Flash);
+        g.set_run(true);
+        for k in 0..240 {
+            g.pan_keys = PanKeys { right: k / 40 % 2 == 0, left: k / 40 % 2 == 1, ..Default::default() };
+            g.update(1.0 / 120.0);
+            let px = g.cam.world_to_screen(g.controlled().unwrap().look(g.world.lag).pos);
+            assert!((px - g.cam.free_center()).length() < 400.0, "frame {k}: {px}");
         }
     }
 
