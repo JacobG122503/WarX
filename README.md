@@ -147,9 +147,6 @@ Trucks have light armor, can't break through walls and are slowed by barbed wire
     is off to the side and the yard behind it is raked by guns firing through the main wall. The only way on is through a wired,
     zigzagging ward, around to an inner gate on the far side, then back again to the keep's door.
     Mortars stand in the closed-off east yard, which has room for barracks.
-  - **Citadel** (690 m across): three rings of walls around a central castle and its keep, with 127 machine
-    guns, 24 mortars and over 60 towers. Every gate is on a different side from the last, so the only way in is a
-    1.5 km walk through all of it, past cross-walls and wire.
 
 ### Special
 

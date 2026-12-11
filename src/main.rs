@@ -585,7 +585,6 @@ fn screenshot(args: &[String]) {
         "scouts" => scenarios::scout_test(&mut game.world),
         "flag" => scenarios::flag_test(&mut game.world),
         "fort" => scenarios::fort_test(&mut game.world, crate::sim::forts::Fort::Simple),
-        "fort3" => scenarios::fort_test(&mut game.world, crate::sim::forts::Fort::Citadel),
         "packed" => scenarios::packed_fort_test(&mut game.world),
         "fort2" => scenarios::fort_test(&mut game.world, crate::sim::forts::Fort::Advanced),
         "gods" => scenarios::gods_test(&mut game.world),
@@ -630,10 +629,6 @@ fn screenshot(args: &[String]) {
         Some("fort2") => {
             game.tool = Tool::Fort;
             game.fort = crate::sim::forts::Fort::Advanced;
-        }
-        Some("fort3") => {
-            game.tool = Tool::Fort;
-            game.fort = crate::sim::forts::Fort::Citadel;
         }
         Some("halfwall") => game.tool = Tool::Defense(Tile::HalfWall),
         Some(k) => game.tool = k.parse().ok().and_then(Kind::from_u8).map_or(Tool::None, Tool::Troop),

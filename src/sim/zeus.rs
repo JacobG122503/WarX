@@ -528,11 +528,11 @@ mod tests {
     }
 
     #[test]
-    fn he_gets_into_a_citadel_and_takes_the_flag() {
+    fn he_gets_into_a_fort_and_takes_the_flag() {
         let mut w = World::new();
-        w.place_fort(crate::sim::forts::Fort::Citadel, crate::sim::forts::Gate::Down, 1, Vec2::splat(512.0));
+        w.place_fort(crate::sim::forts::Fort::Advanced, crate::sim::forts::Gate::Down, 1, Vec2::splat(512.0));
         w.remove_units(|u| u.kind != Kind::Flag);
-        w.spawn(Kind::Zeus, 0, Vec2::new(512.0, 960.0), -Vec2::Y);
+        w.spawn(Kind::Zeus, 0, Vec2::new(512.0, 760.0), -Vec2::Y);
         // The flag is all there is, and it keeps its garrison out of this.
         let n = rides(&mut w, 60.0);
         assert!(n >= 1 && w.team_total(1) == 0, "{n} rides, at {}", zeus(&w).pos);

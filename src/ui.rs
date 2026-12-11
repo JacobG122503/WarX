@@ -924,7 +924,7 @@ fn tool_options(ctx: &egui::Context, game: &mut Game) {
                         return;
                     }
                     if game.tool == Tool::Fort {
-                        segmented(ui, &mut game.fort, &[(Fort::Simple, "Simple"), (Fort::Advanced, "Advanced"), (Fort::Citadel, "Citadel")]);
+                        segmented(ui, &mut game.fort, &[(Fort::Simple, "Simple"), (Fort::Advanced, "Advanced")]);
                         ui.label(RichText::new("Gate").size(11.5).color(TEXT));
                         segmented(ui, &mut game.fort_gate, &[(Gate::Up, "Up"), (Gate::Right, "Right"), (Gate::Down, "Down"), (Gate::Left, "Left")]);
                         return;

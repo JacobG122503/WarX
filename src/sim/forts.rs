@@ -16,7 +16,6 @@ use std::sync::OnceLock;
 pub enum Fort {
     Simple,
     Advanced,
-    Citadel,
 }
 
 /// Which way the gate looks.
@@ -70,11 +69,10 @@ impl Plan {
 
 impl Fort {
     pub fn plan(self) -> &'static Plan {
-        static PLANS: [OnceLock<Plan>; 3] = [const { OnceLock::new() }; 3];
+        static PLANS: [OnceLock<Plan>; 2] = [const { OnceLock::new() }; 2];
         let text = match self {
             Fort::Simple => include_str!("../forts/simple.txt"),
             Fort::Advanced => include_str!("../forts/advanced.txt"),
-            Fort::Citadel => include_str!("../forts/citadel.txt"),
         };
         PLANS[self as usize].get_or_init(|| parse(text))
     }
@@ -196,7 +194,7 @@ mod tests {
 
     #[test]
     fn forts_go_up_whole_whichever_way_they_face() {
-        for fort in [Fort::Simple, Fort::Advanced, Fort::Citadel] {
+        for fort in [Fort::Simple, Fort::Advanced] {
             for gate in GATES {
                 for at in [Vec2::splat(513.0), Vec2::splat(3.0), Vec2::new(MAP_SIZE - 1.0, 500.0)] {
                     let mut w = World::new();
@@ -218,7 +216,7 @@ mod tests {
 
     #[test]
     fn the_only_way_to_the_flag_is_the_gate() {
-        for (fort, wall, walk, most) in [(Fort::Simple, 24.0, 80.0, 1000.0), (Fort::Advanced, 51.0, 240.0, 1000.0), (Fort::Citadel, 312.0, 1500.0, 2500.0)] {
+        for (fort, wall, walk) in [(Fort::Simple, 24.0, 80.0), (Fort::Advanced, 51.0, 240.0)] {
             for block_gate in [false, true] {
                 let mut w = World::new();
                 let m = Vec2::splat(513.0);
@@ -235,7 +233,7 @@ mod tests {
                 if block_gate {
                     assert_eq!(d, crate::sim::flow::UNREACHABLE, "{fort:?}");
                 } else {
-                    assert!((walk..most).contains(&(d as f32)), "{fort:?}: {d}");
+                    assert!((walk..1000.0).contains(&(d as f32)), "{fort:?}: {d}");
                 }
             }
         }
