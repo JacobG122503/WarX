@@ -24,6 +24,7 @@ The first build takes a minute or two. After that it's fast.
 | 1–7 | Infantry, Sniper, Swordsman, Heavy, Medic, Rocket Soldier, Engineer |
 | 8 / 9 / 0 | Tank, MG Nest, Mortar Nest |
 | Z / G / C / V / X | Wall, Half Wall, Sandbags, Barbed Wire, Eraser |
+| P | Shotgunner |
 | N | Scout |
 | K | Suicide Bomber |
 | B | Barracks |
@@ -87,6 +88,8 @@ Presets are stored in `~/Library/Application Support/WarX/presets/`.
 - **Sniper**: 120 m range and heavy hits. Slow to reload and fragile.
 - **Swordsman**: armored, fast melee charger.
 - **Heavy**: LMG gunner that fires 8-round bursts. Slow and armored.
+- **Shotgunner**: closes in to fire a spread of 9 pellets, each hitting the first enemy in its way. Up close
+  one blast kills; at its full 16 m it scatters over the crowd. Weak against armor.
 - **Medic**: heals wounded allies from up to 6 m away, worst hurt first. It works a few metres behind
   the front line and backs off when enemies get through. Carries a weak pistol.
 - **Scout**: runs around the map with binoculars that see 220 m, keeping clear of enemies. See

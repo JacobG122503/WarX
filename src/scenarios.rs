@@ -192,6 +192,14 @@ fn army(world: &mut World, team: u8, center: Vec2, facing: Vec2, size: f32, spac
     }
 }
 
+/// Shotgunners against a line of infantry, for looking at them.
+pub fn shotguns_test(world: &mut World) {
+    world.clear_all();
+    let m = MAP_SIZE * 0.5;
+    fill_rect(world, Kind::Shotgunner, 0, Vec2::new(m - 24.0, m - 12.0), Vec2::new(m - 14.0, m + 12.0), 1.8, Vec2::X);
+    fill_rect(world, Kind::Infantry, 1, Vec2::new(m + 6.0, m - 12.0), Vec2::new(m + 14.0, m + 12.0), 1.6, -Vec2::X);
+}
+
 /// Two fortified armies and a contested middle.
 pub fn demo(world: &mut World) {
     world.clear_all();

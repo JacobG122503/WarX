@@ -324,6 +324,7 @@ impl App {
             KeyCode::KeyB => game.select(Tool::Troop(Kind::Barracks)),
             KeyCode::KeyL => game.select(Tool::Troop(Kind::Flag)),
             KeyCode::KeyO => game.select(Tool::Fort),
+            KeyCode::KeyP => game.select(Tool::Troop(Kind::Shotgunner)),
             KeyCode::KeyN => game.select(Tool::Troop(Kind::Scout)),
             KeyCode::KeyK => game.select(Tool::Troop(Kind::Bomber)),
             KeyCode::KeyX => game.select(Tool::Erase),
@@ -589,6 +590,7 @@ fn screenshot(args: &[String]) {
         "bigsiege" => scenarios::big_siege_test(&mut game.world),
         "siege" => scenarios::siege_test(&mut game.world),
         "guards" => scenarios::guards_test(&mut game.world),
+        "shotguns" => scenarios::shotguns_test(&mut game.world),
         "bombers" => scenarios::bombers_test(&mut game.world),
         _ => game.load_demo(),
     }

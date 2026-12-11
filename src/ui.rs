@@ -192,6 +192,13 @@ fn paint_kind_icon(p: &egui::Painter, c: Pos2, r: f32, kind: Kind, team: Color32
             p.line_segment([c + Vec2::new(r * 0.1, r * 0.25), c + Vec2::new(r * 1.8, r * 0.25)], Stroke::new(r * 0.3, gun));
             p.circle_filled(c, r * 0.58, Color32::from_rgb(28, 28, 30));
         }
+        Kind::Shotgunner => {
+            // Short, fat barrel with a wooden pump, shells across the chest, flat cap.
+            p.line_segment([c + Vec2::new(r * 0.2, r * 0.3), c + Vec2::new(r * 1.5, r * 0.3)], Stroke::new(r * 0.28, gun));
+            p.line_segment([c + Vec2::new(r * 0.75, r * 0.3), c + Vec2::new(r * 1.15, r * 0.3)], Stroke::new(r * 0.4, Color32::from_rgb(122, 74, 36)));
+            p.line_segment([c + Vec2::new(-r * 0.6, -r * 0.65), c + Vec2::new(r * 0.5, r * 0.72)], Stroke::new(r * 0.22, Color32::from_rgb(196, 48, 34)));
+            p.circle_filled(c, r * 0.52, Color32::from_rgb(88, 66, 46));
+        }
         Kind::Tank | Kind::MgNest | Kind::MortarNest => {}
         Kind::Rocket => {
             p.line_segment([c + Vec2::new(-r * 0.9, r * 0.45), c + Vec2::new(r * 1.7, r * 0.45)], Stroke::new(r * 0.32, Color32::from_rgb(52, 58, 38)));

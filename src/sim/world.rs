@@ -9,7 +9,7 @@ use super::fx::{Decal, Fx, PKind, Particle, Tracer, MAX_TRACERS};
 use super::grid::{CollisionGrid, TargetGrid, Verdict};
 use super::kinds::{Kind, KIND_COUNT};
 use super::squads::{self, Squad};
-use super::walls::{blocks_move, Walls};
+use super::walls::{blocks_los, blocks_move, Walls};
 use super::{CELL, MAP_SIZE, MAX_TEAMS, MAX_UNITS, NAV_W, NONE, TEAM_COLORS};
 use glam::Vec2;
 use rayon::prelude::*;
@@ -168,6 +168,11 @@ const RALLY: u16 = 160;
 /// as they fire, to this share of its range. Others stay where they are.
 const PRESS_IN: f32 = 60.0;
 const PRESS_TO: f32 = 0.7;
+/// Pellets in a shotgun blast, and how far off the aim the widest go (radians).
+const PELLETS: usize = 9;
+const PELLET_SPREAD: f32 = 0.15;
+/// Shotgunners keep walking as they fire, until this share of their range.
+const SHOTGUN_TO: f32 = 0.4;
 
 /// `slot` of a troop that has no place of its own to stand watch yet.
 const NO_POST: Vec2 = Vec2::splat(-1000.0);
@@ -302,6 +307,7 @@ pub fn muzzle_offset(kind: Kind) -> (f32, f32) {
         Kind::Reaper => (2.0, 0.6),
         Kind::Shardbearer => (2.0, 0.5),
         Kind::Zeus => (1.2, 0.7),
+        Kind::Shotgunner => (1.6, 0.3),
         Kind::Barracks | Kind::Bomber | Kind::Flag => (0.0, 0.0),
     }
 }
@@ -330,6 +336,7 @@ pub enum SoundKind {
     Thunder = 13,
     /// Somebody going down.
     Splat = 14,
+    Shotgun = 15,
 }
 
 /// Something audible happened at `pos` (drained by the audio system each frame).
@@ -1681,11 +1688,16 @@ impl World {
                 Kind::Reaper => SoundKind::Clash,
                 Kind::Shardbearer => SoundKind::Cleave,
                 Kind::Zeus => SoundKind::Thunder,
+                Kind::Shotgunner => SoundKind::Shotgun,
                 Kind::Barracks | Kind::Bomber | Kind::Flag => SoundKind::Rifle,
             };
             self.sounds.push(SoundEvent { pos: su.pos, kind });
         }
 
+        if su.kind == Kind::Shotgunner {
+            self.buckshot(s, t, dir);
+            return;
+        }
         if st.melee && su.kind.cleave() > 1 {
             self.cleave(s, t, dir);
             return;
@@ -1868,6 +1880,118 @@ impl World {
                 grow: 1.1,
                 drag: 1.5,
                 color: [0.75, 0.74, 0.72, 0.32],
+                kind: PKind::Smoke,
+            });
+        }
+    }
+
+    /// A shotgun blast: every pellet flies its own way and hits the first enemy
+    /// (or wall) on it. All of them find a target up close; further out they
+    /// spread over whoever stands around it.
+    fn buckshot(&mut self, s: usize, t: usize, aim: Vec2) {
+        let su = self.units[s];
+        let st = su.kind.stats();
+        let far = st.range + st.radius + 2.0;
+        // Who could be in the way.
+        let mut near: Vec<(u32, Vec2, f32)> = Vec::new();
+        let end = su.pos + aim * far;
+        let wide = Vec2::splat(far * PELLET_SPREAD + CELL);
+        let ((x0, y0), (x1, y1)) = (Walls::cell_of(su.pos.min(end) - wide), Walls::cell_of(su.pos.max(end) + wide));
+        let mut consider = |j: u32, u: &Unit| {
+            if u.team != su.team && u.hp > 0.0 {
+                near.push((j, u.pos - su.pos, u.kind.stats().radius));
+            }
+        };
+        consider(t as u32, &self.units[t]);
+        for y in y0.max(0)..=y1.min(NAV_W as i32 - 1) {
+            for x in x0.max(0)..=x1.min(NAV_W as i32 - 1) {
+                for &j in self.cgrid.cell(y as usize * NAV_W + x as usize) {
+                    if let Some(u) = self.units.get(j as usize).filter(|_| j as usize != t) {
+                        consider(j, u);
+                    }
+                }
+            }
+        }
+        let (fwd, right) = muzzle_offset(su.kind);
+        let muzzle = su.pos + su.dir * fwd * st.radius + su.right() * right * st.radius;
+        for _ in 0..PELLETS {
+            // Denser in the middle.
+            let off = (rr(&mut self.rng, -0.5, 0.5) + rr(&mut self.rng, -0.5, 0.5)) * PELLET_SPREAD;
+            let dir = Vec2::from_angle(off).rotate(aim);
+            let mut dist = far * rr(&mut self.rng, 0.85, 1.1);
+            let mut target = NONE;
+            for &(j, at, r) in &near {
+                let along = at.dot(dir);
+                if along > 0.0 && along < dist && at.perp_dot(dir).abs() < r {
+                    (dist, target) = (along, j);
+                }
+            }
+            // Walls stop pellets on the way; low ones do so by chance, for
+            // those who stand behind them.
+            let mut wall = NONE;
+            let mut d = 0.0;
+            while d < dist {
+                let (cx, cy) = Walls::cell_of(su.pos + dir * d);
+                if blocks_los(self.walls.get(cx, cy)) && Walls::in_bounds(cx, cy) {
+                    (dist, target, wall) = (d, NONE, (cy as usize * NAV_W + cx as usize) as u32);
+                    break;
+                }
+                d += CELL * 0.25;
+            }
+            if target != NONE {
+                if let Some(c) = self.walls.cover(self.units[target as usize].pos, dir).filter(|_| self.rng.f32() > 0.45) {
+                    (dist, target, wall) = ((dist - 1.5).max(0.5), NONE, c as u32);
+                }
+            }
+            let dmg = if target != NONE {
+                let armor = self.units[target as usize].kind.stats().armor * (1.0 - st.pierce);
+                st.damage * (1.0 - armor) * rr(&mut self.rng, 0.85, 1.15)
+            } else {
+                st.damage * 0.5
+            };
+            let to = su.pos + dir * dist;
+            if self.tracers.len() < MAX_TRACERS {
+                self.tracers.push(Tracer {
+                    from: muzzle,
+                    to,
+                    t: 0.0,
+                    dur: (muzzle.distance(to) / st.bullet_speed).max(0.016),
+                    target,
+                    dmg,
+                    team: su.team,
+                    wall,
+                    width: 0.045,
+                    color: [2.8, 1.8, 0.8],
+                    len: 2.2,
+                    splash: 0.0,
+                    pierce: st.pierce,
+                    scout: false,
+                    style: 0,
+                });
+            }
+        }
+        self.fx.spawn(Particle {
+            pos: muzzle,
+            vel: Vec2::ZERO,
+            life: 0.08,
+            max_life: 0.08,
+            size: 0.65,
+            grow: 1.5,
+            drag: 0.0,
+            color: [3.2, 1.9, 0.8, 1.0],
+            kind: PKind::Glow,
+        });
+        for _ in 0..2 {
+            let vel = aim * rr(&mut self.rng, 1.5, 4.0) + Vec2::new(rr(&mut self.rng, -0.5, 0.5), rr(&mut self.rng, -0.5, 0.5));
+            self.fx.spawn(Particle {
+                pos: muzzle,
+                vel,
+                life: 0.8,
+                max_life: 0.8,
+                size: 0.3,
+                grow: 1.3,
+                drag: 2.2,
+                color: [0.75, 0.74, 0.72, 0.3],
                 kind: PKind::Smoke,
             });
         }
@@ -3680,6 +3804,14 @@ fn think(i: usize, c: &Ctx, ev: &mut Vec<Ev>) -> Unit {
                     && squads::walkable(c.walls, u.pos, tu.pos)
                 {
                     desired = dirv * s.speed;
+                } else if u.kind == Kind::Shotgunner
+                    && post.is_none()
+                    && !holding
+                    && d > s.range * SHOTGUN_TO
+                    && squads::walkable(c.walls, u.pos, tu.pos)
+                {
+                    // The closer, the more pellets find their mark.
+                    desired = dirv * s.speed * 0.7;
                 }
                 fire_at = tgt;
             } else if holding {
@@ -4708,6 +4840,65 @@ mod tests {
         w.units.pop();
         run(&mut w, 0.5);
         assert!(w.tracers.is_empty() && w.units[0].intel == 0);
+    }
+
+    #[test]
+    fn a_shotgun_hits_hard_up_close_and_spreads_out_further_off() {
+        // What one blast does to the one aimed at, and to those next to them.
+        let blast = |away: f32, wall: Option<Tile>| {
+            let (mut aimed, mut others) = (0.0, 0.0);
+            for _ in 0..40 {
+                let mut w = World::new();
+                w.spawn(Kind::Shotgunner, 0, Vec2::new(301.0, 301.0), Vec2::X);
+                for k in [0.0, -1.0, 1.0, -2.0, 2.0] {
+                    w.spawn(Kind::Infantry, 1, Vec2::new(301.0 + away, 301.0 + k), -Vec2::X);
+                }
+                // A friend in the line of fire is left alone.
+                w.spawn(Kind::Infantry, 0, Vec2::new(303.0, 301.0), Vec2::X);
+                w.recount();
+                w.cgrid.build(&w.units, true);
+                if let Some(t) = wall {
+                    let (cx, cy) = Walls::cell_of(Vec2::new(301.0 + away - 2.0, 301.0));
+                    for y in -4..=4 {
+                        w.walls.set_cell(cx, cy + y, t);
+                    }
+                }
+                w.fire(0, 1);
+                assert_eq!(w.tracers.len(), PELLETS);
+                for _ in 0..20 {
+                    w.update_tracers(1.0 / 60.0);
+                }
+                assert!(w.tracers.is_empty() && w.units[6].hp == 100.0);
+                aimed += (100.0 - w.units[1].hp) / 40.0;
+                others += w.units[2..6].iter().map(|u| 100.0 - u.hp).sum::<f32>() / 40.0;
+            }
+            (aimed, others)
+        };
+        let (close, beside) = blast(2.0, None);
+        assert!(close > 95.0 && beside < 10.0, "up close: {close} and {beside}");
+        let (aimed, others) = blast(15.0, None);
+        assert!(aimed < close * 0.5 && aimed > 15.0 && others > 20.0, "far: {aimed} and {others}");
+        let (aimed, others) = blast(10.0, Some(Tile::Wall));
+        assert_eq!((aimed, others), (0.0, 0.0), "through a wall");
+        let (open, covered) = (blast(10.0, None).0, blast(10.0, Some(Tile::Sandbag)).0);
+        assert!(covered < open * 0.75 && covered > 0.0, "cover: {open} to {covered}");
+    }
+
+    /// Even numbers in the open: good against infantry and blades, no match
+    /// for armored machine gunners.
+    #[test]
+    fn shotgunners_beat_infantry_and_lose_to_heavies() {
+        for (kind, wins) in [(Kind::Infantry, true), (Kind::Swordsman, true), (Kind::Heavy, false)] {
+            let mut w = World::new();
+            for k in 0..120 {
+                let (x, y) = ((k / 20) as f32 * 1.6, (k % 20) as f32 * 1.8);
+                w.spawn(Kind::Shotgunner, 0, Vec2::new(300.0 - x, 300.0 + y), Vec2::X);
+                w.spawn(kind, 1, Vec2::new(370.0 + x, 300.0 + y), -Vec2::X);
+            }
+            run(&mut w, 45.0);
+            let left = |t: u8| w.units.iter().filter(|u| u.team == t).count();
+            assert!(left(wins as u8) == 0, "{kind:?}: {} shotgunners left, {} of them", left(0), left(1));
+        }
     }
 
     #[test]

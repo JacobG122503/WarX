@@ -22,6 +22,7 @@ pub enum Kind {
     Scout = 15,
     Flag = 16,
     Zeus = 17,
+    Shotgunner = 18,
 }
 
 pub struct Stats {
@@ -68,7 +69,7 @@ pub struct Stats {
     pub regen: f32,
 }
 
-pub const KIND_COUNT: usize = 18;
+pub const KIND_COUNT: usize = 19;
 
 pub static STATS: [Stats; KIND_COUNT] = [
     Stats {
@@ -543,6 +544,33 @@ pub static STATS: [Stats; KIND_COUNT] = [
         repair: 0.0,
         regen: 35.0,
     },
+    // `damage` is per pellet. Where the pellets go is up to their spread, not
+    // to `accuracy`; see buckshot() in sim/world.rs.
+    Stats {
+        name: "Shotgunner",
+        blurb: "Runs in close and fires a spread of pellets that tears up crowds. Weak from afar and against armor.",
+        hp: 110.0,
+        speed: 4.4,
+        radius: 0.48,
+        range: 16.0,
+        acquire: 46.0,
+        damage: 12.0,
+        cooldown: 1.5,
+        burst: 1,
+        burst_interval: 0.0,
+        accuracy: 1.0,
+        armor: 0.1,
+        bullet_speed: 250.0,
+        melee: false,
+        heal: 0.0,
+        wall_damage: 25.0,
+        splash: 0.0,
+        pierce: 0.0,
+        min_range: 0.0,
+        indirect: false,
+        repair: 0.0,
+        regen: 0.0,
+    },
 ];
 
 impl Kind {
@@ -564,6 +592,7 @@ impl Kind {
     pub fn hotkey(self) -> String {
         match self {
             Kind::Bomber => "K".into(),
+            Kind::Shotgunner => "P".into(),
             Kind::Scout => "N".into(),
             Kind::Barracks => "B".into(),
             Kind::Flag => "L".into(),
@@ -577,6 +606,7 @@ impl Kind {
         Kind::Sniper,
         Kind::Swordsman,
         Kind::Heavy,
+        Kind::Shotgunner,
         Kind::Medic,
         Kind::Scout,
         Kind::Rocket,

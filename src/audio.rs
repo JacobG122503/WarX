@@ -15,7 +15,7 @@ use std::f32::consts::{PI, TAU};
 use std::sync::mpsc;
 
 const VARIANTS: usize = 3;
-const KINDS: usize = 15;
+const KINDS: usize = 16;
 /// Bank slots after the per-kind sounds: muffled far-away rifle shots.
 const DISTANT_BASE: usize = KINDS * VARIANTS;
 const DISTANT_VARIANTS: usize = 4;
@@ -443,6 +443,28 @@ fn synth_punch(sr: f32, seed: u32, size: f32) -> Vec<f32> {
     finish(out, sr)
 }
 
+/// Shotgun: a broad, heavy boom, then the pump racked back and forth.
+fn synth_shotgun(sr: f32, seed: u32) -> Vec<f32> {
+    let mut out = synth_gun(sr, seed, &GunParams {
+        dur: 1.4, crack_decay: 0.011, crack_gain: 1.0, body_hz: 56.0, body_decay: 0.1, body_gain: 1.3,
+        tail_decay: 0.2, tail_lp: 900.0, tail_gain: 0.9, echoes: &[(0.13, 0.3), (0.31, 0.16)],
+    });
+    let mut rng = Rng(seed.wrapping_mul(2246822519).max(1));
+    let a = lp_coef(1500.0, sr);
+    for (at, hz, gain) in [(0.36, 1150.0, 0.13), (0.5, 1500.0, 0.17)] {
+        let at = at + rng.next() * 0.02;
+        let mut lp = 0.0f32;
+        for (i, o) in out.iter_mut().skip((at * sr) as usize).take((0.08 * sr) as usize).enumerate() {
+            let t = i as f32 / sr;
+            let nz = rng.next();
+            lp += a * (nz - lp);
+            let clack = (nz - lp) * (-t / 0.006).exp() + (t * hz * TAU).sin() * 0.5 * (-t / 0.012).exp() + lp * (-t / 0.02).exp();
+            *o += clack * gain;
+        }
+    }
+    finish(out, sr)
+}
+
 /// Somebody going down: a dull body blow, a wet squelch, and drops landing.
 fn synth_splat(sr: f32, seed: u32) -> Vec<f32> {
     let n = (0.55 * sr) as usize;
@@ -646,6 +668,7 @@ fn base_gain(kind: SoundKind) -> f32 {
         SoundKind::Slam => 0.75,
         SoundKind::Thunder => 1.0,
         SoundKind::Splat => 0.36,
+        SoundKind::Shotgun => 0.46,
     }
 }
 
@@ -679,6 +702,7 @@ fn weight(kind: SoundKind) -> f32 {
         SoundKind::Clash => 1.4,
         SoundKind::Punch => 1.4,
         SoundKind::Cleave => 1.4,
+        SoundKind::Shotgun => 1.4,
         SoundKind::Pistol => 0.5,
         _ => 1.0,
     }
@@ -732,7 +756,8 @@ fn build_bank(sr: f32) -> Vec<Vec<f32>> {
                 11 => synth_sword(sr, seed, 1.7),
                 12 => synth_punch(sr, seed, 2.6),
                 13 => synth_thunder(sr, seed),
-                _ => synth_splat(sr, seed),
+                14 => synth_splat(sr, seed),
+                _ => synth_shotgun(sr, seed),
             });
         }
     }
@@ -913,7 +938,8 @@ fn kind_of(k: usize) -> SoundKind {
         11 => SoundKind::Cleave,
         12 => SoundKind::Slam,
         13 => SoundKind::Thunder,
-        _ => SoundKind::Splat,
+        14 => SoundKind::Splat,
+        _ => SoundKind::Shotgun,
     }
 }
 
@@ -921,7 +947,7 @@ fn kind_of(k: usize) -> SoundKind {
 pub fn export_bank(dir: &std::path::Path) -> std::io::Result<()> {
     let sr = 48_000.0;
     let bank = build_bank(sr);
-    let names = ["rifle", "sniper", "lmg", "pistol", "sword", "cannon", "explosion", "rocket", "mortar", "punch", "zap", "cleave", "slam", "thunder", "splat"];
+    let names = ["rifle", "sniper", "lmg", "pistol", "sword", "cannon", "explosion", "rocket", "mortar", "punch", "zap", "cleave", "slam", "thunder", "splat", "shotgun"];
     std::fs::create_dir_all(dir)?;
     for (i, s) in bank.iter().enumerate() {
         let name = if i < DISTANT_BASE {

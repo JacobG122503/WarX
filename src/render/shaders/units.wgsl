@@ -425,6 +425,28 @@ fn fs_unit(in: UOut) -> @location(0) vec4<f32> {
             let pulse = 0.7 + 0.3 * sin(g.time * 5.0);
             col = vec4<f32>(col.rgb + vec3<f32>(0.9, 1.6, 2.6) * inside * pulse * (0.6 - hp) * 2.0, col.a);
         }
+    } else if (kind == 18u) {
+        // Shotgunner: short double barrel with a wooden pump that racks after
+        // each shot, red shells on a bandolier, brown flat cap.
+        let belt = abs(dot(f, vec2<f32>(0.77, 0.64)) + 0.1) - 0.11;
+        col = over(col, vec3<f32>(0.10, 0.055, 0.03), cov(max(belt, body_d + 0.08), aa));
+        let along = dot(f, vec2<f32>(-0.64, 0.77));
+        let shell = length(vec2<f32>((fract(along * 3.6) - 0.5) / 3.6, belt + 0.11)) - 0.085;
+        col = over(col, vec3<f32>(0.55, 0.06, 0.04), cov(max(shell, body_d + 0.12), aa));
+        let gun = sd_box(f - vec2<f32>(0.85, 0.3), vec2<f32>(0.62, 0.11)) - 0.02;
+        col = over(col, gunmetal, cov(gun, aa));
+        let groove = sd_box(f - vec2<f32>(1.0, 0.3), vec2<f32>(0.46, 0.014));
+        col = over(col, vec3<f32>(0.12, 0.12, 0.13), cov(groove, aa));
+        let rack = 0.22 * smoothstep(0.0, 0.25, flash) * (1.0 - smoothstep(0.25, 0.6, flash));
+        let pump = sd_box(f - vec2<f32>(0.98 - rack, 0.3), vec2<f32>(0.2, 0.15)) - 0.03;
+        col = over(col, vec3<f32>(0.26, 0.12, 0.045), cov(pump, aa));
+        col = muzzle_glow(col, f, vec2<f32>(1.6, 0.3), flash, 0.7);
+        let hp_ = f - vec2<f32>(-0.05, 0.0);
+        let hd = length(hp_) - 0.5;
+        let hl = clamp(dot(hp_ / 0.5, L), -1.0, 1.0);
+        let brim = length((f - vec2<f32>(0.36, 0.0)) / vec2<f32>(0.62, 1.0)) - 0.36;
+        col = over(col, vec3<f32>(0.075, 0.05, 0.03), cov(brim, aa));
+        col = over(col, mix(team * 0.35, vec3<f32>(0.17, 0.11, 0.065), 0.75) * (0.8 + 0.45 * hl), cov(hd, aa));
     } else if (kind == 17u) {
         // Zeus: bare arms, a thunderbolt blazing in the raised right hand,
         // flowing white hair and beard under a gold laurel.
