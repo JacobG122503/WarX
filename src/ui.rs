@@ -852,7 +852,8 @@ fn left_panel(ctx: &egui::Context, game: &mut Game) {
                 ("Space / click", "attack"),
                 ("E / two-finger click", "second ability"),
                 ("Q  /  F", "more abilities"),
-                ("Shift", "Flash: full speed"),
+                ("Shift", "sprint"),
+                ("I", "immortal"),
                 ("P", "pause"),
                 ("Esc", "release"),
             ] {
@@ -1380,7 +1381,7 @@ fn control_hud(ctx: &egui::Context, game: &mut Game, free: Rect) -> f32 {
     let name = text(&u.kind.name().to_uppercase(), 16.0, bold());
     let n = game.world.score.kills as usize;
     let kills = text(&format!("{} {}", fmt_num(n), if n == 1 { "KILL" } else { "KILLS" }), 14.0, bold());
-    let w = row.max(name.size().x + kills.size().x + 40.0).max(270.0) + pad * 2.0;
+    let w = row.max(name.size().x + kills.size().x + 130.0).max(300.0) + pad * 2.0;
     let h = 96.0;
     let panel = Rect::from_min_size(Pos2::new(free.center().x - w * 0.5, free.bottom() - 28.0 - h), Vec2::new(w, h));
     p.rect_filled(panel, 9.0, PANEL_BG.to_opaque());
@@ -1388,6 +1389,7 @@ fn control_hud(ctx: &egui::Context, game: &mut Game, free: Rect) -> f32 {
     p.rect_stroke(panel, 9.0, Stroke::new(1.0_f32, team.linear_multiply(0.6)), egui::StrokeKind::Inside);
 
     let y = panel.top() + 9.0;
+    let checkbox = Pos2::new(panel.left() + pad + name.size().x + 14.0, panel.top() + 8.0);
     p.galley_with_override_text_color(Pos2::new(panel.left() + pad, y), name, team);
     p.galley_with_override_text_color(Pos2::new(panel.right() - pad - kills.size().x, y + 1.0), kills, ACCENT);
 
@@ -1396,6 +1398,7 @@ fn control_hud(ctx: &egui::Context, game: &mut Game, free: Rect) -> f32 {
     let k = (u.hp / s.hp).clamp(0.0, 1.0);
     p.rect_filled(bar, 4.0, Color32::from_rgb(40, 22, 22));
     let full = egui::lerp(egui::Rgba::from(Color32::from_rgb(205, 52, 40))..=egui::Rgba::from(Color32::from_rgb(72, 170, 82)), (k * 1.4 - 0.2).clamp(0.0, 1.0));
+    let full = if game.world.immortal { Color32::from_rgb(206, 158, 44) } else { full.into() };
     p.rect_filled(Rect::from_min_size(bar.min, Vec2::new(bar.width() * k, bar.height())), 4.0, full);
     let hp = format!("{} / {}", fmt_num(u.hp.ceil().max(0.0) as usize), fmt_num(s.hp as usize));
     p.text(bar.center(), Align2::CENTER_CENTER, hp, FontId::new(11.5, bold()), Color32::WHITE);
@@ -1420,6 +1423,17 @@ fn control_hud(ctx: &egui::Context, game: &mut Game, free: Rect) -> f32 {
         p.galley_with_override_text_color(at, name, if bright { TEXT } else { TEXT_DIM });
         x += r.width() + gap;
     }
+
+    egui::Area::new(egui::Id::new("immortal"))
+        .order(egui::Order::Foreground)
+        .fixed_pos(checkbox)
+        .fade_in(false)
+        .show(ctx, |ui| {
+            visible_checkboxes(ui);
+            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+            ui.spacing_mut().interact_size.y = 20.0;
+            ui.checkbox(&mut game.world.immortal, RichText::new("Immortal").size(13.5).family(semi())).on_hover_text("I");
+        });
 
     let release = egui::Button::new(RichText::new("RELEASE").size(12.5).family(bold()).color(TEXT)).fill(PANEL_BG.to_opaque()).stroke(Stroke::new(1.0_f32, BORDER));
     let clicked = egui::Area::new(egui::Id::new("release_control"))
@@ -1612,6 +1626,12 @@ mod tests {
         frame(&ctx, &mut g, vec![Event::PointerMoved(spot)]);
         frame(&ctx, &mut g, vec![]);
         assert!(!ctx.is_pointer_over_area());
+        // The checkbox.
+        let r = ctx.memory(|m| m.area_rect(egui::Id::new("immortal"))).unwrap();
+        for on in [true, false, true] {
+            click_at(&ctx, &mut g, r.center());
+            assert_eq!(g.world.immortal, on);
+        }
         // Every kind's panel fits between the side panels.
         for kind in Kind::ALL.into_iter().filter(|k| pilot::can_control(*k)) {
             g.world.units[0].kind = kind;
@@ -1621,7 +1641,7 @@ mod tests {
         }
         let r = ctx.memory(|m| m.area_rect(egui::Id::new("release_control"))).unwrap();
         click_at(&ctx, &mut g, r.center());
-        assert!(g.controlled().is_none() && g.followed().is_some());
+        assert!(g.controlled().is_none() && g.followed().is_some() && !g.world.immortal);
     }
 
     #[test]

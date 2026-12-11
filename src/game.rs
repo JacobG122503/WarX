@@ -517,12 +517,14 @@ impl Game {
         let wide = (self.cam.free_max.x - self.cam.free_min.x).max(64.0);
         self.controls.zoom_to = Some(wide / CONTROL_VIEW).filter(|z| *z > self.cam.zoom);
         self.world.score = Default::default();
+        self.world.immortal = false;
         self.world.hands = Some(Hands { aim: self.mouse_world, ..Default::default() });
     }
 
     /// Leave the troop to itself again, but keep following it.
     pub fn let_go(&mut self) {
         self.world.hands = None;
+        self.world.immortal = false;
         self.controls = Controls::default();
         // Or the keys still held would move the map away.
         self.pan_keys = PanKeys::default();
@@ -1159,8 +1161,10 @@ mod tests {
         g.update(1.0 / 120.0);
         assert!(g.controlled().is_some());
         assert!(g.cam.screen_to_world(g.cam.free_center()).distance(at) < 0.5);
+        g.world.immortal = true;
         // Letting go with the key still down leaves the view where it is.
         g.let_go();
+        assert!(!g.world.immortal);
         play(&mut g, 0.5);
         assert!(g.followed().is_some());
     }

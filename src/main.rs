@@ -373,6 +373,7 @@ fn control_key(game: &mut Game, code: KeyCode, pressed: bool) {
         KeyCode::ShiftLeft | KeyCode::ShiftRight => game.set_run(pressed),
         _ if !pressed => {}
         KeyCode::KeyP => game.start_or_toggle(),
+        KeyCode::KeyI => game.world.immortal = !game.world.immortal,
         KeyCode::Escape if game.tool != Tool::None => game.select(Tool::None),
         KeyCode::Escape => game.let_go(),
         KeyCode::KeyH => game.show_left = !game.show_left,
@@ -914,6 +915,8 @@ mod tests {
         control_key(&mut g, KeyCode::KeyF, true);
         (0..120).for_each(|_| g.update(1.0 / 120.0));
         assert!(g.controlled().unwrap().pos.x < 480.0);
+        control_key(&mut g, KeyCode::KeyI, true);
+        assert!(g.world.immortal);
         // P pauses; Space goes on, and only then attacks.
         control_key(&mut g, KeyCode::KeyP, true);
         assert!(g.phase == Phase::Paused);

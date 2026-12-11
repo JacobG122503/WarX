@@ -546,6 +546,8 @@ pub struct World {
     /// how it's going.
     pub hands: Option<pilot::Hands>,
     pub score: pilot::Score,
+    /// Nothing hurts the unit the player controls.
+    pub immortal: bool,
     /// What happens right now is the player's doing.
     by_player: bool,
     /// Indices of every barracks (rebuilt by recount, extended by spawn).
@@ -646,6 +648,7 @@ impl World {
             follow: NONE,
             hands: None,
             score: Default::default(),
+            immortal: false,
             by_player: false,
             barracks: Vec::new(),
             flags: Vec::new(),
@@ -1080,6 +1083,7 @@ impl World {
     pub fn clear_all(&mut self) {
         self.follow = NONE;
         self.hands = None;
+        self.immortal = false;
         self.units.clear();
         self.squads.clear();
         self.place_intel = true;
@@ -1113,6 +1117,7 @@ impl World {
         let v = self.walls.version;
         self.follow = NONE;
         self.hands = None;
+        self.immortal = false;
         self.units = s.units.clone();
         self.squads = s.squads.clone();
         self.walls = s.walls.clone();
@@ -1497,8 +1502,13 @@ impl World {
                     continue;
                 }
                 any = true;
-                self.units[i].hp = 0.0;
-                self.units[i].task = TASK_DETONATED;
+                let survives = self.immortal && i as u32 == self.driven();
+                if survives {
+                    self.units[i].task = TASK_NONE;
+                } else {
+                    self.units[i].hp = 0.0;
+                    self.units[i].task = TASK_DETONATED;
+                }
                 // Whoever they were running at takes the full force if reached.
                 let direct = self
                     .units
@@ -1509,6 +1519,9 @@ impl World {
                 self.by_player = i as u32 == self.driven();
                 self.blast(u.pos, s.splash, s.damage, u.team, s.pierce, direct, Hit::Vest);
                 self.by_player = false;
+                if survives {
+                    continue;
+                }
                 for k in 0..5 {
                     let (off, size) = if k == 0 { (0.0, 3.0) } else { (rr(&mut self.rng, 1.2, 3.2), rr(&mut self.rng, 1.0, 2.0)) };
                     let dir = Vec2::from_angle(self.rng.f32() * std::f32::consts::TAU);
@@ -2398,6 +2411,9 @@ impl World {
         let killed;
         let team;
         let victim = self.units[t].kind;
+        if self.immortal && t as u32 == self.driven() {
+            return;
+        }
         if victim == Kind::Flag {
             self.damage_flag(t, dmg, from_team);
             return;
@@ -3784,7 +3800,13 @@ fn travel(i: usize, c: &Ctx, n: &mut Unit, mut desired: Vec2, marching: bool, ev
         // A plate-powered bound: full speed at once.
         n.vel = desired;
     } else {
-        let a = 1.0 - (-dt * if u.kind.is_truck() { 3.0 } else { 9.0 }).exp();
+        // Trucks take a moment to get going, and brake harder than that.
+        let quick = match u.kind.is_truck() {
+            true if desired.length_squared() < n.vel.length_squared() => 6.0,
+            true => 3.0,
+            false => 9.0,
+        };
+        let a = 1.0 - (-dt * quick).exp();
         n.vel = n.vel.lerp(desired * mult, a);
     }
     let mut p = u.pos + n.vel * dt;

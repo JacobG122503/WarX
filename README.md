@@ -74,8 +74,9 @@ fights by itself. Barracks and flags can't be played as.
 | Space, or click | Attack. Hold to keep attacking |
 | E, or right click (two-finger click) | Second ability |
 | Q / F | Further abilities |
-| Shift | Flash: full speed (Mach 2) |
+| Shift | Sprint: 1.6× speed, or Mach 2 for Flash |
 | Pinch / mouse wheel / + − | Zoom |
+| I, or the Immortal checkbox | Nothing can hurt it until you hand it back |
 | P | Pause / resume |
 | Esc, or RELEASE | Hand it back to itself, still following it |
 
@@ -153,9 +154,9 @@ Presets are stored in `~/Library/Application Support/WarX/presets/`.
 - **Tank**: heavily armored cannon. Shells explode on impact, hurting every enemy nearby and smashing defenses.
   With no way around a wall, it shells and grinds its way through.
   Drives over barbed wire and grinds through sandbags and walls.
-- **MG Truck**: a pickup with a machine gun on the back. The fastest vehicle. It circles the enemy, firing as
+- **MG Truck**: a pickup with a machine gun on the back. The fastest vehicle, at 15 m/s (54 km/h). It circles the enemy, firing as
   it goes, and parks to shoot when friends are in the way.
-- **Mortar Truck**: a pickup with a mortar on the back. Parks to lob shells over walls from up to 130 m, and
+- **Mortar Truck**: a pickup with a mortar on the back, 13 m/s. Parks to lob shells over walls from up to 130 m, and
   drives off when anyone gets within 30 m, since it can't hit anything closer than 25 m.
 
 Trucks have light armor, can't break through walls and are slowed by barbed wire. Engineers can repair them.

@@ -22,7 +22,7 @@ pub struct Hands {
     pub aim: Vec2,
     /// By `Button`.
     pub held: [bool; 4],
-    /// Flash: at full speed.
+    /// Sprinting.
     pub run: bool,
 }
 
@@ -89,7 +89,7 @@ pub fn charge(u: &Unit, b: Button) -> f32 {
         (Kind::Shardbearer, Button::Alt) => (u.special, LUNGE_COOLDOWN),
         (Kind::Zeus, Button::Alt) => (u.special, zeus::STORM_COOLDOWN),
         (Kind::Zeus, Button::Q) => (u.rate, zeus::CLAP_COOLDOWN),
-        (Kind::Flash | Kind::Bomber, _) => return 1.0,
+        (Kind::Flash, _) => return 1.0,
         (_, Button::Fire) | (Kind::Zeus, Button::F) => (u.cooldown, s.cooldown),
         _ => return 1.0,
     };
@@ -125,6 +125,8 @@ const BLITZ_PICK: f32 = 5.0;
 const BLITZ_REACH: f32 = 35.0;
 /// Flash taking it easy, m/s.
 const CRUISE: f32 = 40.0;
+/// Everyone else sprints at this many times their speed.
+const SPRINT: f32 = 1.6;
 /// Let go of the trigger for this long, the next burst is a full one, s.
 const NEW_BURST: f32 = 0.35;
 /// How far the engineer works, and the time between putting down new cells.
@@ -302,6 +304,7 @@ pub(super) fn think(i: usize, c: &Ctx, hands: &Hands, ev: &mut Vec<Ev>) -> Unit 
     // The very spot pointed at, as far as `range` goes.
     let spot = |range: f32| u.pos + (hands.aim - u.pos).clamp_length_max(range);
     let go = hands.go.clamp_length_max(1.0);
+    let pace = s.speed * if hands.run { SPRINT } else { 1.0 };
 
     // ---- move
     match u.kind {
@@ -324,9 +327,9 @@ pub(super) fn think(i: usize, c: &Ctx, hands: &Hands, ev: &mut Vec<Ev>) -> Unit 
             let desired = if lunging {
                 n.dir * LUNGE_SPEED
             } else if u.kind.is_vehicle() {
-                trucks::steer(&mut n, go * s.speed, dt)
+                trucks::steer(&mut n, go * pace, dt)
             } else {
-                go * s.speed
+                go * pace
             };
             let ran_into = travel(i, c, &mut n, desired, true, ev);
             bump(i, c, &mut n);
@@ -371,8 +374,10 @@ pub(super) fn think(i: usize, c: &Ctx, hands: &Hands, ev: &mut Vec<Ev>) -> Unit 
             }
         }
         Kind::Bomber => {
-            if hands.on(Button::Fire) {
+            // The cooldown is for those who live to do it again.
+            if hands.on(Button::Fire) && n.cooldown <= 0.0 {
                 n.task = TASK_DETONATE;
+                n.cooldown = s.cooldown;
             }
         }
         Kind::Flash => {
@@ -726,6 +731,20 @@ mod tests {
     }
 
     #[test]
+    fn shift_sprints() {
+        for kind in Kind::ALL.into_iter().filter(|k| can_control(*k) && !k.is_static()) {
+            let gone = [false, true].map(|sprint| {
+                let mut w = pilot(kind);
+                let h = w.hands.as_mut().unwrap();
+                (h.go, h.run) = (Vec2::X, sprint);
+                run(&mut w, if kind == Kind::Flash { 0.3 } else { 5.0 });
+                me(&w).pos.distance(HERE)
+            });
+            assert!(gone[1] > gone[0] * 1.5, "{kind:?}: {gone:?}");
+        }
+    }
+
+    #[test]
     fn every_troop_faces_the_cursor() {
         for kind in Kind::ALL.into_iter().filter(|k| can_control(*k)) {
             let mut w = pilot(kind);
@@ -871,6 +890,40 @@ mod tests {
         hold(&mut w, &[Button::Fire], HERE);
         run_pinned(&mut w, 0.1);
         assert_eq!((w.follow, w.score.kills, enemies(&w, Kind::Infantry)), (NONE, 3, 0));
+    }
+
+    #[test]
+    fn nothing_hurts_the_immortal_until_let_go() {
+        for kind in Kind::ALL.into_iter().filter(|k| can_control(*k)) {
+            let mut w = pilot(kind);
+            w.immortal = true;
+            let friend = HERE - Vec2::X * 4.0;
+            w.spawn(Kind::Infantry, 0, friend, Vec2::X);
+            for hit in [Hit::Ranged, Hit::Vest, Hit::Melee, Hit::Speedster, Hit::Soul, Hit::Bolt] {
+                w.damage_unit(0, 1e6, 1, Vec2::X, hit);
+            }
+            assert_eq!(me(&w).hp, kind.stats().hp, "{kind:?}");
+            w.damage_unit(2, 1e6, 1, Vec2::X, Hit::Ranged);
+            assert!(w.units[2].hp < 0.0, "nobody else is");
+            w.hands = None;
+            for _ in 0..1000 {
+                w.damage_unit(0, 1e6, 1, Vec2::X, Hit::Speedster);
+            }
+            assert!(w.units[0].hp <= 0.0, "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn immortal_bombers_go_off_again_and_again() {
+        let mut w = pilot(Kind::Bomber);
+        w.immortal = true;
+        dummies(&mut w, Kind::Infantry, &[HERE + Vec2::X * 2.0]);
+        hold(&mut w, &[Button::Fire], HERE);
+        run_pinned(&mut w, 1.1);
+        assert_eq!((w.score.kills, w.counts[0][Kind::Bomber as usize]), (1, 1));
+        dummies(&mut w, Kind::Infantry, &[HERE + Vec2::X * 2.0]);
+        run_pinned(&mut w, 1.1);
+        assert_eq!((w.score.kills, w.counts[0][Kind::Bomber as usize]), (2, 1));
     }
 
     #[test]
