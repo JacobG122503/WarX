@@ -3369,7 +3369,7 @@ fn to_post(c: &Ctx, u: &Unit) -> Vec2 {
     let to = u.slot - u.pos;
     let d = to.length();
     // Once there, no fussing over a nudge from someone walking by.
-    if d < 0.4 || (d < 1.2 && u.vel.length_squared() < 0.1) {
+    if d < 0.4 || (d < 1.2 && u.vel.length_squared() < 0.1) || (u.kind.is_truck() && trucks::parks(u, d)) {
         return Vec2::ZERO;
     }
     let around = if d < 2.0 || u.flags & F_CLEAR != 0 || c.flow.ready & (1 << way) == 0 { None } else { c.flow.dir(way, u.pos, c.walls) };
@@ -3513,6 +3513,9 @@ fn keep_slot(c: &Ctx, u: &Unit, q: &Squad) -> Vec2 {
     let speed = u.kind.stats().speed;
     let slot = q.pos + u.slot;
     let to = slot - u.pos;
+    if u.kind.is_truck() && q.vel.length_squared() < 0.25 && trucks::parks(u, to.length()) {
+        return Vec2::ZERO;
+    }
     let direct = (q.vel + to * 2.5).clamp_length_max(speed);
     if to.length_squared() < 1.0 || squads::walkable(c.walls, u.pos, slot) {
         return direct;

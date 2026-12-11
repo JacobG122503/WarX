@@ -2,8 +2,16 @@
 
 use super::*;
 
-/// How fast the hull turns, rad/s.
+/// How fast the hull turns, rad/s, if it's going at least this fast (m/s).
 const STEER: f32 = 2.6;
+const FULL_STEER: f32 = 4.0;
+/// They back up to somewhere behind them rather than turn around, if it's no
+/// farther than they'd go at this speed (m/s).
+const REVERSE: f32 = 3.5;
+/// Close enough to its place to park, and how far it has to be off before it
+/// starts up again, m.
+const ARRIVED: f32 = 1.0;
+const LEFT_BEHIND: f32 = 3.0;
 /// Where the weapon sits, in body radii along the hull (behind the cab).
 pub const BED: f32 = -0.58;
 /// Hulls are longer than wide: this much of one has to fit between walls, m.
@@ -30,11 +38,22 @@ pub fn steer(n: &mut Unit, desired: Vec2, dt: f32) -> Vec2 {
     if speed < 0.2 {
         return Vec2::ZERO;
     }
-    let off = (desired.to_angle() - n.hull + PI).rem_euclid(TAU) - PI;
-    let turn = off.clamp(-STEER * dt, STEER * dt);
+    let mut off = (desired.to_angle() - n.hull + PI).rem_euclid(TAU) - PI;
+    let back = speed < REVERSE && off.abs() > 0.5 * PI;
+    if back {
+        off -= PI * off.signum();
+    }
+    let most = STEER * (speed / FULL_STEER).min(1.0) * dt;
+    let turn = off.clamp(-most, most);
     n.hull = (n.hull + turn + PI).rem_euclid(TAU) - PI;
     // Slow in the turns, but always rolling a little.
-    hull_dir(n) * speed * (off - turn).cos().max(0.12)
+    hull_dir(n) * if back { -speed } else { speed } * (off - turn).cos().max(0.12)
+}
+
+/// Is it all right to stay put, `off` meters from its place? Trucks can't step
+/// sideways: fussing over the last bit would have them turning on the spot.
+pub fn parks(u: &Unit, off: f32) -> bool {
+    off < ARRIVED || off < LEFT_BEHIND && u.vel.length_squared() < 0.1
 }
 
 /// Nothing to run into this far ahead?
@@ -203,6 +222,45 @@ mod tests {
             let hurt = w.units.iter().any(|u| u.kind == Kind::Barracks && u.hp < 4000.0) || w.units.iter().all(|u| u.kind != Kind::Barracks);
             assert_eq!(hurt, gate, "gate: {gate}");
         }
+    }
+
+    /// Blocks of them roll up to the enemy and stop and go as they fight.
+    #[test]
+    fn trucks_dont_turn_on_the_spot_to_keep_formation() {
+        use crate::scenarios::{place_formation, FormationPreview};
+        for kind in [Kind::MgTruck, Kind::MortarTruck] {
+            let mut w = World::new();
+            let (a, b) = (Vec2::new(300.0, 470.0), Vec2::new(360.0, 510.0));
+            let n = place_formation(&mut w, &FormationPreview { kind, team: 0, a, b, spacing: 1.4, block: 8, facing: Vec2::X });
+            let (a, b) = (Vec2::new(530.0, 440.0), Vec2::new(600.0, 540.0));
+            place_formation(&mut w, &FormationPreview { kind: Kind::Infantry, team: 1, a, b, spacing: 1.5, block: 8, facing: -Vec2::X });
+            let (mut turned, mut shots) = (0.0, 0);
+            for _ in 0..(35.0 / DT) as usize {
+                for u in w.units.iter_mut() {
+                    u.hp = u.kind.stats().hp;
+                }
+                let before: Vec<Unit> = w.units.iter().filter(|u| u.kind == kind).copied().collect();
+                w.step(DT);
+                for (a, b) in before.iter().zip(w.units.iter().filter(|u| u.kind == kind)) {
+                    shots += (b.flash > a.flash) as u32;
+                    if b.vel.length() < 1.5 {
+                        turned += hull_dir(a).angle_to(hull_dir(b)).abs();
+                    }
+                }
+            }
+            let each = turned / n as f32;
+            println!("{kind:?}: turned {each} rad each at a crawl, {shots} shots");
+            assert!(shots > 100 && each < 1.5);
+        }
+    }
+
+    #[test]
+    fn trucks_back_up_to_what_is_right_behind_them() {
+        let mut u = Unit { hull: 0.0, ..Unit::default() };
+        for _ in 0..60 {
+            assert!(steer(&mut u, Vec2::new(-2.0, 0.3), DT).x < 0.0);
+        }
+        assert!(hull_dir(&u).x > 0.9);
     }
 
     #[test]
