@@ -9,12 +9,10 @@
 //!   squad_count × { group u32, pos f32×2, facing f32×2, station f32×2,
 //!                   half f32×2, spacing f32, kind u8, team u8 },
 //!   barracks_count u32,
-//!   barracks_count × { unit u32, rate f32, limit u32 (u32::MAX: none) },
-//!   fort_count u32,
-//!   fort_count × { flag unit u32, fort u8 }
+//!   barracks_count × { unit u32, rate f32, limit u32 (u32::MAX: none) }
 //! Older files still load: version 1 units end after `kind`, version 2 units
-//! after `garrison`, neither has squads, version 3 ends after those, and
-//! version 4 after the barracks.
+//! after `garrison`, neither has squads, and version 3 ends after those.
+//! Version 5 has a list of forts at the end, which no longer means anything.
 
 use crate::sim::world::{Unit, EMPTY_GARRISON};
 use crate::sim::squads::Squad;
@@ -26,9 +24,9 @@ use std::io;
 use std::path::PathBuf;
 
 const MAGIC: &[u8; 4] = b"WARX";
-const VERSION: u32 = 5;
+const VERSION: u32 = 6;
 /// Bytes per unit, by version.
-const UNIT_SIZE: [usize; 5] = [18, 19, 32, 32, 32];
+const UNIT_SIZE: [usize; 6] = [18, 19, 32, 32, 32, 32];
 const SQUAD_SIZE: usize = 42;
 const EXT: &str = "warx";
 
@@ -120,12 +118,6 @@ pub fn save(name: &str, world: &World) -> io::Result<()> {
         buf.extend_from_slice(&u.rate.to_le_bytes());
         buf.extend_from_slice(&u.cap.to_le_bytes());
     }
-    let forts: Vec<(usize, &Unit)> = world.units.iter().enumerate().filter(|(_, u)| u.fort != 0).collect();
-    buf.extend_from_slice(&(forts.len() as u32).to_le_bytes());
-    for (i, u) in forts {
-        buf.extend_from_slice(&(i as u32).to_le_bytes());
-        buf.push(u.fort);
-    }
     fs::create_dir_all(dir())?;
     // Write to a temp file then rename, so a crash never leaves half a preset.
     let path = path_for(name);
@@ -203,13 +195,6 @@ pub fn load(name: &str, world: &mut World) -> io::Result<usize> {
             barracks.insert(u32_of(&b[0..4]) as usize, (if rate >= 0.0 { rate } else { 1.0 }, u32_of(&b[8..12])));
         }
     }
-    let mut forts = HashMap::new();
-    if version >= 5 {
-        for _ in 0..u32_of(take(4)?) {
-            let b = take(5)?;
-            forts.insert(u32_of(&b[0..4]) as usize, b[4]);
-        }
-    }
 
     world.clear_all();
     for (i, t) in tiles.iter().enumerate() {
@@ -227,7 +212,6 @@ pub fn load(name: &str, world: &mut World) -> io::Result<usize> {
             if let Some(&(rate, cap)) = barracks.get(&i) {
                 (u.rate, u.cap) = (rate, cap);
             }
-            u.fort = forts.get(&i).copied().unwrap_or(0);
             if let Some(q) = world.squads.get_mut(squad as usize) {
                 u.squad = squad;
                 u.slot = slot;
@@ -267,7 +251,6 @@ mod tests {
         w.units.iter_mut().find(|u| u.kind == Kind::Barracks).unwrap().garrison = Kind::Swordsman as u8;
         let b = w.units.iter_mut().find(|u| u.kind == Kind::Barracks).unwrap();
         (b.rate, b.cap) = (2.5, 40);
-        w.units.iter_mut().find(|u| u.kind == Kind::Flag).unwrap().fort = 6;
         w.units[2].omni = false;
         w.units[3].defend = true;
         let pv = crate::scenarios::FormationPreview {
@@ -292,7 +275,7 @@ mod tests {
         }
         for (a, b) in w.units.iter().zip(&w2.units) {
             assert_eq!((a.omni, a.defend, a.squad, a.slot), (b.omni, b.defend, b.squad, b.slot));
-            assert_eq!((a.rate, a.cap, a.fort), (b.rate, b.cap, b.fort));
+            assert_eq!((a.rate, a.cap), (b.rate, b.cap));
         }
         assert!(!w.squads.is_empty());
         assert_eq!(format!("{:?}", w.squads), format!("{:?}", w2.squads));

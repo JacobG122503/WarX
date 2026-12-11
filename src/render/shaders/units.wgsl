@@ -31,10 +31,20 @@ const MARK: u32 = 200u;
 // Flags stay big enough to spot from any distance.
 const FLAG: u32 = 16u;
 
+fn is_truck(kind: u32) -> bool {
+    return kind == 19u || kind == 20u;
+}
+
+// Which way a truck itself points; `dir` is its weapon.
+fn hull_dir(kind_flags: u32) -> vec2<f32> {
+    let a = f32(kind_flags >> 16u) * (6.2831853 / 65536.0);
+    return vec2<f32>(cos(a), sin(a));
+}
+
 // Vehicles, nests, barracks and flags keep their shape at any size.
 fn plain_dot(kind_flags: u32) -> bool {
     let kind = kind_flags & 255u;
-    let special = kind == FLAG || kind == 5u || kind == 7u || kind == 8u || kind == 13u;
+    let special = kind == FLAG || kind == 5u || kind == 7u || kind == 8u || kind == 13u || is_truck(kind);
     return !special && ((kind_flags >> 8u) & 192u) == 0u;
 }
 
@@ -89,6 +99,13 @@ fn fs_shadow(in: UOut) -> @location(0) vec4<f32> {
         let f = vec2<f32>(dot(sq, fwd), dot(sq, rt));
         let d = sd_box(f, vec2<f32>(0.8, 0.98));
         return vec4<f32>(0.0, 0.0, 0.0, (1.0 - smoothstep(-0.05, 0.25, d)) * 0.45);
+    }
+    if (is_truck(in.kind_flags & 255u)) {
+        let fwd = hull_dir(in.kind_flags);
+        let sq = in.q - vec2<f32>(0.2, 0.28);
+        let f = vec2<f32>(dot(sq, fwd), dot(sq, vec2<f32>(-fwd.y, fwd.x)));
+        let d = sd_box(f, vec2<f32>(1.42, 0.62));
+        return vec4<f32>(0.0, 0.0, 0.0, (1.0 - smoothstep(-0.1, 0.25, d)) * 0.42 * smoothstep(2.5, 5.0, rpx));
     }
     // Airborne units cast a smaller, fainter shadow further away.
     let air = ((in.kind_flags >> 8u) & 64u) != 0u;
@@ -159,6 +176,9 @@ fn fs_unit(in: UOut) -> @location(0) vec4<f32> {
 
     if (kind == 5u) {
         return health_bar(draw_tank(in.dir, q, team, flash, hit, aa), q, rpx, hp, aa);
+    }
+    if (is_truck(kind)) {
+        return health_bar(draw_truck(hull_dir(in.kind_flags), in.dir, q, team, flash, hit, aa, kind), q, rpx, hp, aa);
     }
     if (kind == 7u || kind == 8u) {
         return health_bar(draw_nest(in.dir, q, team, flash, hit, aa, kind), q, rpx, hp, aa);
@@ -610,6 +630,77 @@ fn draw_tank(fwd: vec2<f32>, q_in: vec2<f32>, team: vec3<f32>, flash: f32, hit: 
     col = over(col, team * 0.45, cov(hatch, aa));
 
     return muzzle_glow(col, f, vec2<f32>(2.2 - recoil, 0.0), flash, 0.9);
+}
+
+// Pickup truck with a machine gun or a mortar on the back, which turns by
+// itself: `hull` is the way the truck points, `aim` the weapon.
+fn draw_truck(hull: vec2<f32>, aim: vec2<f32>, q: vec2<f32>, team: vec3<f32>, flash: f32, hit: f32, aa: f32, kind: u32) -> vec4<f32> {
+    let h = vec2<f32>(dot(q, hull), dot(q, vec2<f32>(-hull.y, hull.x)));
+    let L = normalize(vec2<f32>(-0.6, -0.8));
+    let gunmetal = vec3<f32>(0.035, 0.035, 0.04);
+    let lit = 0.88 + 0.25 * clamp(dot(q, L) * 0.7, -1.0, 1.0);
+    var col = vec4<f32>(0.0);
+
+    // Wheels sticking out a little.
+    let wheel = sd_box(vec2<f32>(abs(h.x) - 0.92, abs(h.y) - 0.63), vec2<f32>(0.24, 0.1)) - 0.03;
+    col = over(col, vec3<f32>(0.03, 0.03, 0.033), cov(wheel, aa));
+
+    // Body, a worn coat of the team's color.
+    let body = sd_box(h, vec2<f32>(1.34, 0.52)) - 0.13;
+    let wear = 0.92 + 0.08 * vnoise(h * 5.0);
+    var bc = mix(team, vec3<f32>(0.20, 0.18, 0.14), 0.18) * 0.9 * lit * wear;
+    bc = mix(bc, vec3<f32>(1.0, 0.95, 0.9), hit * 0.22);
+    col = over(col, bc, cov(body, aa));
+    col = over(col, team * 0.25, cov(abs(body + 0.035) - 0.035, aa) * 0.8);
+
+    // Bed with planks, dark between the sides.
+    let bed = sd_box(h - vec2<f32>(-0.74, 0.0), vec2<f32>(0.60, 0.46)) - 0.02;
+    let plank = 0.75 + 0.25 * smoothstep(0.04, 0.10, abs(fract(h.y * 4.5) - 0.5));
+    col = over(col, vec3<f32>(0.085, 0.07, 0.05) * plank * lit, cov(bed, aa));
+    // Hood creases and headlights.
+    let crease = abs(abs(h.y) - 0.3) - 0.012;
+    col = over(col, team * 0.35, cov(max(crease, 0.92 - h.x), aa) * step(h.x, 1.36) * 0.8);
+    let lamp = sd_box(vec2<f32>(h.x - 1.42, abs(h.y) - 0.44), vec2<f32>(0.03, 0.09)) - 0.02;
+    col = over(col, vec3<f32>(1.0, 0.92, 0.65), cov(lamp, aa));
+    // Cab: glass all around under a roof.
+    let cab = sd_box(h - vec2<f32>(0.36, 0.0), vec2<f32>(0.42, 0.5)) - 0.05;
+    col = over(col, vec3<f32>(0.05, 0.075, 0.09) * (0.8 + 0.6 * lit), cov(cab, aa));
+    let roof = sd_box(h - vec2<f32>(0.27, 0.0), vec2<f32>(0.24, 0.4)) - 0.06;
+    col = over(col, bc * 1.12, cov(roof, aa));
+
+    // The weapon, on its mount in the bed.
+    let f = vec2<f32>(dot(q - hull * -0.58, aim), dot(q - hull * -0.58, vec2<f32>(-aim.y, aim.x)));
+    let cap = mix(team * 0.55, vec3<f32>(0.10, 0.11, 0.07), 0.3);
+    if (kind == 19u) {
+        let rc = flash * 0.06;
+        col = over(col, vec3<f32>(0.07, 0.07, 0.075), cov(length(f) - 0.16, aa));
+        let gp = f - vec2<f32>(-0.34, 0.0);
+        col = over(col, team * lit, cov(length(gp) - 0.29, aa));
+        col = over(col, cap * lit, cov(length(gp) - 0.19, aa));
+        let gun = min(sd_box(f - vec2<f32>(0.18 - rc, 0.0), vec2<f32>(0.3, 0.075)), sd_box(f - vec2<f32>(0.75 - rc, 0.0), vec2<f32>(0.36, 0.035)));
+        col = over(col, gunmetal, cov(gun - 0.015, aa));
+        // Shield in front of the gunner.
+        let plate = sd_box(vec2<f32>(f.x - 0.16, abs(f.y) - 0.2), vec2<f32>(0.035, 0.12)) - 0.015;
+        col = over(col, vec3<f32>(0.16, 0.17, 0.14), cov(plate, aa));
+        let ammo = sd_box(f - vec2<f32>(0.02, 0.17), vec2<f32>(0.1, 0.07)) - 0.01;
+        col = over(col, vec3<f32>(0.14, 0.15, 0.08), cov(ammo, aa));
+        col = muzzle_glow(col, f, vec2<f32>(1.14 - rc, 0.0), flash, 0.45);
+    } else {
+        col = over(col, vec3<f32>(0.08, 0.08, 0.085), cov(length(f) - 0.24, aa));
+        let tube = sd_box(f - vec2<f32>(0.2 - flash * 0.08, 0.0), vec2<f32>(0.28, 0.1)) - 0.03;
+        col = over(col, vec3<f32>(0.10, 0.11, 0.09) * lit, cov(tube, aa));
+        col = over(col, vec3<f32>(0.01, 0.01, 0.01), cov(length(f - vec2<f32>(0.46 - flash * 0.08, 0.0)) - 0.07, aa));
+        // Loader beside it, shells along the tailgate.
+        let cp = h - vec2<f32>(-0.62, 0.36);
+        col = over(col, team * lit, cov(length(cp) - 0.23, aa));
+        col = over(col, cap * lit, cov(length(cp) - 0.15, aa));
+        for (var k = 0; k < 3; k = k + 1) {
+            let sp = h - vec2<f32>(-1.18, -0.30 + f32(k) * 0.15);
+            col = over(col, vec3<f32>(0.42, 0.32, 0.10) * lit, cov(sd_box(sp, vec2<f32>(0.09, 0.04)) - 0.02, aa));
+        }
+        col = muzzle_glow(col, f, vec2<f32>(0.5, 0.0), flash, 0.4);
+    }
+    return col;
 }
 
 // MG / mortar nest: a dug-in pit inside a ring of sandbags, weapon and crew in the middle.

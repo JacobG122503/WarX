@@ -25,6 +25,7 @@ The first build takes a minute or two. After that it's fast.
 | 8 / 9 / 0 | Tank, MG Nest, Mortar Nest |
 | Z / G / C / V / X | Wall, Half Wall, Sandbags, Barbed Wire, Eraser |
 | P | Shotgunner |
+| U / I | MG Truck, Mortar Truck |
 | N | Scout |
 | K | Suicide Bomber |
 | B | Barracks |
@@ -110,6 +111,12 @@ Presets are stored in `~/Library/Application Support/WarX/presets/`.
 - **Tank**: heavily armored cannon. Shells explode on impact, hurting every enemy nearby and smashing defenses.
   With no way around a wall, it shells and grinds its way through.
   Drives over barbed wire and grinds through sandbags and walls.
+- **MG Truck**: a pickup with a machine gun on the back. The fastest vehicle. It circles the enemy, firing as
+  it goes, and parks to shoot when friends are in the way.
+- **Mortar Truck**: a pickup with a mortar on the back. Parks to lob shells over walls from up to 130 m, and
+  drives off when anyone gets within 30 m, since it can't hit anything closer than 25 m.
+
+Trucks have light armor, can't break through walls and are slowed by barbed wire. Engineers can repair them.
 
 ### Emplacements
 
@@ -117,23 +124,23 @@ Presets are stored in `~/Library/Application Support/WarX/presets/`.
 - **Mortar Nest**: fixed. Lobs shells over walls at long range, but can't hit anything closer than 28 m.
 - **Barracks** (B): click to build an empty barracks. Then pick any troop and drop it inside, in any
   placement mode. The barracks takes that troop's type and team, and turns them out until
-  it is destroyed (4000 HP). **Rate** is how many a second (1 by default); **Limit** is how many of its
+  it is destroyed (4000 HP). **Spawn every** is the seconds between them (1 by default, 5 is one every 5 seconds); **Limit** is how many of its
   own can be alive at once (unlimited by default), and it replaces losses. Both take any number. Placing a barracks on one
-  that's already there changes its rate and limit. Dropping a different troop in switches what it
+  that's already there changes both. Dropping a different troop in switches what it
   makes. An empty barracks makes nothing. Engineers repair barracks.
 - **Flag** (L): bringing a flag down (2500 HP) doesn't destroy it: it goes back up at full health in the
   attackers' color. Troops placed with **Defend** checked defend the nearest flag of their color. Ones
-  placed within 45 m of it hold their places; others go to it and scatter around it, farther out the
+  placed within 100 m of it hold their places; others go to it and scatter around it, farther out the
   more of them there are, and formations keep their shape. Defenders go after enemies who come within
   45 m of the flag or of their own spot, or who attack the flag, then return. If it's captured they go to the next nearest, or fight like everyone else until their color
   has a flag again. Barracks recruits defend if the troop dropped in had Defend checked. A team is still
   in the battle while it holds a flag. Defenders step up to a low
   wall to shoot over it, go around walls to meet anyone within a 45 m walk, and press in on enemy shooters
-  as they fire. Snipers and rocket soldiers stay at their posts. Once the enemy is at the flag, everyone
-  within a 160 m walk goes for them.
-- **Fort** (O): walls, wire and guns with a flag in the middle, for you to fill with troops. Troops
-  placed inside with Defend checked hold their places, however far from the flag. The gate can
-  face any of four ways. The blueprints are text files in `src/forts/`.
+  as they fire. Once the enemy gets within 45 m of the flag, or up close to any of the guards, every
+  defender goes for them, apart from a few who stay right by the flag. They don't follow anyone more
+  than 100 m from the flag, and return to their posts afterwards.
+- **Fort** (O): walls, wire and guns with a flag in the middle, for you to fill with troops. It is
+  the same as building it by hand. The gate can face any of four ways. The blueprints are text files in `src/forts/`.
   - **Simple** (50 m across): half walls to shoot over, two machine guns behind the gate, and a
     breastwork that makes attackers cross the whole yard.
   - **Advanced** (130 m across): machine guns in the corner bastions sweep the walls. The gatehouse door

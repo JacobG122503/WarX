@@ -33,8 +33,11 @@ fn moves_by_itself(kind_flags: u32, hp: f32) -> bool {
 }
 
 /// Barracks: bit 16 = filled; bits 17..24 = the troop kind it turns out.
-fn barracks_bits(u: &crate::sim::world::Unit) -> u32 {
-    if u.kind == crate::sim::Kind::Barracks && u.garrison != crate::sim::world::EMPTY_GARRISON {
+/// Trucks: bits 16..32 = the way the hull points, in 65536ths of a turn.
+fn high_bits(u: &crate::sim::world::Unit, l: &crate::sim::world::Look) -> u32 {
+    if u.kind.is_truck() {
+        (((l.hull / std::f32::consts::TAU).rem_euclid(1.0) * 65536.0) as u32).min(65535) << 16
+    } else if u.kind == crate::sim::Kind::Barracks && u.garrison != crate::sim::world::EMPTY_GARRISON {
         (1 << 16) | ((u.garrison as u32) << 17)
     } else {
         0
@@ -836,7 +839,7 @@ impl Renderer {
                 radius: s.radius,
                 hp: (u.hp / s.hp).clamp(0.0, 1.0),
                 team: u.team as u32,
-                kind_flags: u.kind as u32 | (((u.flags & (F_HEALING | F_AIR)) as u32) << 8) | barracks_bits(u),
+                kind_flags: u.kind as u32 | (((u.flags & (F_HEALING | F_AIR)) as u32) << 8) | high_bits(u, &l),
                 flash: l.flash,
                 hit: l.hit,
             })

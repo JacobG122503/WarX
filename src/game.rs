@@ -71,9 +71,9 @@ pub struct Game {
     pub intel: bool,
     /// Troops placed defend the nearest flag of their color.
     pub defend: bool,
-    /// Barracks placed turn out this many troops a second, and stop while this
+    /// Barracks placed turn out a troop every so many seconds, and stop while this
     /// many of them are alive (NONE: never).
-    pub barracks_rate: f32,
+    pub barracks_every: f32,
     pub barracks_cap: u32,
     pub fort: Fort,
     pub fort_gate: Gate,
@@ -152,7 +152,7 @@ impl Game {
             spacing: 1.3,
             intel: true,
             defend: false,
-            barracks_rate: 1.0,
+            barracks_every: 1.0,
             barracks_cap: crate::sim::NONE,
             fort: Fort::Simple,
             fort_gate: Gate::Down,
@@ -505,7 +505,7 @@ impl Game {
         }
         self.world.place_intel = self.intel;
         self.world.place_defend = self.defend;
-        self.world.place_rate = self.barracks_rate;
+        self.world.place_rate = 1.0 / self.barracks_every.max(1e-3);
         self.world.place_cap = self.barracks_cap;
         match self.tool {
             Tool::Troop(kind) if kind.is_building() || self.place_mode == PlaceMode::Single => {

@@ -96,20 +96,6 @@ impl Fort {
             (a.min(b).as_vec2() * CELL, (a.max(b) + 1).as_vec2() * CELL, *t)
         })
     }
-
-    /// What a fort's flag remembers of it (`Unit::fort`; 0: no fort).
-    fn tag(self, gate: Gate) -> u8 {
-        1 + self as u8 * 4 + gate as u8
-    }
-}
-
-/// Is `p` on the ground of the fort whose flag is at `flag`?
-pub fn on_ground(tag: u8, flag: Vec2, p: Vec2) -> bool {
-    let Some(k) = tag.checked_sub(1) else { return false };
-    let Some(fort) = [Fort::Simple, Fort::Advanced, Fort::Citadel].get(k as usize / 4) else { return false };
-    let gate = [Gate::Up, Gate::Right, Gate::Down, Gate::Left][k as usize % 4];
-    let cell = |p| IVec2::from(Walls::cell_of(p));
-    fort.plan().covers(gate.turn_back(cell(p) - cell(flag)))
 }
 
 fn parse(text: &str) -> Plan {
@@ -189,15 +175,12 @@ impl World {
             let c = mid + gate.turn(*c);
             self.walls.set_cell(c.x, c.y, *t);
         }
-        let flag = (mid.as_vec2() + 0.5) * CELL;
-        let tag = fort.tag(gate);
-        self.remove_units(|u| u.kind.is_static() && on_ground(tag, flag, u.pos));
+        let covered = |p| fort.plan().covers(gate.turn_back(IVec2::from(Walls::cell_of(p)) - mid));
+        self.remove_units(|u| u.kind.is_static() && covered(u.pos));
         for (c, kind) in &fort.plan().units {
             let pos = ((mid + gate.turn(*c)).as_vec2() + 0.5) * CELL;
             let out = gate.turn(*c).as_vec2().normalize_or(Vec2::Y);
-            if self.spawn(*kind, team, pos, out) && pos == flag {
-                self.units.last_mut().unwrap().fort = tag;
-            }
+            self.spawn(*kind, team, pos, out);
         }
         self.rev += 1;
         self.recount();
@@ -228,31 +211,9 @@ mod tests {
                     assert_eq!(w.walls.tile.iter().filter(|t| **t != 0).count(), solid);
                     let drawn: f32 = fort.outline(at, gate).map(|(a, b, _)| (b - a).element_product()).sum();
                     assert_eq!(drawn, solid as f32 * CELL * CELL);
-                    let flag = w.flags().find(|f| f.fort != 0).unwrap();
-                    assert!(w.units.iter().all(|u| on_ground(flag.fort, flag.pos, u.pos)));
-                    assert!(!on_ground(flag.fort, flag.pos, flag.pos + Vec2::splat(400.0)));
                 }
             }
         }
-    }
-
-    #[test]
-    fn a_garrison_stays_where_it_is_placed_however_far_from_the_flag() {
-        let mut w = World::new();
-        let m = Vec2::splat(513.0);
-        w.place_fort(Fort::Citadel, Gate::Down, 0, m);
-        w.place_defend = true;
-        // By the main gate.
-        let post = m + Vec2::new(-60.0, 290.0);
-        for k in 0..5 {
-            assert!(w.place(Kind::Swordsman, 0, post + Vec2::new(k as f32 * 2.0, 0.0), Vec2::Y));
-        }
-        w.place_defend = false;
-        w.spawn(Kind::Barracks, 1, Vec2::new(20.0, 20.0), Vec2::Y);
-        let run = |w: &mut World, secs: usize| (0..secs * 60).for_each(|_| w.step(1.0 / 60.0));
-        run(&mut w, 10);
-        let men = |w: &World| -> Vec<Vec2> { w.units.iter().filter(|u| u.kind == Kind::Swordsman).map(|u| u.pos).collect() };
-        assert!(men(&w).iter().all(|p| p.distance(post) < 10.0), "at their posts");
     }
 
     #[test]
@@ -266,7 +227,7 @@ mod tests {
                     let y = m.y + wall;
                     w.walls.paint_line(Vec2::new(m.x - 36.0, y), Vec2::new(m.x + 36.0, y), 1.0, Tile::Wall);
                 }
-                w.remove_units(|u| u.fort == 0);
+                w.remove_units(|u| u.kind != Kind::Flag);
                 let start = m + Vec2::new(0.0, wall + 80.0);
                 w.spawn(Kind::Tank, 1, start, -Vec2::Y);
                 w.step(1.0 / 60.0);

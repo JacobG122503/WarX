@@ -114,6 +114,8 @@ fn min_spacing(kind: Kind) -> f32 {
     let r = kind.stats().radius;
     if kind == Kind::Tank {
         r * 2.7
+    } else if kind.is_truck() {
+        r * 3.1
     } else {
         r * 2.05
     }
@@ -190,6 +192,15 @@ fn army(world: &mut World, team: u8, center: Vec2, facing: Vec2, size: f32, spac
         };
         fill_rect(world, kind, team, a, b, spacing, f);
     }
+}
+
+/// Both pickup trucks against infantry, for looking at them.
+pub fn trucks_test(world: &mut World) {
+    world.clear_all();
+    let m = MAP_SIZE * 0.5;
+    fill_rect(world, Kind::MgTruck, 0, Vec2::new(m - 70.0, m - 25.0), Vec2::new(m - 60.0, m + 25.0), 9.0, Vec2::X);
+    fill_rect(world, Kind::MortarTruck, 0, Vec2::new(m - 95.0, m - 25.0), Vec2::new(m - 90.0, m + 25.0), 12.0, Vec2::X);
+    fill_rect(world, Kind::Infantry, 1, Vec2::new(m + 20.0, m - 25.0), Vec2::new(m + 34.0, m + 25.0), 1.8, -Vec2::X);
 }
 
 /// Shotgunners against a line of infantry, for looking at them.

@@ -148,6 +148,21 @@ fn paint_kind_icon(p: &egui::Painter, c: Pos2, r: f32, kind: Kind, team: Color32
         p.circle_stroke(c, r * 0.6, Stroke::new(1.0_f32, Color32::from_rgb(24, 24, 26)));
         return;
     }
+    if kind.is_truck() {
+        // Wheels, body, open bed, cab with a windshield, and what's on the back.
+        let dark = Color32::from_rgb(24, 24, 26);
+        let at = |x: f32, y: f32| c + Vec2::new(r * x, r * y);
+        for (x, y) in [(-0.95, -0.72), (-0.95, 0.72), (0.95, -0.72), (0.95, 0.72)] {
+            p.rect_filled(Rect::from_center_size(at(x, y), Vec2::new(r * 0.6, r * 0.3)), 1.0, dark);
+        }
+        p.rect_filled(Rect::from_center_size(c, Vec2::new(r * 3.1, r * 1.4)), 2.5, team);
+        p.rect_filled(Rect::from_center_size(at(-0.75, 0.0), Vec2::new(r * 1.35, r * 1.05)), 1.0, Color32::from_rgb(52, 46, 38));
+        p.rect_filled(Rect::from_center_size(at(0.62, 0.0), Vec2::new(r * 0.3, r * 1.1)), 1.0, Color32::from_rgb(120, 160, 180));
+        let (long, thick) = if kind == Kind::MgTruck { (1.7, 0.2) } else { (0.75, 0.42) };
+        p.line_segment([at(-0.75, 0.0), at(-0.75 + long, 0.0)], Stroke::new(r * thick, gun));
+        p.circle_filled(at(-0.95, 0.0), r * 0.36, team.linear_multiply(0.6));
+        return;
+    }
     if kind == Kind::Heavy {
         p.rect_filled(Rect::from_center_size(c + Vec2::new(-r * 0.75, 0.0), Vec2::new(r * 0.6, r * 1.1)), 2.0, Color32::from_rgb(30, 30, 22));
     }
@@ -199,7 +214,7 @@ fn paint_kind_icon(p: &egui::Painter, c: Pos2, r: f32, kind: Kind, team: Color32
             p.line_segment([c + Vec2::new(-r * 0.6, -r * 0.65), c + Vec2::new(r * 0.5, r * 0.72)], Stroke::new(r * 0.22, Color32::from_rgb(196, 48, 34)));
             p.circle_filled(c, r * 0.52, Color32::from_rgb(88, 66, 46));
         }
-        Kind::Tank | Kind::MgNest | Kind::MortarNest => {}
+        Kind::Tank | Kind::MgNest | Kind::MortarNest | Kind::MgTruck | Kind::MortarTruck => {}
         Kind::Rocket => {
             p.line_segment([c + Vec2::new(-r * 0.9, r * 0.45), c + Vec2::new(r * 1.7, r * 0.45)], Stroke::new(r * 0.32, Color32::from_rgb(52, 58, 38)));
             p.circle_filled(c, r * 0.52, Color32::from_rgb(60, 66, 44));
@@ -406,7 +421,7 @@ fn slider_row(ui: &mut egui::Ui, label: &str, slider: egui::Slider<'_>) {
 /// A label and a box to type into. Gives back what it says whenever that
 /// changes; once you're done typing it shows `value` again.
 fn text_box_row(ui: &mut egui::Ui, label: &str, value: &str, hint: &str) -> Option<String> {
-    let (r, _) = ui.allocate_exact_size(Vec2::new(52.0, 18.0), Sense::hover());
+    let (r, _) = ui.allocate_exact_size(Vec2::new(68.0, 18.0), Sense::hover());
     ui.painter().text(r.left_center(), egui::Align2::LEFT_CENTER, label, FontId::proportional(11.5), TEXT);
     let id = egui::Id::new(("text box", label));
     let (typed, fresh) = (id.with("typed"), id.with("fresh"));
@@ -862,6 +877,8 @@ fn troop_subtitle(kind: Kind) -> String {
         format!("HP {}  ·  heals {}/s  ·  {:.1} m/s", s.hp as i32, s.heal as i32, s.speed)
     } else if s.repair > 0.0 {
         format!("HP {}  ·  builds & repairs", s.hp as i32)
+    } else if kind == Kind::MortarTruck {
+        format!("HP {}  ·  {}–{} m  ·  {:.1} m/s", s.hp as i32, s.min_range as i32, s.range as i32, s.speed)
     } else if s.min_range > 0.0 {
         format!("HP {}  ·  {}–{} m  ·  fixed", s.hp as i32, s.min_range as i32, s.range as i32)
     } else if kind.is_static() {
@@ -917,11 +934,11 @@ fn tool_options(ctx: &egui::Context, game: &mut Game) {
                     if kind == Kind::Barracks {
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 6.0;
-                            let rate = game.barracks_rate.to_string();
-                            if let Some(v) = text_box_row(ui, "Rate", &rate, "").and_then(|t| read_number(&t)) {
-                                game.barracks_rate = v as f32;
+                            let every = game.barracks_every.to_string();
+                            if let Some(v) = text_box_row(ui, "Spawn every", &every, "").and_then(|t| read_number(&t)) {
+                                game.barracks_every = v as f32;
                             }
-                            ui.label("/ s");
+                            ui.label("s");
                         });
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 6.0;
@@ -1361,24 +1378,24 @@ mod tests {
     }
 
     #[test]
-    fn click_rate_or_limit_and_type_a_number() {
+    fn click_spawn_time_or_limit_and_type_a_number() {
         let (ctx, mut g) = set_up(Tool::Troop(Kind::Barracks));
         let at = |label: &str| ctx.read_response(egui::Id::new(("text box", label))).unwrap().rect.center();
-        let (rate, limit) = (at("Rate"), at("Limit"));
+        let (every, limit) = (at("Spawn every"), at("Limit"));
 
-        click_at(&ctx, &mut g, rate);
+        click_at(&ctx, &mut g, every);
         assert!(ctx.wants_keyboard_input(), "hotkeys stay out of it");
         for c in ["2", "5", "0", ".", "5"] {
             frame(&ctx, &mut g, vec![Event::Text(c.into())]);
         }
-        assert_eq!(g.barracks_rate, 250.5);
+        assert_eq!(g.barracks_every, 250.5);
         click_at(&ctx, &mut g, limit);
         frame(&ctx, &mut g, vec![Event::Text("1000000".into())]);
-        assert_eq!((g.barracks_rate, g.barracks_cap), (250.5, 1_000_000));
+        assert_eq!((g.barracks_every, g.barracks_cap), (250.5, 1_000_000));
         // Nonsense changes nothing.
-        click_at(&ctx, &mut g, rate);
+        click_at(&ctx, &mut g, every);
         frame(&ctx, &mut g, vec![Event::Text("abc".into())]);
-        assert_eq!(g.barracks_rate, 250.5);
+        assert_eq!(g.barracks_every, 250.5);
         // Emptied: no limit. Enter lets go of the keyboard, and so does
         // clicking somewhere else.
         click_at(&ctx, &mut g, limit);
@@ -1387,7 +1404,7 @@ mod tests {
         frame(&ctx, &mut g, key(egui::Key::Enter));
         frame(&ctx, &mut g, vec![]);
         assert!(!ctx.wants_keyboard_input());
-        click_at(&ctx, &mut g, rate);
+        click_at(&ctx, &mut g, every);
         assert!(ctx.wants_keyboard_input());
         click_at(&ctx, &mut g, Pos2::new(700.0, 600.0));
         assert!(!ctx.wants_keyboard_input());

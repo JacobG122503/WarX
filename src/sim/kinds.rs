@@ -23,6 +23,8 @@ pub enum Kind {
     Flag = 16,
     Zeus = 17,
     Shotgunner = 18,
+    MgTruck = 19,
+    MortarTruck = 20,
 }
 
 pub struct Stats {
@@ -69,7 +71,7 @@ pub struct Stats {
     pub regen: f32,
 }
 
-pub const KIND_COUNT: usize = 19;
+pub const KIND_COUNT: usize = 21;
 
 pub static STATS: [Stats; KIND_COUNT] = [
     Stats {
@@ -414,7 +416,7 @@ pub static STATS: [Stats; KIND_COUNT] = [
     // of whatever type is dropped into it, until it is knocked down.
     Stats {
         name: "Barracks",
-        blurb: "Turns out one troop every second until it's destroyed.",
+        blurb: "Turns out troops until it's destroyed.",
         hp: 4000.0,
         speed: 0.0,
         radius: 3.2,
@@ -571,6 +573,58 @@ pub static STATS: [Stats; KIND_COUNT] = [
         repair: 0.0,
         regen: 0.0,
     },
+    // Trucks: the hull steers like a car (`Unit::hull`) while the weapon on the
+    // back turns by itself. What they do in a fight is in drive() in sim/trucks.rs.
+    Stats {
+        name: "MG Truck",
+        blurb: "Pickup with a machine gun on the back. Fast; circles the enemy and fires on the move.",
+        hp: 700.0,
+        speed: 9.0,
+        radius: 1.3,
+        range: 58.0,
+        acquire: 75.0,
+        damage: 14.0,
+        cooldown: 1.2,
+        burst: 12,
+        burst_interval: 0.075,
+        accuracy: 0.36,
+        armor: 0.35,
+        bullet_speed: 330.0,
+        melee: false,
+        heal: 0.0,
+        wall_damage: 0.0,
+        splash: 0.0,
+        pierce: 0.0,
+        min_range: 0.0,
+        indirect: false,
+        repair: 0.0,
+        regen: 0.0,
+    },
+    Stats {
+        name: "Mortar Truck",
+        blurb: "Pickup with a mortar on the back. Stops to lob shells over walls, and drives off when anyone gets close.",
+        hp: 600.0,
+        speed: 7.5,
+        radius: 1.3,
+        range: 130.0,
+        acquire: 140.0,
+        damage: 120.0,
+        cooldown: 6.0,
+        burst: 1,
+        burst_interval: 0.0,
+        accuracy: 0.4,
+        armor: 0.3,
+        bullet_speed: 75.0,
+        melee: false,
+        heal: 0.0,
+        wall_damage: 0.0,
+        splash: 4.2,
+        pierce: 0.0,
+        min_range: 25.0,
+        indirect: true,
+        repair: 0.0,
+        regen: 0.0,
+    },
 ];
 
 impl Kind {
@@ -593,6 +647,8 @@ impl Kind {
         match self {
             Kind::Bomber => "K".into(),
             Kind::Shotgunner => "P".into(),
+            Kind::MgTruck => "U".into(),
+            Kind::MortarTruck => "I".into(),
             Kind::Scout => "N".into(),
             Kind::Barracks => "B".into(),
             Kind::Flag => "L".into(),
@@ -613,6 +669,8 @@ impl Kind {
         Kind::Engineer,
         Kind::Bomber,
         Kind::Tank,
+        Kind::MgTruck,
+        Kind::MortarTruck,
         Kind::MgNest,
         Kind::MortarNest,
         Kind::Barracks,
@@ -636,7 +694,18 @@ impl Kind {
     /// Vehicles, emplacements and buildings: repaired by engineers, not healed by medics.
     #[inline]
     pub fn is_machine(self) -> bool {
-        matches!(self, Kind::Tank | Kind::MgNest | Kind::MortarNest | Kind::Barracks | Kind::Flag)
+        self.is_vehicle() || self.is_static()
+    }
+
+    #[inline]
+    pub fn is_vehicle(self) -> bool {
+        self == Kind::Tank || self.is_truck()
+    }
+
+    /// Pickups: they steer, with a weapon on the back that turns by itself.
+    #[inline]
+    pub fn is_truck(self) -> bool {
+        matches!(self, Kind::MgTruck | Kind::MortarTruck)
     }
 
     /// Goes through a wall there's no way around.
@@ -666,7 +735,7 @@ impl Kind {
     /// Troops that fight on the front line, for support troops to stay behind.
     #[inline]
     pub fn is_fighter(self) -> bool {
-        !self.is_static() && !matches!(self, Kind::Medic | Kind::Engineer | Kind::Flash | Kind::Bomber | Kind::Scout)
+        !self.is_static() && !matches!(self, Kind::Medic | Kind::Engineer | Kind::Flash | Kind::Bomber | Kind::Scout | Kind::MortarTruck)
     }
 
     /// Armor against blades and fists. Most armor only half-stops a blade;
