@@ -250,6 +250,18 @@ pub fn rides_test(world: &mut World) {
     fill_rect(world, Kind::Infantry, 1, Vec2::new(m + 300.0, m - 20.0), Vec2::new(m + 308.0, m + 20.0), 2.0, -Vec2::X);
 }
 
+/// One of every troop, six to a row, for comparing with their icons.
+pub fn lineup(world: &mut World) {
+    world.clear_all();
+    let m = MAP_SIZE * 0.5;
+    for k in 0..crate::sim::kinds::KIND_COUNT as u8 {
+        if let Some(kind) = Kind::from_u8(k) {
+            let (col, row) = ((k % 6) as f32, (k / 6) as f32);
+            world.spawn(kind, 0, Vec2::new(m - 20.0 + col * 8.0, m - 12.0 + row * 8.0), Vec2::X);
+        }
+    }
+}
+
 /// Generated land with an army on each side of it.
 pub fn terrain_armies(world: &mut World) {
     let m = world.size() * 0.5;

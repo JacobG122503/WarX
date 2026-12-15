@@ -98,215 +98,386 @@ fn section(ui: &mut egui::Ui, title: &str) {
     ui.add_space(2.0);
 }
 
-/// Tiny procedural troop icon.
+/// A color from the linear values the battlefield shader uses.
+fn lin(r: f32, g: f32, b: f32) -> Color32 {
+    Color32::from(egui::Rgba::from_rgb(r.clamp(0.0, 1.0), g.clamp(0.0, 1.0), b.clamp(0.0, 1.0)))
+}
+
+/// Draws in a troop's own frame, the way the battlefield shader does: x
+/// forward, y to its right, in units of its radius.
+struct Pen<'a> {
+    p: &'a egui::Painter,
+    c: Pos2,
+    r: f32,
+}
+
+impl Pen<'_> {
+    fn at(&self, x: f32, y: f32) -> Pos2 {
+        self.c + Vec2::new(x, y) * self.r
+    }
+    fn bx(&self, x: f32, y: f32, hx: f32, hy: f32, round: f32, col: Color32) {
+        self.p.rect_filled(Rect::from_center_size(self.at(x, y), Vec2::new(hx, hy) * 2.0 * self.r), round * self.r, col);
+    }
+    fn disc(&self, x: f32, y: f32, rad: f32, col: Color32) {
+        self.p.circle_filled(self.at(x, y), rad * self.r, col);
+    }
+    fn ring(&self, x: f32, y: f32, rad: f32, w: f32, col: Color32) {
+        self.p.circle_stroke(self.at(x, y), rad * self.r, Stroke::new(w * self.r, col));
+    }
+    fn ell(&self, x: f32, y: f32, rx: f32, ry: f32, col: Color32) {
+        self.p.add(egui::Shape::ellipse_filled(self.at(x, y), Vec2::new(rx, ry) * self.r, col));
+    }
+    fn line(&self, pts: &[(f32, f32)], w: f32, col: Color32) {
+        let pts = pts.iter().map(|&(x, y)| self.at(x, y)).collect();
+        self.p.add(egui::Shape::line(pts, Stroke::new(w * self.r, col)));
+    }
+    fn poly(&self, pts: &[(f32, f32)], col: Color32) {
+        let pts = pts.iter().map(|&(x, y)| self.at(x, y)).collect();
+        self.p.add(egui::Shape::convex_polygon(pts, col, Stroke::NONE));
+    }
+    /// Part of a circle, from angle `a0` to `a1`.
+    fn arc(&self, x: f32, y: f32, rad: f32, a0: f32, a1: f32, w: f32, col: Color32) {
+        let pts: Vec<(f32, f32)> = (0..=12).map(|k| a0 + (a1 - a0) * k as f32 / 12.0).map(|a| (x + a.cos() * rad, y + a.sin() * rad)).collect();
+        self.line(&pts, w, col);
+    }
+}
+
+/// Tiny troop icon: each one drawn with the shapes and colors it has on the
+/// battlefield (see units.wgsl), facing right.
 fn paint_kind_icon(p: &egui::Painter, c: Pos2, r: f32, kind: Kind, team: Color32) {
-    let gun = Color32::from_rgb(20, 20, 22);
-    if kind == Kind::Barracks {
-        // A hut with a gabled roof in the team color and a door.
-        let body = Rect::from_center_size(c, Vec2::new(r * 2.5, r * 1.9));
-        p.rect_filled(body.translate(Vec2::new(1.5, 1.5)), 2.0, Color32::from_black_alpha(110));
-        p.rect_filled(body, 2.0, team.linear_multiply(0.8));
-        let top = Rect::from_min_max(body.min, Pos2::new(body.max.x, c.y));
-        p.rect_filled(top, 2.0, team);
-        p.line_segment([Pos2::new(body.min.x, c.y), Pos2::new(body.max.x, c.y)], Stroke::new(1.2_f32, team.linear_multiply(0.45)));
-        p.rect_filled(Rect::from_center_size(Pos2::new(body.max.x - r * 0.1, c.y), Vec2::new(r * 0.3, r * 0.7)), 1.0, Color32::from_rgb(30, 24, 18));
-        return;
-    }
-    if kind == Kind::Flag {
-        let foot = c + Vec2::new(-r * 0.7, r * 1.25);
-        let top = c + Vec2::new(-r * 0.7, -r * 1.25);
-        p.add(egui::Shape::convex_polygon(
-            vec![top, top + Vec2::new(r * 1.9, r * 0.2), top + Vec2::new(r * 1.9, r * 1.35), top + Vec2::new(0.0, r * 1.25)],
-            team,
-            Stroke::new(1.0_f32, team.linear_multiply(0.5)),
-        ));
-        p.line_segment([foot, top], Stroke::new(r * 0.26, Color32::from_rgb(190, 184, 170)));
-        p.circle_filled(foot, r * 0.32, Color32::from_rgb(90, 84, 74));
-        return;
-    }
-    if kind.is_static() {
-        // Sandbag ring with the weapon inside.
-        let bag = Color32::from_rgb(120, 98, 60);
-        p.circle_stroke(c, r * 1.05, Stroke::new(r * 0.45, bag));
-        p.circle_filled(c, r * 0.8, Color32::from_rgb(40, 34, 26));
-        if kind == Kind::MgNest {
-            p.line_segment([c, c + Vec2::new(r * 1.7, 0.0)], Stroke::new(r * 0.2, Color32::from_rgb(20, 20, 22)));
-            p.circle_filled(c - Vec2::new(r * 0.3, 0.0), r * 0.38, team);
-        } else {
-            p.line_segment([c - Vec2::new(r * 0.1, 0.0), c + Vec2::new(r * 0.7, 0.0)], Stroke::new(r * 0.38, Color32::from_rgb(30, 32, 30)));
-            p.circle_filled(c + Vec2::new(-r * 0.45, -r * 0.4), r * 0.26, team);
-            p.circle_filled(c + Vec2::new(-r * 0.45, r * 0.4), r * 0.26, team);
-        }
-        return;
-    }
-    if kind == Kind::Tank {
-        // Hull, tracks, turret and barrel.
-        let hull = Rect::from_center_size(c, Vec2::new(r * 2.3, r * 1.7));
-        p.rect_filled(hull.expand2(Vec2::new(r * 0.08, r * 0.12)), 2.0, Color32::from_rgb(24, 24, 26));
-        p.rect_filled(hull.shrink2(Vec2::new(0.0, r * 0.28)), 2.0, team);
-        p.line_segment([c, c + Vec2::new(r * 2.0, 0.0)], Stroke::new(r * 0.26, Color32::from_rgb(30, 30, 32)));
-        p.circle_filled(c, r * 0.6, team.linear_multiply(0.75));
-        p.circle_stroke(c, r * 0.6, Stroke::new(1.0_f32, Color32::from_rgb(24, 24, 26)));
-        return;
-    }
-    if kind.is_truck() {
-        // Wheels, body, open bed, cab with a windshield, and what's on the back.
-        let dark = Color32::from_rgb(24, 24, 26);
-        let at = |x: f32, y: f32| c + Vec2::new(r * x, r * y);
-        for (x, y) in [(-0.95, -0.72), (-0.95, 0.72), (0.95, -0.72), (0.95, 0.72)] {
-            p.rect_filled(Rect::from_center_size(at(x, y), Vec2::new(r * 0.6, r * 0.3)), 1.0, dark);
-        }
-        p.rect_filled(Rect::from_center_size(c, Vec2::new(r * 3.1, r * 1.4)), 2.5, team);
-        p.rect_filled(Rect::from_center_size(at(-0.75, 0.0), Vec2::new(r * 1.35, r * 1.05)), 1.0, Color32::from_rgb(52, 46, 38));
-        p.rect_filled(Rect::from_center_size(at(0.62, 0.0), Vec2::new(r * 0.3, r * 1.1)), 1.0, Color32::from_rgb(120, 160, 180));
-        let (long, thick) = if kind == Kind::MgTruck { (1.7, 0.2) } else { (0.75, 0.42) };
-        p.line_segment([at(-0.75, 0.0), at(-0.75 + long, 0.0)], Stroke::new(r * thick, gun));
-        p.circle_filled(at(-0.95, 0.0), r * 0.36, team.linear_multiply(0.6));
-        return;
-    }
-    if kind == Kind::Carrier {
-        // Boxy armored hull on six wheels, a hatch on the roof, a door at the back.
-        let dark = Color32::from_rgb(24, 24, 26);
-        let at = |x: f32, y: f32| c + Vec2::new(r * x, r * y);
-        for x in [-0.95, 0.0, 0.95] {
-            for y in [-0.78, 0.78] {
-                p.rect_filled(Rect::from_center_size(at(x, y), Vec2::new(r * 0.55, r * 0.3)), 1.0, dark);
-            }
-        }
-        p.rect_filled(Rect::from_center_size(c, Vec2::new(r * 3.2, r * 1.55)), 2.0, team.linear_multiply(0.85));
-        p.rect_filled(Rect::from_center_size(at(0.95, 0.0), Vec2::new(r * 0.9, r * 1.35)), 2.0, team);
-        p.rect_filled(Rect::from_center_size(at(1.2, 0.0), Vec2::new(r * 0.22, r * 1.0)), 1.0, Color32::from_rgb(110, 150, 170));
-        p.circle_filled(at(-0.35, 0.0), r * 0.32, team.linear_multiply(0.55));
-        p.rect_filled(Rect::from_center_size(at(-1.55, 0.0), Vec2::new(r * 0.12, r * 0.9)), 1.0, dark);
-        return;
-    }
-    if kind == Kind::Heavy {
-        p.rect_filled(Rect::from_center_size(c + Vec2::new(-r * 0.75, 0.0), Vec2::new(r * 0.6, r * 1.1)), 2.0, Color32::from_rgb(30, 30, 22));
-    }
-    if kind == Kind::Flamer {
-        // Two fuel tanks on the back.
-        for y in [-0.38, 0.38] {
-            p.circle_filled(c + Vec2::new(-r * 0.85, r * y), r * 0.38, Color32::from_rgb(150, 62, 30));
-        }
-    }
-    p.circle_filled(c, r, team);
-    p.circle_stroke(c, r, Stroke::new(1.0_f32, team.linear_multiply(0.4)));
+    let t = egui::Rgba::from(team);
+    let tl = [t.r() / 1.15, t.g() / 1.15, t.b() / 1.15];
+    // The team's color times `k`, and that mixed toward `o` by `m`.
+    let tm = |k: f32| lin(tl[0] * k, tl[1] * k, tl[2] * k);
+    let tmix = |k: f32, o: [f32; 3], m: f32| lin(tl[0] * k * (1.0 - m) + o[0] * m, tl[1] * k * (1.0 - m) + o[1] * m, tl[2] * k * (1.0 - m) + o[2] * m);
+    let gunmetal = lin(0.035, 0.035, 0.04);
+    let cap = tmix(0.55, [0.10, 0.11, 0.07], 0.3);
+    let pen = |s: f32, dx: f32, dy: f32| Pen { p, c: c + Vec2::new(dx, dy) * r * s, r: r * s };
     match kind {
-        Kind::Barracks | Kind::Flag => {}
-        Kind::Scout => {
-            // Wide-brimmed hat and binoculars held out in front.
-            for y in [-0.24, 0.24] {
-                p.line_segment([c + Vec2::new(r * 0.7, r * y), c + Vec2::new(r * 1.45, r * y)], Stroke::new(r * 0.34, gun));
-                p.circle_filled(c + Vec2::new(r * 1.45, r * y), r * 0.15, Color32::from_rgb(120, 190, 230));
+        Kind::Barracks => {
+            // An empty one: a bare grey roof, its door boarded up.
+            let d = pen(1.15, 0.0, 0.0);
+            let base = [0.30, 0.29, 0.27];
+            let shade = |k: f32| lin(base[0] * k, base[1] * k, base[2] * k);
+            d.bx(0.0, 0.0, 0.88, 1.06, 0.03, lin(0.16, 0.155, 0.14));
+            d.bx(0.0, -0.49, 0.83, 0.5, 0.03, shade(1.04));
+            d.bx(0.0, 0.49, 0.83, 0.5, 0.03, shade(0.52));
+            for k in 1..10 {
+                let x = -0.83 + k as f32 / 6.0;
+                d.line(&[(x, -0.98), (x, 0.98)], 0.03, shade(0.8));
             }
-            p.circle_filled(c - Vec2::new(r * 0.1, 0.0), r * 0.72, Color32::from_rgb(122, 104, 66));
-            p.circle_filled(c - Vec2::new(r * 0.1, 0.0), r * 0.42, Color32::from_rgb(150, 130, 86));
+            d.bx(0.0, 0.0, 0.83, 0.04, 0.0, shade(0.5));
+            d.bx(0.83, 0.0, 0.05, 0.22, 0.0, lin(0.10, 0.08, 0.06));
+            d.line(&[(0.8, -0.2), (0.86, 0.2)], 0.04, lin(0.45, 0.36, 0.22));
+            d.line(&[(0.8, 0.2), (0.86, -0.2)], 0.04, lin(0.45, 0.36, 0.22));
         }
-        Kind::Bomber => {
-            // Sticks of explosive across the chest, red light.
-            for k in -1..=1 {
-                let y = k as f32 * r * 0.42;
-                p.line_segment([c + Vec2::new(r * 0.1, y), c + Vec2::new(r * 0.95, y)], Stroke::new(r * 0.32, Color32::from_rgb(196, 160, 98)));
+        Kind::Flag => {
+            // Stone base with a band of the team's color, pole, gold finial, cloth.
+            let d = pen(0.72, -0.69, 0.68);
+            d.disc(0.0, 0.35, 0.72, lin(0.10, 0.095, 0.085));
+            d.disc(0.0, 0.35, 0.6, lin(0.30, 0.28, 0.25));
+            d.ring(0.0, 0.35, 0.43, 0.12, tm(0.8));
+            d.poly(&[(0.0, -2.3), (1.05, -2.2), (2.1, -2.26), (2.1, -0.96), (1.05, -0.9), (0.0, -1.0)], tm(1.05));
+            d.bx(0.0, -1.0, 0.125, 1.45, 0.0, lin(0.05, 0.045, 0.04));
+            d.bx(0.0, -1.0, 0.075, 1.4, 0.0, lin(0.62, 0.58, 0.50));
+            d.disc(0.0, -2.42, 0.13, lin(0.95, 0.62, 0.12));
+        }
+        Kind::MgNest | Kind::MortarNest => {
+            let d = pen(1.0, 0.0, 0.0);
+            d.disc(0.0, 0.0, 0.75, lin(0.055, 0.047, 0.033));
+            d.ring(0.0, 0.0, 0.88, 0.42, lin(0.255, 0.205, 0.12));
+            for k in 0..13 {
+                let a = k as f32 / 13.0 * std::f32::consts::TAU;
+                d.line(&[(a.cos() * 0.68, a.sin() * 0.68), (a.cos() * 1.08, a.sin() * 1.08)], 0.04, lin(0.15, 0.12, 0.07));
             }
-            p.line_segment([c + Vec2::new(r * 0.5, -r * 0.62), c + Vec2::new(r * 0.5, r * 0.62)], Stroke::new(r * 0.16, gun));
-            p.circle_filled(c - Vec2::new(r * 0.3, 0.0), r * 0.42, Color32::from_rgb(38, 36, 34));
-            p.circle_filled(c + Vec2::new(r * 0.5, 0.0), r * 0.2, Color32::from_rgb(255, 60, 40));
+            if kind == Kind::MgNest {
+                d.line(&[(-0.1, 0.3), (0.2, 0.0), (-0.1, -0.3)], 0.06, lin(0.07, 0.07, 0.075));
+                d.bx(0.25, 0.0, 0.3, 0.11, 0.02, gunmetal);
+                d.bx(0.72, 0.0, 0.22, 0.06, 0.0, gunmetal);
+                d.bx(1.0, 0.0, 0.3, 0.035, 0.0, gunmetal);
+                d.bx(0.25, 0.24, 0.12, 0.1, 0.02, lin(0.14, 0.15, 0.08));
+                d.disc(-0.28, 0.0, 0.3, tm(1.0));
+                d.disc(-0.28, 0.0, 0.19, cap);
+            } else {
+                d.disc(-0.05, 0.0, 0.2, lin(0.08, 0.08, 0.085));
+                d.bx(0.22, 0.0, 0.35, 0.14, 0.03, lin(0.10, 0.11, 0.09));
+                d.disc(0.54, 0.0, 0.07, lin(0.01, 0.01, 0.01));
+                for k in 0..3 {
+                    d.bx(-0.52, -0.14 + k as f32 * 0.14, 0.13, 0.065, 0.02, lin(0.42, 0.32, 0.10));
+                }
+                for s in [-1.0, 1.0] {
+                    d.disc(-0.12, 0.44 * s, 0.22, tm(1.0));
+                    d.disc(-0.12, 0.44 * s, 0.14, cap);
+                }
+            }
         }
+        Kind::Tank => {
+            let d = pen(0.9, -0.3, 0.0);
+            for s in [-1.0, 1.0] {
+                d.bx(0.0, 0.8 * s, 1.26, 0.28, 0.04, lin(0.05, 0.05, 0.055));
+                for k in 0..8 {
+                    let x = -1.1 + k as f32 / 3.2;
+                    d.line(&[(x, 0.8 * s - 0.24), (x, 0.8 * s + 0.24)], 0.08, lin(0.035, 0.035, 0.04));
+                }
+            }
+            d.bx(0.0, 0.0, 1.16, 0.66, 0.06, tmix(0.85, [0.14, 0.145, 0.10], 0.3));
+            d.bx(-0.78, 0.0, 0.16, 0.36, 0.0, lin(0.05, 0.05, 0.05));
+            d.bx(1.2, 0.0, 0.92, 0.095, 0.02, lin(0.08, 0.085, 0.08));
+            d.bx(2.08, 0.0, 0.09, 0.13, 0.01, lin(0.06, 0.06, 0.06));
+            d.bx(-0.05, 0.0, 0.57, 0.49, 0.15, tmix(1.0, [0.16, 0.17, 0.12], 0.2));
+            d.disc(-0.18, 0.14, 0.13, tm(0.45));
+        }
+        Kind::MgTruck | Kind::MortarTruck => {
+            let d = pen(1.0, 0.0, 0.0);
+            for (x, y) in [(-0.92, -0.63), (-0.92, 0.63), (0.92, -0.63), (0.92, 0.63)] {
+                d.bx(x, y, 0.27, 0.13, 0.03, lin(0.03, 0.03, 0.033));
+            }
+            let body = [0.9 * (tl[0] * 0.82 + 0.036), 0.9 * (tl[1] * 0.82 + 0.032), 0.9 * (tl[2] * 0.82 + 0.025)];
+            d.bx(0.0, 0.0, 1.47, 0.65, 0.13, lin(body[0], body[1], body[2]));
+            d.bx(-0.74, 0.0, 0.62, 0.48, 0.02, lin(0.085, 0.07, 0.05));
+            for s in [-1.0, 1.0] {
+                d.bx(1.42, 0.44 * s, 0.05, 0.11, 0.02, lin(1.0, 0.92, 0.65));
+            }
+            d.bx(0.36, 0.0, 0.47, 0.55, 0.05, lin(0.05, 0.075, 0.09));
+            d.bx(0.27, 0.0, 0.3, 0.46, 0.06, lin(body[0] * 1.12, body[1] * 1.12, body[2] * 1.12));
+            if kind == Kind::MgTruck {
+                d.disc(-0.58, 0.0, 0.16, lin(0.07, 0.07, 0.075));
+                d.disc(-0.92, 0.0, 0.29, tm(1.0));
+                d.disc(-0.92, 0.0, 0.19, cap);
+                d.bx(-0.4, 0.0, 0.3, 0.075, 0.015, gunmetal);
+                d.bx(0.17, 0.0, 0.36, 0.035, 0.0, gunmetal);
+                d.bx(-0.56, 0.17, 0.1, 0.07, 0.01, lin(0.14, 0.15, 0.08));
+            } else {
+                d.disc(-0.58, 0.0, 0.24, lin(0.08, 0.08, 0.085));
+                d.bx(-0.38, 0.0, 0.31, 0.13, 0.03, lin(0.10, 0.11, 0.09));
+                d.disc(-0.12, 0.0, 0.07, lin(0.01, 0.01, 0.01));
+                d.disc(-0.62, 0.36, 0.23, tm(1.0));
+                d.disc(-0.62, 0.36, 0.15, cap);
+                for k in 0..3 {
+                    d.bx(-1.18, -0.30 + k as f32 * 0.15, 0.11, 0.06, 0.02, lin(0.42, 0.32, 0.10));
+                }
+            }
+        }
+        Kind::Carrier => {
+            // Cab up front, a long canvas-covered bed on six wheels.
+            let d = pen(0.92, 0.1, 0.0);
+            for x in [1.12, -0.55, -1.12] {
+                for s in [-1.0, 1.0] {
+                    d.bx(x, 0.72 * s, 0.27, 0.14, 0.03, lin(0.03, 0.03, 0.033));
+                }
+            }
+            let bc = [0.9 * (tl[0] * 0.8 + 0.04), 0.9 * (tl[1] * 0.8 + 0.036), 0.9 * (tl[2] * 0.8 + 0.028)];
+            d.bx(-0.05, 0.0, 1.7, 0.68, 0.08, lin(bc[0] * 0.8, bc[1] * 0.8, bc[2] * 0.8));
+            d.bx(1.18, 0.0, 0.52, 0.68, 0.1, lin(bc[0], bc[1], bc[2]));
+            d.bx(1.04, 0.0, 0.16, 0.52, 0.04, lin(0.05, 0.075, 0.09));
+            for s in [-1.0, 1.0] {
+                d.bx(1.62, 0.46 * s, 0.05, 0.11, 0.02, lin(1.0, 0.92, 0.65));
+            }
+            let cv = [0.20 * 0.75 + tl[0] * 0.15, 0.19 * 0.75 + tl[1] * 0.15, 0.12 * 0.75 + tl[2] * 0.15];
+            d.bx(-0.48, 0.0, 1.18, 0.68, 0.04, lin(cv[0], cv[1], cv[2]));
+            for k in 0..4 {
+                let x = -1.55 + (k as f32 + 0.5) / 1.4;
+                d.line(&[(x, -0.64), (x, 0.64)], 0.06, lin(cv[0] * 0.8, cv[1] * 0.8, cv[2] * 0.8));
+            }
+            d.bx(-0.48, 0.0, 1.1, 0.04, 0.0, lin(cv[0] * 1.15, cv[1] * 1.15, cv[2] * 1.15));
+        }
+        _ => paint_foot_icon(&pen(1.0, 0.0, 0.0), kind, &tm, &tmix, gunmetal),
+    }
+}
+
+/// Anyone on foot: gear under them, the body, then weapon and headgear.
+fn paint_foot_icon(d: &Pen, kind: Kind, tm: &dyn Fn(f32) -> Color32, tmix: &dyn Fn(f32, [f32; 3], f32) -> Color32, gunmetal: Color32) {
+    let olive_helmet = tmix(0.55, [0.10, 0.11, 0.07], 0.3);
+    match kind {
+        Kind::Heavy => d.bx(-0.72, 0.0, 0.38, 0.63, 0.08, lin(0.06, 0.06, 0.04)),
+        Kind::Engineer => d.bx(-0.75, 0.0, 0.32, 0.56, 0.06, lin(0.22, 0.10, 0.04)),
+        Kind::Reaper => d.ell(-0.55, 0.0, 0.75, 0.85, tm(0.45)),
+        Kind::Zeus => d.disc(0.0, 0.0, 1.55, Color32::from_rgba_unmultiplied(44, 46, 58, 120)),
+        Kind::Flamer => {
+            for s in [-1.0, 1.0] {
+                d.disc(-0.78, 0.27 * s, 0.27, lin(0.26, 0.24, 0.12));
+                d.disc(-0.78, 0.27 * s, 0.08, lin(0.05, 0.05, 0.04));
+            }
+        }
+        _ => {}
+    }
+    // The body: a team-colored uniform, except for these.
+    let body = match kind {
+        Kind::Shardbearer => lin(0.50, 0.53, 0.58),
+        Kind::Zeus => lin(0.80, 0.78, 0.72),
+        Kind::Reaper => tmix(1.0, [0.10, 0.10, 0.12], 0.55),
+        _ => tm(1.0),
+    };
+    d.disc(0.0, 0.0, 1.0, body);
+    d.ring(0.0, 0.0, 0.94, 0.12, tm(0.45));
+    match kind {
         Kind::Infantry => {
-            p.line_segment([c + Vec2::new(r * 0.2, r * 0.3), c + Vec2::new(r * 1.7, r * 0.3)], Stroke::new(r * 0.18, gun));
-            p.circle_filled(c, r * 0.52, Color32::from_rgb(60, 66, 44));
+            d.bx(0.9, 0.3, 0.77, 0.095, 0.02, gunmetal);
+            d.disc(-0.05, 0.0, 0.47, olive_helmet);
         }
         Kind::Sniper => {
-            p.line_segment([c + Vec2::new(r * 0.2, r * 0.28), c + Vec2::new(r * 2.3, r * 0.28)], Stroke::new(r * 0.12, gun));
-            p.rect_filled(Rect::from_center_size(c + Vec2::new(r * 0.6, r * 0.28), Vec2::new(r * 0.45, r * 0.22)), 1.0, gun);
-            p.circle_filled(c, r * 0.5, Color32::from_rgb(40, 50, 30));
+            for (x, y) in [(0.3, -0.5), (-0.45, 0.4), (0.5, 0.55), (-0.6, -0.3)] {
+                d.disc(x, y, 0.22, tmix(1.0, [0.05, 0.07, 0.03], 0.55));
+            }
+            d.bx(1.2, 0.28, 1.12, 0.07, 0.015, gunmetal);
+            d.bx(0.55, 0.28, 0.24, 0.11, 0.02, lin(0.02, 0.02, 0.025));
+            d.disc(-0.08, 0.0, 0.46, tmix(0.45, [0.06, 0.08, 0.035], 0.5));
         }
         Kind::Swordsman => {
-            p.line_segment([c + Vec2::new(r * 0.2, r * 0.6), c + Vec2::new(r * 1.7, r * 0.1)], Stroke::new(r * 0.14, Color32::from_rgb(210, 214, 222)));
-            p.circle_filled(c + Vec2::new(r * 0.5, -r * 0.5), r * 0.45, Color32::from_rgb(100, 104, 112));
-            p.circle_filled(c, r * 0.48, Color32::from_rgb(140, 144, 150));
+            // Sword held out to the right, shield on the left, plumed helmet.
+            let (cs, sn) = (0.55f32.cos(), 0.55f32.sin());
+            let rot = |x: f32, y: f32| (0.2 + x * cs - y * sn, 0.6 + x * sn + y * cs);
+            d.line(&[rot(0.0, 0.0), rot(1.35, 0.0)], 0.12, lin(0.70, 0.72, 0.76));
+            d.line(&[rot(0.12, -0.2), rot(0.12, 0.2)], 0.1, lin(0.25, 0.2, 0.08));
+            d.ell(0.5, -0.5, 0.28, 0.62, tm(0.9));
+            d.ell(0.5, -0.5, 0.2, 0.54, lin(0.32, 0.33, 0.36));
+            d.disc(-0.05, 0.0, 0.5, lin(0.42, 0.43, 0.46));
+            d.bx(-0.05, 0.0, 0.42, 0.08, 0.0, tm(1.1));
         }
         Kind::Heavy => {
-            p.line_segment([c + Vec2::new(r * 0.1, r * 0.25), c + Vec2::new(r * 1.8, r * 0.25)], Stroke::new(r * 0.3, gun));
-            p.circle_filled(c, r * 0.58, Color32::from_rgb(28, 28, 30));
-        }
-        Kind::Shotgunner => {
-            // Short, fat barrel with a wooden pump, shells across the chest, flat cap.
-            p.line_segment([c + Vec2::new(r * 0.2, r * 0.3), c + Vec2::new(r * 1.5, r * 0.3)], Stroke::new(r * 0.28, gun));
-            p.line_segment([c + Vec2::new(r * 0.75, r * 0.3), c + Vec2::new(r * 1.15, r * 0.3)], Stroke::new(r * 0.4, Color32::from_rgb(122, 74, 36)));
-            p.line_segment([c + Vec2::new(-r * 0.6, -r * 0.65), c + Vec2::new(r * 0.5, r * 0.72)], Stroke::new(r * 0.22, Color32::from_rgb(196, 48, 34)));
-            p.circle_filled(c, r * 0.52, Color32::from_rgb(88, 66, 46));
-        }
-        Kind::Tank | Kind::MgNest | Kind::MortarNest | Kind::MgTruck | Kind::MortarTruck | Kind::Carrier => {}
-        Kind::Flamer => {
-            // Nozzle with a pilot light, hood and mask.
-            p.line_segment([c + Vec2::new(r * 0.2, r * 0.3), c + Vec2::new(r * 1.6, r * 0.3)], Stroke::new(r * 0.22, gun));
-            p.circle_filled(c + Vec2::new(r * 1.75, r * 0.3), r * 0.2, Color32::from_rgb(255, 150, 50));
-            p.circle_filled(c, r * 0.55, Color32::from_rgb(70, 64, 54));
-            p.circle_filled(c + Vec2::new(r * 0.3, 0.0), r * 0.2, Color32::from_rgb(40, 40, 40));
-        }
-        Kind::Rocket => {
-            p.line_segment([c + Vec2::new(-r * 0.9, r * 0.45), c + Vec2::new(r * 1.7, r * 0.45)], Stroke::new(r * 0.32, Color32::from_rgb(52, 58, 38)));
-            p.circle_filled(c, r * 0.52, Color32::from_rgb(60, 66, 44));
-        }
-        Kind::Engineer => {
-            p.line_segment([c + Vec2::new(r * 0.2, r * 0.3), c + Vec2::new(r * 1.2, r * 0.3)], Stroke::new(r * 0.16, gun));
-            p.circle_filled(c, r * 0.55, Color32::from_rgb(230, 170, 30));
-            p.line_segment([c - Vec2::new(r * 0.55, 0.0), c + Vec2::new(r * 0.55, 0.0)], Stroke::new(r * 0.12, Color32::from_rgb(150, 105, 15)));
-        }
-        Kind::Flash => {
-            // Speed lines behind, cowl, and a bolt of his lightning.
-            let glow = Color32::from_rgb(255, 214, 90);
-            for (dy, len) in [(-0.55f32, 1.0f32), (0.0, 1.5), (0.55, 1.0)] {
-                p.line_segment([c + Vec2::new(-r * (1.1 + len), r * dy), c + Vec2::new(-r * 1.15, r * dy)], Stroke::new(1.2_f32, glow.linear_multiply(0.7)));
-            }
-            p.circle_filled(c, r * 0.55, team.linear_multiply(0.7));
-            let bolt = [Vec2::new(0.25, -0.95), Vec2::new(-0.2, 0.05), Vec2::new(0.2, 0.0), Vec2::new(-0.25, 0.95)];
-            let pts: Vec<Pos2> = bolt.iter().map(|v| c + *v * r).collect();
-            p.add(egui::Shape::line(pts, Stroke::new(r * 0.22, glow)));
-        }
-        Kind::Reaper => {
-            // Dark helm and a curling whip-blade.
-            let steel = Color32::from_rgb(205, 210, 220);
-            let pts: Vec<Pos2> = (0..=10)
-                .map(|k| {
-                    let t = k as f32 / 10.0;
-                    let a = -0.9 + t * 1.9;
-                    c + Vec2::new(r * 0.4, r * 0.55) + Vec2::new(a.cos(), a.sin()) * r * (0.6 + 1.3 * t)
-                })
-                .collect();
-            p.add(egui::Shape::line(pts, Stroke::new(r * 0.13, steel)));
-            p.circle_filled(c, r * 0.55, Color32::from_rgb(34, 34, 38));
-            p.line_segment([c + Vec2::new(r * 0.15, -r * 0.3), c + Vec2::new(r * 0.15, r * 0.3)], Stroke::new(r * 0.14, team));
-        }
-        Kind::Zeus => {
-            // White robe with a sash, gold laurel, and a thunderbolt in hand.
-            let gold = Color32::from_rgb(255, 208, 84);
-            p.circle_filled(c, r * 1.05, Color32::from_rgb(226, 224, 214));
-            p.line_segment([c + Vec2::new(-r * 0.65, -r * 0.7), c + Vec2::new(r * 0.55, r * 0.8)], Stroke::new(r * 0.32, team));
-            p.circle_filled(c, r * 0.5, Color32::from_rgb(245, 245, 245));
-            p.circle_stroke(c, r * 0.46, Stroke::new(r * 0.13, gold));
-            let bolt = [Vec2::new(1.9, -1.1), Vec2::new(1.15, 0.05), Vec2::new(1.6, 0.1), Vec2::new(0.85, 1.2)];
-            let pts: Vec<Pos2> = bolt.iter().map(|v| c + *v * r).collect();
-            p.add(egui::Shape::line(pts, Stroke::new(r * 0.24, Color32::from_rgb(255, 244, 190))));
-        }
-        Kind::Shardbearer => {
-            // Steel plate, team tabard stripe, and a broad greatsword.
-            let plate = Color32::from_rgb(170, 176, 188);
-            p.circle_filled(c, r, plate);
-            p.circle_stroke(c, r, Stroke::new(1.0_f32, Color32::from_rgb(90, 94, 104)));
-            p.line_segment([c - Vec2::new(r * 0.75, 0.0), c + Vec2::new(r * 0.75, 0.0)], Stroke::new(r * 0.3, team));
-            p.line_segment([c + Vec2::new(r * 0.3, r * 0.55), c + Vec2::new(r * 2.1, r * 0.55)], Stroke::new(r * 0.32, Color32::from_rgb(220, 228, 240)));
-            p.line_segment([c + Vec2::new(r * 0.35, r * 0.25), c + Vec2::new(r * 0.35, r * 0.85)], Stroke::new(r * 0.14, Color32::from_rgb(60, 62, 70)));
-            p.circle_filled(c, r * 0.48, Color32::from_rgb(140, 146, 158));
-            p.line_segment([c + Vec2::new(r * 0.2, -r * 0.22), c + Vec2::new(r * 0.2, r * 0.22)], Stroke::new(r * 0.1, Color32::from_rgb(150, 210, 255)));
+            d.bx(0.95, 0.24, 0.81, 0.16, 0.03, gunmetal);
+            d.bx(0.5, 0.55, 0.23, 0.18, 0.03, lin(0.14, 0.15, 0.08));
+            d.disc(-0.05, 0.0, 0.58, lin(0.07, 0.07, 0.075));
+            d.ring(-0.05, 0.0, 0.42, 0.1, tm(0.8));
         }
         Kind::Medic => {
-            p.circle_filled(c, r * 0.55, Color32::from_rgb(230, 230, 226));
-            p.rect_filled(Rect::from_center_size(c, Vec2::new(r * 0.6, r * 0.18)), 0.0, Color32::from_rgb(200, 20, 20));
-            p.rect_filled(Rect::from_center_size(c, Vec2::new(r * 0.18, r * 0.6)), 0.0, Color32::from_rgb(200, 20, 20));
+            d.bx(0.65, 0.28, 0.27, 0.085, 0.02, gunmetal);
+            d.disc(-0.05, 0.0, 0.52, lin(0.80, 0.80, 0.78));
+            d.bx(-0.05, 0.0, 0.3, 0.085, 0.0, lin(0.75, 0.04, 0.04));
+            d.bx(-0.05, 0.0, 0.085, 0.3, 0.0, lin(0.75, 0.04, 0.04));
         }
+        Kind::Rocket => {
+            d.bx(0.45, 0.45, 1.07, 0.16, 0.02, lin(0.30, 0.33, 0.20));
+            d.bx(1.48, 0.45, 0.05, 0.17, 0.0, gunmetal);
+            d.bx(-0.58, 0.45, 0.05, 0.17, 0.0, gunmetal);
+            d.ell(1.66, 0.45, 0.22, 0.14, lin(0.22, 0.24, 0.15));
+            d.disc(-0.05, 0.0, 0.47, olive_helmet);
+        }
+        Kind::Engineer => {
+            d.bx(0.75, 0.28, 0.47, 0.085, 0.02, gunmetal);
+            d.disc(-0.05, 0.0, 0.5, lin(0.85, 0.62, 0.10));
+            d.bx(-0.05, 0.0, 0.42, 0.06, 0.0, lin(0.55, 0.38, 0.05));
+        }
+        Kind::Flash => {
+            // Crackling with his team-colored lightning, fists, cowl, amber visor.
+            let bolt = tm(4.0);
+            for (a0, a1) in [(-2.6f32, -1.7f32), (-0.4, 0.5), (1.5, 2.3)] {
+                let pts: Vec<(f32, f32)> = (0..=6)
+                    .map(|k| {
+                        let a = a0 + (a1 - a0) * k as f32 / 6.0;
+                        let rad = 1.32 + if k % 2 == 0 { 0.12 } else { -0.12 };
+                        (a.cos() * rad, a.sin() * rad)
+                    })
+                    .collect();
+                d.line(&pts, 0.1, bolt);
+            }
+            for s in [-1.0, 1.0] {
+                d.disc(0.85, 0.38 * s, 0.17, tm(0.8));
+            }
+            d.disc(-0.02, 0.0, 0.46, tm(0.75));
+            d.ring(-0.02, 0.0, 0.45, 0.05, tm(0.35));
+            d.arc(-0.02, 0.0, 0.36, -1.35, 1.35, 0.14, lin(1.0, 0.75, 0.2));
+            d.line(&[(-0.1, 0.0), (-0.55, 0.0)], 0.12, tm(0.5));
+        }
+        Kind::Reaper => {
+            // Whip-blade coiled at rest, shoulder pads, angular helm with a lit slit.
+            let pts: Vec<(f32, f32)> = (0..=7)
+                .map(|k| {
+                    let t = k as f32 / 7.0;
+                    let a = -0.3 + 2.6 * t * t;
+                    (0.35 + 0.9 * t * a.cos(), 0.6 + 0.9 * t * a.sin())
+                })
+                .collect();
+            d.line(&pts, 0.1, lin(0.78, 0.80, 0.86));
+            for s in [-1.0, 1.0] {
+                d.ell(0.0, 0.62 * s, 0.39, 0.3, lin(0.12, 0.12, 0.14));
+            }
+            d.poly(&[(0.42, 0.0), (0.2, 0.42), (-0.3, 0.42), (-0.55, 0.0), (-0.3, -0.42), (0.2, -0.42)], lin(0.09, 0.09, 0.11));
+            d.bx(0.2, 0.0, 0.06, 0.24, 0.0, tm(1.6));
+        }
+        Kind::Shardbearer => {
+            // Greatsword held out to the right, pauldrons, tabard, visor.
+            let (cs, sn) = (0.75f32.cos(), 0.75f32.sin());
+            let at = |a: f32, n: f32| (0.25 + a * cs - n * sn, 0.55 + a * sn + n * cs);
+            d.poly(&[at(0.3, -0.2), at(2.25, -0.05), at(2.25, 0.05), at(0.3, 0.2)], lin(0.80, 0.85, 0.92));
+            d.line(&[at(0.28, 0.35), at(0.28, -0.35)], 0.14, lin(0.25, 0.26, 0.3));
+            for s in [-1.0, 1.0] {
+                d.ell(-0.05, 0.72 * s, 0.53, 0.43, tm(0.85));
+                d.ell(-0.05, 0.72 * s, 0.47, 0.37, lin(0.56, 0.59, 0.65));
+            }
+            d.bx(-0.15, 0.0, 0.75, 0.2, 0.0, tm(0.9));
+            d.disc(0.0, 0.0, 0.48, lin(0.62, 0.65, 0.71));
+            d.bx(0.3, 0.0, 0.05, 0.26, 0.0, lin(0.55, 0.8, 1.0));
+        }
+        Kind::Zeus => {
+            // Robe with a sash, bare arms, a thunderbolt in his right hand,
+            // white hair and beard under a gold laurel.
+            d.line(&[(0.71, -0.59), (-0.77, 0.51)], 0.4, tm(1.0));
+            let skin = lin(0.50, 0.30, 0.18);
+            d.line(&[(0.05, 0.85), (0.75, 0.95)], 0.34, skin);
+            d.line(&[(0.05, -0.85), (0.6, -0.75)], 0.34, skin);
+            let bolt = [(-0.25, 1.15), (0.6, 0.81), (0.87, 1.11), (1.7, 0.85)];
+            d.line(&bolt, 0.3, Color32::from_rgba_unmultiplied(255, 236, 170, 90));
+            d.line(&bolt, 0.12, lin(1.0, 0.95, 0.7));
+            d.ell(0.4, 0.0, 0.34, 0.27, lin(0.78, 0.78, 0.8));
+            d.ell(-0.12, 0.0, 0.575, 0.5, lin(0.86, 0.86, 0.88));
+            d.arc(-0.02, 0.0, 0.4, 0.64, std::f32::consts::TAU - 0.64, 0.12, lin(0.95, 0.66, 0.16));
+        }
+        Kind::Scout => {
+            // Both hands holding binoculars up, wide-brimmed hat with a team band.
+            for s in [-1.0, 1.0] {
+                d.bx(0.98, 0.2 * s, 0.35, 0.15, 0.05, gunmetal);
+                d.ell(1.32, 0.2 * s, 0.06, 0.12, lin(0.25, 0.55, 0.8));
+                d.disc(0.78, 0.42 * s, 0.16, lin(0.42, 0.26, 0.17));
+            }
+            d.disc(-0.08, 0.0, 0.72, lin(0.19, 0.14, 0.07));
+            d.ring(-0.08, 0.0, 0.42, 0.1, tm(0.8));
+            d.disc(-0.08, 0.0, 0.37, lin(0.26, 0.20, 0.10));
+        }
+        Kind::Bomber => {
+            // Sticks of explosive with red caps, strap, wire, balaclava, blinking light.
+            for k in -1..=1 {
+                let y = k as f32 * 0.38;
+                d.bx(0.62, y, 0.39, 0.15, 0.03, lin(0.52, 0.36, 0.16));
+                d.bx(0.96, y, 0.06, 0.14, 0.02, lin(0.30, 0.05, 0.03));
+            }
+            d.bx(0.52, 0.0, 0.05, 0.62, 0.0, gunmetal);
+            d.arc(0.2, 0.0, 0.62, -1.4, 1.4, 0.05, lin(0.45, 0.03, 0.02));
+            d.disc(-0.18, 0.0, 0.45, lin(0.045, 0.042, 0.04));
+            d.ring(-0.18, 0.0, 0.36, 0.08, tm(0.95));
+            d.disc(0.55, 0.0, 0.1, lin(1.0, 0.05, 0.02));
+        }
+        Kind::Shotgunner => {
+            // Bandolier of red shells, short barrel with a wooden pump, flat cap.
+            let (cx, cy, ux, uy) = (-0.077, -0.064, -0.64, 0.77);
+            d.line(&[(cx - ux * 0.85, cy - uy * 0.85), (cx + ux * 0.85, cy + uy * 0.85)], 0.22, lin(0.10, 0.055, 0.03));
+            for k in -2..=2 {
+                let s = k as f32 / 3.6;
+                d.disc(cx + ux * s, cy + uy * s, 0.085, lin(0.55, 0.06, 0.04));
+            }
+            d.bx(0.85, 0.3, 0.64, 0.13, 0.02, gunmetal);
+            d.bx(0.98, 0.3, 0.23, 0.18, 0.03, lin(0.26, 0.12, 0.045));
+            d.ell(0.36, 0.0, 0.22, 0.36, lin(0.075, 0.05, 0.03));
+            d.disc(-0.05, 0.0, 0.5, tmix(0.35, [0.17, 0.11, 0.065], 0.75));
+        }
+        Kind::Flamer => {
+            // A stubby wand with a pilot light, gas mask under a dark helmet.
+            d.bx(0.85, 0.3, 0.62, 0.105, 0.02, gunmetal);
+            d.bx(0.55, 0.3, 0.12, 0.15, 0.02, lin(0.2, 0.17, 0.1));
+            d.disc(1.5, 0.3, 0.14, lin(1.0, 0.6, 0.15));
+            d.disc(-0.05, 0.0, 0.5, lin(0.08, 0.085, 0.07));
+            d.ring(-0.05, 0.0, 0.36, 0.09, tm(0.85));
+            d.disc(0.42, 0.0, 0.15, lin(0.14, 0.14, 0.12));
+        }
+        _ => {}
     }
+}
+
+/// Two troops, one behind the other.
+fn paint_duplicate_icon(p: &egui::Painter, rect: Rect, team: Color32) {
+    let c = rect.center();
+    paint_kind_icon(p, c + Vec2::new(-4.0, -3.5), 5.5, Kind::Infantry, team.linear_multiply(0.55));
+    paint_kind_icon(p, c + Vec2::new(-1.0, 3.5), 5.5, Kind::Infantry, team);
 }
 
 /// Two swap arrows, the lower one in the destination team's color.
@@ -870,10 +1041,13 @@ fn left_panel(ctx: &egui::Context, game: &mut Game) {
             }
             let editing = game.tool == Tool::Edit;
             let tc = team_color32(game.team as usize);
-            if tool_card(ui, editing, "Edit", "T", "Team, type and orders of placed troops", |p, r| paint_convert_icon(p, r, tc))
-                .clicked()
-            {
+            if tool_card(ui, editing, "Edit", "T", "Changes placed troops", |p, r| paint_convert_icon(p, r, tc)).clicked() {
                 game.select(Tool::Edit);
+            }
+            ui.add_space(1.0);
+            let copying = game.tool == Tool::Duplicate;
+            if tool_card(ui, copying, "Duplicate", "`", "Copies a placed troop", |p, r| paint_duplicate_icon(p, r, tc)).clicked() {
+                game.select(Tool::Duplicate);
             }
 
             section(ui, "MAP");
@@ -1616,6 +1790,13 @@ fn overlays(ctx: &egui::Context, game: &mut Game) {
                     painter.line_segment([mp - Vec2::new(0.0, k), mp + Vec2::new(0.0, k)], Stroke::new(1.5_f32, red));
                 }
             }
+            Tool::Duplicate => {
+                // Ring whoever a click would copy.
+                if let Some(u) = game.unit_near(mw).map(|i| game.world.units[i]) {
+                    let r = (u.kind.stats().radius * zoom_pt + 2.5).max(4.0);
+                    painter.circle_stroke(to_pt(game.cam.world_to_screen(u.pos)), r, Stroke::new(1.5_f32, Color32::from_rgb(225, 228, 235)));
+                }
+            }
             Tool::Mine => {
                 let from = game.drag.map_or(mw, |d| d.start);
                 let row = crate::game::mine_row(from, mw);
@@ -1681,6 +1862,31 @@ fn overlays(ctx: &egui::Context, game: &mut Game) {
             game.take_control();
         }
         bottom += 54.0;
+    }
+    // A carrier being followed: who's inside.
+    if let Some(u) = game.followed().filter(|u| u.kind == Kind::Carrier) {
+        let inside = game.world.carrier_contents(game.world.follow as usize);
+        let total: u32 = inside.iter().map(|e| e.1).sum();
+        let text = if total == 0 {
+            "Empty".to_string()
+        } else {
+            let list: Vec<String> = inside.iter().map(|(k, n)| format!("{} {}", fmt_num(*n as usize), k.name())).collect();
+            format!("{}/{}  ·  {}", total, crate::sim::world::HOLDS, list.join(", "))
+        };
+        let stripe = if total == 0 { TEXT_DIM } else { team_color32(u.team as usize) };
+        let r = egui::Area::new(egui::Id::new("carrier_load"))
+            .anchor(Align2::CENTER_BOTTOM, [center_off.x, -bottom])
+            .fade_in(false)
+            .show(ctx, |ui| {
+                egui::Frame::default().fill(Color32::from_black_alpha(170)).corner_radius(6.0).inner_margin(Margin::symmetric(12, 6)).show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        let (bar, _) = ui.allocate_exact_size(Vec2::new(3.0, 18.0), Sense::hover());
+                        ui.painter().rect_filled(bar, 1.0, stripe);
+                        ui.label(RichText::new(text).size(14.0).family(semi()).color(Color32::WHITE));
+                    });
+                })
+            });
+        bottom += r.response.rect.height() + 8.0;
     }
 
     // Small, unobtrusive scale bar tucked into the bottom-left corner.

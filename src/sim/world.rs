@@ -645,6 +645,8 @@ pub struct World {
     pub place_cap: u32,
     /// Troops a troop carrier placed next has room for.
     pub place_load: u32,
+    /// What barracks and carriers placed next come filled with, or EMPTY_GARRISON.
+    pub place_fill: u8,
     /// Scouts placed from now on only tell where they last saw the enemy.
     pub place_last_seen: bool,
     /// Frames are drawn this share (0 to 1) of the last update behind it, and
@@ -769,6 +771,7 @@ impl World {
             place_rate: 1.0,
             place_cap: NONE,
             place_load: 10,
+            place_fill: EMPTY_GARRISON,
             place_last_seen: false,
             lag: 0.0,
             batch: 0.0,
@@ -866,7 +869,7 @@ impl World {
             task: TASK_NONE,
             task_cell: 0,
             special: 0.0,
-            garrison: EMPTY_GARRISON,
+            garrison: if matches!(kind, Kind::Barracks | Kind::Carrier) { self.place_fill } else { EMPTY_GARRISON },
             rate: if kind == Kind::Barracks { self.place_rate } else { 0.0 },
             cap: if kind == Kind::Carrier { self.place_load.min(carrier::HOLDS) } else { self.place_cap },
             home: NONE,

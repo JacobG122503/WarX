@@ -340,6 +340,7 @@ impl App {
             KeyCode::KeyK => game.select(Tool::Troop(Kind::Bomber)),
             KeyCode::KeyX => game.select(Tool::Erase),
             KeyCode::KeyT => game.select(Tool::Edit),
+            KeyCode::Backquote => game.select(Tool::Duplicate),
             KeyCode::Escape => {
                 if game.tool == Tool::None {
                     game.stop_following();
@@ -646,6 +647,7 @@ fn screenshot(args: &[String]) {
         }
         "carriers" => scenarios::carriers_test(&mut game.world),
         "rides" => scenarios::rides_test(&mut game.world),
+        "lineup" => scenarios::lineup(&mut game.world),
         "terrain" => {
             let seed = arg_value(args, "--seed").and_then(|v| v.parse().ok()).unwrap_or(7);
             let size = arg_value(args, "--size").and_then(|v| v.parse().ok()).unwrap_or(760.0);

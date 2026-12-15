@@ -19,6 +19,8 @@ pub enum Tool {
     Erase,
     /// Click or drag a box to pick troops, then change them as if placing them anew.
     Edit,
+    /// Click a troop to place more just like it.
+    Duplicate,
     /// A click lays one, a drag a row of them.
     Mine,
 }
@@ -127,6 +129,9 @@ pub struct Game {
     pub carrier_load: u32,
     /// Scouts placed only tell where they last saw the enemy.
     pub last_seen: bool,
+    /// What barracks and carriers placed come filled with: copied from one
+    /// with the Duplicate tool, EMPTY_GARRISON otherwise.
+    pub fill: u8,
     /// The terrain editor: what it makes, and whether it's open.
     pub terrain: crate::sim::terrain::Settings,
     pub terrain_open: bool,
@@ -214,6 +219,7 @@ impl Game {
             barracks_every: 1.0,
             barracks_cap: crate::sim::NONE,
             carrier_load: 10,
+            fill: crate::sim::world::EMPTY_GARRISON,
             last_seen: false,
             terrain: Default::default(),
             terrain_open: false,
@@ -297,6 +303,7 @@ impl Game {
     /// Pick a tool; picking the one already selected puts it away.
     pub fn select(&mut self, tool: Tool) {
         self.tool = if self.tool == tool { Tool::None } else { tool };
+        self.fill = crate::sim::world::EMPTY_GARRISON;
         self.placed_kept = false;
         self.finish_edit();
         self.drag = None;
@@ -695,7 +702,8 @@ impl Game {
     }
 
     /// Follow the unit under the cursor (a click with nothing selected).
-    fn pick_follow(&mut self, p: Vec2) {
+    /// The troop under `p`, with a few pixels to spare.
+    pub fn unit_near(&self, p: Vec2) -> Option<usize> {
         let slack = 8.0 / self.cam.zoom;
         let mut best = None;
         let mut bd = f32::MAX;
@@ -707,7 +715,38 @@ impl Game {
                 best = Some(i);
             }
         }
-        match best {
+        best
+    }
+
+    /// Duplicate tool: place troops just like the one at `p` from now on.
+    fn duplicate(&mut self, p: Vec2) {
+        let Some(i) = self.unit_near(p) else { return };
+        let u = self.world.units[i];
+        self.team = u.team;
+        self.defend = u.defend;
+        if u.kind == Kind::Scout {
+            self.last_seen = u.last_seen;
+        } else if u.kind != Kind::Flag {
+            self.intel = u.omni;
+        }
+        match u.kind {
+            Kind::Barracks => {
+                if u.rate > 0.0 {
+                    self.barracks_every = 1.0 / u.rate;
+                }
+                self.barracks_cap = u.cap;
+            }
+            Kind::Carrier => self.carrier_load = u.cap,
+            _ => {}
+        }
+        self.tool = Tool::Troop(u.kind);
+        self.fill = if matches!(u.kind, Kind::Barracks | Kind::Carrier) { u.garrison } else { crate::sim::world::EMPTY_GARRISON };
+        self.placed_kept = false;
+        self.toast(format!("Copied {} {}", crate::sim::TEAM_NAMES[u.team as usize], u.kind.name()));
+    }
+
+    fn pick_follow(&mut self, p: Vec2) {
+        match self.unit_near(p) {
             Some(i) => {
                 self.world.follow = i as u32;
                 let u = self.world.units[i];
@@ -760,6 +799,7 @@ impl Game {
         self.world.place_cap = self.barracks_cap;
         self.world.place_load = self.carrier_load;
         self.world.place_last_seen = self.last_seen;
+        self.world.place_fill = self.fill;
         match self.tool {
             Tool::Mine => {
                 self.world.place_mine(p, self.team);
@@ -817,6 +857,11 @@ impl Game {
                 for q in mine_row(d.start, end).into_iter().skip(1) {
                     self.world.place_mine(q, self.team);
                 }
+            }
+            Tool::Duplicate => {
+                self.finish_edit();
+                self.duplicate(end);
+                return;
             }
             Tool::Edit => {
                 let (a, b) = if d.start.distance(end) < 0.5 {
@@ -1003,9 +1048,15 @@ impl Game {
             if self.world.present.count_ones() >= 2 {
                 self.winner_armed = true;
             }
-            if self.winner.is_none() && self.winner_armed && self.initial_teams >= 2 && (self.world.present.count_ones() <= 1 || self.world.only_flags()) {
+            let over = self.world.present.count_ones() <= 1 || self.world.only_flags();
+            if self.winner.is_none() && self.winner_armed && self.initial_teams >= 2 && over {
                 let w = if self.world.present.count_ones() != 1 { None } else { Some(self.world.present.trailing_zeros() as u8) };
                 self.winner = Some(w);
+            }
+            // Only while it's true: two sides fighting again, however they
+            // got back, and nobody has won.
+            if self.winner.is_some() && !over {
+                self.winner = None;
             }
         } else {
             self.world.recount();
@@ -1069,6 +1120,50 @@ mod tests {
         g.tool = tool;
         g.place_mode = mode;
         g
+    }
+
+    #[test]
+    fn duplicate_places_more_just_like_the_one_clicked() {
+        let mut g = game(Tool::Troop(Kind::Barracks), PlaceMode::Single);
+        g.team = 2;
+        g.barracks_every = 4.0;
+        g.barracks_cap = 7;
+        drag(&mut g, A, A);
+        g.tool = Tool::Troop(Kind::Swordsman);
+        drag(&mut g, A, A);
+        // Back to the defaults, on another team.
+        (g.team, g.barracks_every, g.barracks_cap) = (0, 1.0, crate::sim::NONE);
+        g.select(Tool::Duplicate);
+        drag(&mut g, A, A);
+        assert_eq!(g.tool, Tool::Troop(Kind::Barracks));
+        let far = A + Vec2::new(40.0, 0.0);
+        drag(&mut g, far, far);
+        let (a, b) = (g.world.units[0], g.world.units[1]);
+        assert_eq!((b.kind, b.team, b.garrison, b.cap), (Kind::Barracks, 2, Kind::Swordsman as u8, 7));
+        assert_eq!(a.rate, b.rate);
+        // Picking a tool by hand goes back to placing them empty.
+        g.select(Tool::Troop(Kind::Barracks));
+        drag(&mut g, far + Vec2::new(40.0, 0.0), far + Vec2::new(40.0, 0.0));
+        assert_eq!(g.world.units[2].garrison, crate::sim::world::EMPTY_GARRISON);
+    }
+
+    #[test]
+    fn the_win_banner_goes_once_a_beaten_side_is_back() {
+        let mut g = game(Tool::None, PlaceMode::Single);
+        g.world.spawn(Kind::Infantry, 0, Vec2::new(500.0, 500.0), Vec2::X);
+        g.world.spawn(Kind::Infantry, 2, Vec2::new(520.0, 500.0), -Vec2::X);
+        g.start_or_toggle();
+        g.world.units[1].hp = 0.0;
+        for _ in 0..30 {
+            g.update(1.0 / 60.0);
+        }
+        assert_eq!(g.winner, Some(Some(0)));
+        // Back without a click: out of a carrier, a barracks, a key.
+        g.world.spawn(Kind::Infantry, 2, Vec2::new(700.0, 500.0), -Vec2::X);
+        for _ in 0..5 {
+            g.update(1.0 / 60.0);
+        }
+        assert_eq!(g.winner, None);
     }
 
     /// Press at `a`, drag to `b` over a few frames, release: what the mouse does.

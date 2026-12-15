@@ -183,6 +183,24 @@ fn doors(u: &Unit) -> [Vec2; 4] {
 }
 
 impl World {
+    /// Who's inside carrier `c`, by type, most first.
+    pub fn carrier_contents(&self, c: usize) -> Vec<(Kind, u32)> {
+        let mut by: Vec<(Kind, u32)> = Vec::new();
+        let mut add = |k: Kind, n: u32| match by.iter_mut().find(|e| e.0 == k) {
+            Some(e) => e.1 += n,
+            None => by.push((k, n)),
+        };
+        let Some(u) = self.units.get(c).filter(|u| u.kind == Kind::Carrier) else { return by };
+        if let Some(k) = Kind::from_u8(u.garrison).filter(|_| u.cap > 0) {
+            add(k, u.cap);
+        }
+        for r in self.riders.iter().filter(|r| r.carrier == c as u32) {
+            add(r.unit.kind, 1);
+        }
+        by.sort_by(|a, b| b.1.cmp(&a.1));
+        by
+    }
+
     /// Troops with a long way to go to the enemy and a carrier close by that
     /// they can still get into set off for it, as many as it has room for,
     /// nearest first.

@@ -32,6 +32,7 @@ The first build takes a minute or two. After that it's fast.
 | L | Flag |
 | O | Fort |
 | T | Edit: click a troop or drag a box over several to select them, then change them |
+| ` | Duplicate: click a troop to place more just like it |
 | (click only) | Flamethrower, Troop Carrier, Land Mine, Terrain Editor |
 | ⌘Z / Shift+⌘Z (Ctrl+Z / Ctrl+Y) | Undo / redo edits made before the battle |
 | Q / E | Box / Brush placement |
@@ -64,7 +65,7 @@ wedges.
 
 ## Taking control
 
-Follow a troop and press TAKE CONTROL at the bottom of the map to play as it. The battle starts or
+Following a Troop Carrier shows who's inside above that button. Follow a troop and press TAKE CONTROL at the bottom of the map to play as it. The battle starts or
 resumes if it isn't running, at 1× speed. It has the same health, weapons and cooldowns as when it
 fights by itself. Barracks and flags can't be played as.
 
@@ -146,6 +147,9 @@ rate and limit for barracks, and how many a carrier takes. A box is partly ticke
 have it. Whatever you change applies to all of them, and a troop made into another type is made afresh
 where it stands, at full health. Undo takes back a run of changes of one sort at a time. Edit works during
 a battle too.
+
+**Duplicate** (`) copies a troop on the field: click one and you're placing that type with all its
+settings, its team included, and a barracks or carrier comes filled with what that one has.
 
 ## Presets
 
