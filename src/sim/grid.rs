@@ -1,79 +1,128 @@
 //! Spatial acceleration structures rebuilt every tick with counting sorts.
+//! A rebuild only visits cells someone is in, however big the map.
 
 use super::kinds::Kind;
 use super::world::Unit;
-use super::{CELL, MAP_SIZE, MAX_TEAMS, NAV_W, NONE};
+use super::{CELL, MAX_TEAMS, NONE};
 use glam::Vec2;
+
+/// Buckets of unit indices by key, filled by a counting sort that only ever
+/// touches the keys in use.
+struct Buckets {
+    /// Per key: its place in `spans`, 0 (always empty) if nobody has it.
+    slot: Vec<u32>,
+    /// Where each key's units start in `items`, and how many there are.
+    spans: Vec<[u32; 2]>,
+    items: Vec<u32>,
+    /// Keys with anyone in them.
+    used: Vec<u32>,
+}
+
+impl Buckets {
+    fn new(keys: usize) -> Self {
+        Self { slot: vec![0; keys], spans: vec![[0; 2]], items: Vec::new(), used: Vec::new() }
+    }
+
+    /// Empty the keys in use, calling `gone` with each.
+    fn clear(&mut self, mut gone: impl FnMut(usize)) {
+        for &k in &self.used {
+            self.slot[k as usize] = 0;
+            gone(k as usize);
+        }
+        self.used.clear();
+        self.spans.truncate(1);
+    }
+
+    /// Counts a unit with `key`.
+    #[inline]
+    fn count(&mut self, key: u32) {
+        let slot = &mut self.slot[key as usize];
+        if *slot == 0 {
+            *slot = self.spans.len() as u32;
+            self.spans.push([0; 2]);
+            self.used.push(key);
+        }
+        self.spans[*slot as usize][1] += 1;
+    }
+
+    /// Puts unit `i` in the bucket for `keys[i]`, in order, once all are counted.
+    fn fill(&mut self, keys: &[u32]) {
+        let mut end = 0;
+        for s in &mut self.spans[1..] {
+            end += s[1];
+            s[0] = end;
+        }
+        self.items.resize(keys.len(), 0);
+        for (i, &k) in keys.iter().enumerate().rev() {
+            let s = &mut self.spans[self.slot[k as usize] as usize][0];
+            *s -= 1;
+            self.items[*s as usize] = i as u32;
+        }
+    }
+
+    #[inline]
+    fn get(&self, key: usize) -> &[u32] {
+        let [s, n] = self.spans[self.slot[key] as usize];
+        &self.items[s as usize..(s + n) as usize]
+    }
+}
 
 /// Fine grid (same resolution as the nav grid) used for collision /
 /// separation. Also records which teams occupy each nav cell.
 pub struct CollisionGrid {
-    pub starts: Vec<u32>,
-    pub items: Vec<u32>,
+    w: usize,
+    buckets: Buckets,
     keys: Vec<u32>,
     /// Team bitmask per nav cell: where armies march to.
     pub occ: Vec<u8>,
 }
 
 impl CollisionGrid {
-    pub fn new() -> Self {
-        Self {
-            starts: vec![0; NAV_W * NAV_W + 1],
-            items: Vec::new(),
-            keys: Vec::new(),
-            occ: vec![0; NAV_W * NAV_W],
-        }
+    /// For a map `w` nav cells on a side.
+    pub fn new(w: usize) -> Self {
+        Self { w, buckets: Buckets::new(w * w), keys: Vec::new(), occ: vec![0; w * w] }
     }
 
     #[inline]
-    pub fn cell_index(p: Vec2) -> usize {
-        let cx = ((p.x / CELL) as i32).clamp(0, NAV_W as i32 - 1) as usize;
-        let cy = ((p.y / CELL) as i32).clamp(0, NAV_W as i32 - 1) as usize;
-        cy * NAV_W + cx
+    pub fn cell_index(&self, p: Vec2) -> usize {
+        let last = self.w as i32 - 1;
+        let cx = ((p.x / CELL) as i32).clamp(0, last) as usize;
+        let cy = ((p.y / CELL) as i32).clamp(0, last) as usize;
+        cy * self.w + cx
     }
 
     /// `scouts`: whether they count as occupying their cell.
     pub fn build(&mut self, units: &[Unit], scouts: bool) {
-        let n = units.len();
+        let occ = &mut self.occ;
+        self.buckets.clear(|k| occ[k] = 0);
         self.keys.clear();
-        self.keys.extend(units.iter().map(|u| Self::cell_index(u.pos) as u32));
-        self.starts.fill(0);
-        self.occ.fill(0);
-        for (k, u) in self.keys.iter().zip(units) {
-            self.starts[*k as usize + 1] += 1;
+        for u in units {
+            let k = self.cell_index(u.pos) as u32;
+            self.keys.push(k);
+            self.buckets.count(k);
             if scouts || u.kind != Kind::Scout {
-                self.occ[*k as usize] |= 1 << u.team;
+                self.occ[k as usize] |= 1 << u.team;
             }
         }
-        running_total(&mut self.starts);
-        self.items.resize(n, 0);
-        // Use a scratch cursor copy so `starts` keeps the bucket offsets.
-        let mut cursor: Vec<u32> = self.starts[..NAV_W * NAV_W].to_vec();
-        for (i, k) in self.keys.iter().enumerate() {
-            let c = &mut cursor[*k as usize];
-            self.items[*c as usize] = i as u32;
-            *c += 1;
-        }
+        self.buckets.fill(&self.keys);
     }
 
     #[inline]
     pub fn cell(&self, idx: usize) -> &[u32] {
-        &self.items[self.starts[idx] as usize..self.starts[idx + 1] as usize]
+        self.buckets.get(idx)
     }
-}
 
-fn running_total(counts: &mut [u32]) {
-    let mut sum = 0;
-    for c in counts {
-        sum += *c;
-        *c = sum;
+    /// The units in nav cell (`x`, `y`), which must be on the map.
+    #[inline]
+    pub fn at(&self, x: i32, y: i32) -> &[u32] {
+        self.buckets.get(y as usize * self.w + x as usize)
     }
 }
 
 /// Coarse grid bucketed by (cell, team) for fast enemy / ally lookups.
 pub struct TargetGrid {
-    pub starts: Vec<u32>,
-    pub items: Vec<u32>,
+    tw: usize,
+    buckets: Buckets,
     keys: Vec<u32>,
     /// Team bitmask per coarse cell.
     pub mask: Vec<u8>,
@@ -99,64 +148,55 @@ impl From<bool> for Verdict {
 }
 
 pub const TCELL: f32 = 8.0;
-pub const TW: usize = (MAP_SIZE / TCELL) as usize;
 
 impl TargetGrid {
-    pub fn new() -> Self {
+    /// For a map `w` nav cells on a side.
+    pub fn new(w: usize) -> Self {
+        let tw = (w as f32 * CELL / TCELL).ceil() as usize;
         Self {
-            starts: vec![0; TW * TW * MAX_TEAMS + 1],
-            items: Vec::new(),
+            tw,
+            buckets: Buckets::new(tw * tw * MAX_TEAMS),
             keys: Vec::new(),
-            mask: vec![0; TW * TW],
-            injured: vec![0; TW * TW],
-            news: vec![0; TW * TW * MAX_TEAMS],
+            mask: vec![0; tw * tw],
+            injured: vec![0; tw * tw],
+            news: vec![0; tw * tw * MAX_TEAMS],
         }
     }
 
     #[inline]
-    fn cell_xy(p: Vec2) -> (i32, i32) {
-        (
-            ((p.x / TCELL) as i32).clamp(0, TW as i32 - 1),
-            ((p.y / TCELL) as i32).clamp(0, TW as i32 - 1),
-        )
+    fn cell_xy(&self, p: Vec2) -> (i32, i32) {
+        let last = self.tw as i32 - 1;
+        (((p.x / TCELL) as i32).clamp(0, last), ((p.y / TCELL) as i32).clamp(0, last))
     }
 
     pub fn build(&mut self, units: &[Unit]) {
-        let n = units.len();
+        let (mask, injured, news) = (&mut self.mask, &mut self.injured, &mut self.news);
+        self.buckets.clear(|k| {
+            news[k] = 0;
+            mask[k / MAX_TEAMS] = 0;
+            injured[k / MAX_TEAMS] = 0;
+        });
         self.keys.clear();
-        self.keys.extend(units.iter().map(|u| {
-            let (cx, cy) = Self::cell_xy(u.pos);
-            ((cy as usize * TW + cx as usize) * MAX_TEAMS + u.team as usize) as u32
-        }));
-        self.starts.fill(0);
-        self.mask.fill(0);
-        self.injured.fill(0);
-        self.news.fill(0);
-        for (k, u) in self.keys.iter().zip(units) {
-            self.starts[*k as usize + 1] += 1;
-            let cell = *k as usize / MAX_TEAMS;
+        for u in units {
+            let (cx, cy) = self.cell_xy(u.pos);
+            let k = ((cy as usize * self.tw + cx as usize) * MAX_TEAMS + u.team as usize) as u32;
+            self.keys.push(k);
+            self.buckets.count(k);
+            let cell = k as usize / MAX_TEAMS;
             self.mask[cell] |= 1 << u.team;
             if u.speaks() {
-                self.news[*k as usize] |= u.intel;
+                self.news[k as usize] |= u.intel;
             }
             if u.hp < u.kind.stats().hp * 0.97 {
                 self.injured[cell] |= 1 << u.team;
             }
         }
-        running_total(&mut self.starts);
-        self.items.resize(n, 0);
-        let mut cursor: Vec<u32> = self.starts[..TW * TW * MAX_TEAMS].to_vec();
-        for (i, k) in self.keys.iter().enumerate() {
-            let c = &mut cursor[*k as usize];
-            self.items[*c as usize] = i as u32;
-            *c += 1;
-        }
+        self.buckets.fill(&self.keys);
     }
 
     #[inline]
     pub fn slice(&self, cell: usize, team: usize) -> &[u32] {
-        let k = cell * MAX_TEAMS + team;
-        &self.items[self.starts[k] as usize..self.starts[k + 1] as usize]
+        self.buckets.get(cell * MAX_TEAMS + team)
     }
 
     /// Like `nearest`, but ranks candidates by `cost(j, d2)` (which must be
@@ -173,7 +213,7 @@ impl TargetGrid {
         mut cost: C,
         mut accept: F,
     ) -> (u32, f32) {
-        let (cx, cy) = Self::cell_xy(pos);
+        let (cx, cy) = self.cell_xy(pos);
         let bits = if use_injured { &self.injured } else { &self.mask };
         let rings = (radius / TCELL).ceil() as i32 + 1;
         let r2 = radius * radius;
@@ -186,10 +226,10 @@ impl TargetGrid {
                 break;
             }
             let mut visit = |x: i32, y: i32, best: &mut u32, best_c: &mut f32| {
-                if x < 0 || y < 0 || x >= TW as i32 || y >= TW as i32 || gave_up && ring > 1 {
+                if x < 0 || y < 0 || x >= self.tw as i32 || y >= self.tw as i32 || gave_up && ring > 1 {
                     return;
                 }
-                let cell = y as usize * TW + x as usize;
+                let cell = y as usize * self.tw + x as usize;
                 let m = bits[cell] & want;
                 if m == 0 {
                     return;
@@ -242,15 +282,16 @@ impl TargetGrid {
 
     /// Everything anyone of `team` in the cells around `p` could tell.
     pub fn news_near(&self, p: Vec2, radius: f32, team: usize) -> u8 {
-        let ((x0, y0), (x1, y1)) = (Self::cell_xy(p - radius), Self::cell_xy(p + radius));
-        (y0..=y1).flat_map(|y| (x0..=x1).map(move |x| y as usize * TW + x as usize)).fold(0, |news, c| news | self.news[c * MAX_TEAMS + team])
+        let ((x0, y0), (x1, y1)) = (self.cell_xy(p - radius), self.cell_xy(p + radius));
+        let tw = self.tw;
+        (y0..=y1).flat_map(|y| (x0..=x1).map(move |x| y as usize * tw + x as usize)).fold(0, |news, c| news | self.news[c * MAX_TEAMS + team])
     }
 
     /// How many of `team`'s units share the coarse cell around `p`.
     #[inline]
     pub fn crowd(&self, p: Vec2, team: usize) -> usize {
-        let (cx, cy) = Self::cell_xy(p);
-        self.slice(cy as usize * TW + cx as usize, team).len()
+        let (cx, cy) = self.cell_xy(p);
+        self.slice(cy as usize * self.tw + cx as usize, team).len()
     }
 
     /// Ring search outward for the nearest unit matching `want` (a team mask
@@ -266,7 +307,7 @@ impl TargetGrid {
         use_injured: bool,
         mut accept: F,
     ) -> (u32, f32) {
-        let (cx, cy) = Self::cell_xy(pos);
+        let (cx, cy) = self.cell_xy(pos);
         let rings = (radius / TCELL).ceil() as i32 + 1;
         let mut best = NONE;
         let mut best_d2 = radius * radius;
@@ -285,10 +326,10 @@ impl TargetGrid {
             let y0 = cy - ring;
             let y1 = cy + ring;
             let mut visit = |x: i32, y: i32, best: &mut u32, best_d2: &mut f32| {
-                if x < 0 || y < 0 || x >= TW as i32 || y >= TW as i32 {
+                if x < 0 || y < 0 || x >= self.tw as i32 || y >= self.tw as i32 {
                     return;
                 }
-                let cell = y as usize * TW + x as usize;
+                let cell = y as usize * self.tw + x as usize;
                 let m = bits[cell] & want;
                 if m == 0 {
                     return;

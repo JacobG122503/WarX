@@ -6,12 +6,12 @@
 //! of its troops, has to storm a gap it can't fit through, or is kept out of a
 //! fight by the blocks in front.
 
-use super::flow::{FlowFields, UNREACHABLE};
+use super::flow::{FlowFields, TO_SIGHT, UNREACHABLE};
 use super::grid::TargetGrid;
 use super::kinds::Kind;
 use super::walls::{blocks_move, Walls};
 use super::world::{nearest_enemy_army, Unit, F_CONTACT, F_ENGAGED, F_HEALING, F_HOLD};
-use super::{MAP_SIZE, MAX_TEAMS, NONE};
+use super::{MAX_TEAMS, NONE};
 use glam::Vec2;
 use rayon::prelude::*;
 use std::collections::HashMap;
@@ -119,6 +119,8 @@ pub struct Field<'a> {
     pub dt: f32,
     /// First tick of the battle: whoever is here now is full strength.
     pub muster: bool,
+    /// Teams whose scouts have told them where they last saw the enemy.
+    pub sighted: u8,
 }
 
 /// Block lookup by position, so a block only checks the ones near it.
@@ -183,6 +185,11 @@ pub fn update(squads: &mut Vec<Squad>, f: &Field) {
         let enemies = f.foes[q.team as usize];
         q.known = t.known & enemies;
         q.way = f.flow.way(q.team as usize, q.known, enemies, q.pos);
+        // Knowing of no enemy: to where scouts last saw one, if they did.
+        let sight = TO_SIGHT + q.team as usize;
+        if q.way.is_none() && f.sighted & (1 << q.team) != 0 && f.flow.ready & (1 << sight) != 0 {
+            q.way = Some(sight);
+        }
         q.fd = f.flow.dist_at(q.way.unwrap_or(q.team as usize), q.pos);
         let n = t.count as f32;
         let s = q.kind.stats();
@@ -334,7 +341,7 @@ fn march(i: usize, q: &Squad, t: &Tally, g: &Group, squads: &[Squad], near: &Nea
     let rate = if want == Vec2::ZERO { 5.0 } else { 2.5 };
     n.vel = q.vel.lerp(want, 1.0 - (-f.dt * rate).exp());
     let (p, _) = f.walls.collide(q.pos, q.pos + n.vel * f.dt, 0.5);
-    n.pos = p.clamp(Vec2::ZERO, Vec2::splat(MAP_SIZE));
+    n.pos = p.clamp(Vec2::ZERO, Vec2::splat(f.walls.size()));
     (n, waiting)
 }
 

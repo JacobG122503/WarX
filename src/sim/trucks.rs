@@ -60,7 +60,7 @@ pub fn parks(u: &Unit, off: f32) -> bool {
 fn open(c: &Ctx, from: Vec2, dir: Vec2, far: f32) -> bool {
     let to = from + dir * far;
     let edge = 3.0;
-    to.min_element() > edge && to.max_element() < MAP_SIZE - edge && squads::walkable(c.walls, from, to)
+    to.min_element() > edge && to.max_element() < c.walls.size() - edge && squads::walkable(c.walls, from, to)
 }
 
 /// Is anybody in the way right ahead?
@@ -70,7 +70,7 @@ fn crowded(c: &Ctx, i: usize, dir: Vec2) -> bool {
     (1..=3).any(|k| {
         let p = u.pos + dir * (reach + k as f32 * CELL);
         let (x, y) = Walls::cell_of(p);
-        Walls::in_bounds(x, y) && c.cgrid.cell(y as usize * NAV_W + x as usize).iter().any(|&j| j as usize != i)
+        c.walls.in_bounds(x, y) && c.cgrid.at(x, y).iter().any(|&j| j as usize != i)
     })
 }
 

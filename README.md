@@ -32,6 +32,7 @@ The first build takes a minute or two. After that it's fast.
 | L | Flag |
 | O | Fort |
 | T | Convert Team: drag a box over troops to switch them to the selected team |
+| (click only) | Flamethrower, Troop Carrier, Land Mine, Terrain Editor |
 | ⌘Z / Shift+⌘Z (Ctrl+Z / Ctrl+Y) | Undo / redo edits made before the battle |
 | Q / E | Box / Brush placement |
 | Space | Start / pause / resume |
@@ -87,6 +88,8 @@ their way and stop at walls.
 | Troop | Attack | E | Q | F |
 |---|---|---|---|---|
 | Infantry, Heavy, Shotgunner, Rocket Soldier | Their gun | | | |
+| Flamethrower | Flamethrower | | | |
+| Troop Carrier | Let the troops out | | | |
 | Sniper | Rifle | Scope on / off: look further toward the cursor | | |
 | Swordsman | Sword | | | |
 | Medic | Pistol | Hold: heal a friend within 6 m | | |
@@ -122,6 +125,13 @@ know pass it on to others within 7 m, so the news spreads through a big army in 
 attack the team that was found, and only that team. If the scout dies on the way back, the news is lost.
 Seeing an enemy scout doesn't reveal where its army is.
 
+Scouts placed with **Realistic** checked (in the Scout's placement options) only report where they saw an
+enemy army, not where it is now. They run back with it, and their army marches to that spot to look for
+itself. Once troops get there, that report is dropped, whatever they find: if the enemy has moved
+on, they need another scout to find it. An army seen again more than 20 m
+from where it was is news again. Without Realistic, a scout's news keeps its army up to date on where that
+team is from then on.
+
 Armies march on the enemy's troops, defenses and flags, never on its scouts. They shoot scouts that come
 within range but don't chase them, unless the enemy has nothing but scouts left.
 
@@ -140,6 +150,10 @@ Presets are stored in `~/Library/Application Support/WarX/presets/`.
 - **Heavy**: LMG gunner that fires 8-round bursts. Slow and armored.
 - **Shotgunner**: closes in to fire a spread of 9 pellets, each hitting the first enemy in its way. Up close
   one blast kills; at its full 16 m it scatters over the crowd. Weak against armor.
+- **Flamethrower**: walks up to 10 m and hoses the enemy with a jet of fire that burns everyone in the cone,
+  through a crowd, and sets the ground alight. Burning ground hurts enemies who stand in it for a few seconds.
+  Walls and trees stop the flames, and burn too. Strong against crowds and swordsmen; shotguns and heavies
+  outgun it before it gets close.
 - **Medic**: heals wounded allies from up to 6 m away, worst hurt first. It works a few metres behind
   the front line and backs off when enemies get through. Carries a weak pistol.
 - **Scout**: runs around the map with binoculars that see 220 m, keeping clear of enemies. See
@@ -164,6 +178,14 @@ Presets are stored in `~/Library/Application Support/WarX/presets/`.
   it goes, and parks to shoot when friends are in the way.
 - **Mortar Truck**: a pickup with a mortar on the back, 13 m/s. Parks to lob shells over walls from up to 130 m, and
   drives off when anyone gets within 30 m, since it can't hit anything closer than 25 m.
+
+- **Troop Carrier**: a covered truck with no gun, 14 m/s. It's empty when placed: pick any troop on foot,
+  specials included (not a vehicle or emplacement), and drop it on the carrier to load it with that troop. **Carries** in
+  its placement options sets how many, and dropping a carrier on a carrier changes that. It drives toward
+  the enemy, stops short, drops the ramp and lets them out the back, then drives off the battlefield.
+  Once it's out of sight it's gone; if you're watching, it keeps driving until it's off the screen. If it's
+  shot up before it gets there, it lets them out where it is. Troops lost in a destroyed carrier
+  count as losses.
 
 Trucks have light armor, can't break through walls and are slowed by barbed wire. Engineers can repair them.
 
@@ -234,6 +256,25 @@ All specials are click-only, with no hotkey.
 Ranged troops placed right behind sandbags dig in and hold that position, letting the enemy come to them.
 If no enemy shows up for 25 seconds, they leave cover and advance.
 
+## Terrain
+
+The map starts blank. **Terrain Editor**, under Map in the left menu just above Presets, makes new land:
+
+- **Size**: the battlefield, a square from 64 m to 10 km across. Up to 1024 m it sits in the middle
+  of the 1024 m map; a bigger one is the map. Everything outside it is off limits, and troops never
+  go there. The land carries on past it, a little dimmer, as far as you can see. You can zoom out
+  further on a bigger map, far enough to see all of it. A 10 km map takes a few seconds to make and
+  about a gigabyte of memory.
+- **Forests**: how much of the land is forest. Troops walk between the trees but can't see or shoot
+  through them. Tanks and explosions knock trees down.
+- **Rivers**: deep water no one can cross, from one side of the battlefield to the other, with
+  **Bridges** and **Fords** (shallow water, slow to wade) on each. A river with neither divides the field.
+- **Lakes**, and a **Seed**: the same settings and seed always make the same land. **Random** picks a new seed.
+
+The picture beside the settings shows the land they make. **Generate** puts it on the map, **Blank**
+clears it back to open ground, and **Cancel** (or Esc) closes the window. A new map, blank or not, clears everything on it, and Undo brings the
+old map back with all of it. Clear keeps the land and removes the rest, and presets save it.
+
 ## Defenses
 
 - **Wall**: blocks movement and bullets. Takes thousands of rifle rounds to bring down; explosions,
@@ -242,6 +283,10 @@ If no enemy shows up for 25 seconds, they leave cover and advance.
   but it is nearly as tough as a full wall. Use it to build a fort that holds.
 - **Sandbags**: block movement and give cover, and troops can shoot over them. Gunfire wears them down.
 - **Barbed wire**: slows troops to a crawl.
+- **Land Mine**: click to lay one, or drag to lay a row of them 4 m apart. A mine belongs to the team that
+  was selected and goes off under the first enemy to step or drive on it, hurting everyone within 4 m and
+  crippling a vehicle on top. Friends walk over their own mines. The eraser picks them up and Convert
+  Team turns them over.
 
 Troops that are fully walled off wait at the wall facing the enemy. They never break out on their own.
 
@@ -252,12 +297,14 @@ cargo run --release -- --bench 25000          # headless sim benchmark (4 teams 
 cargo run --release -- --shot out.png --scenario demo --seconds 30 --paused 1
 cargo run --release -- --shot out.png --bench-draw 40          # time drawing a frame, and each part of it
 cargo run --release -- --shot out.png --scenario demo --control 1 --aim 30,0 --press 0 --for 2     # play as a Sniper
+cargo run --release -- --shot out.png --scenario terrain --seed 7 --size 760 --fit 1 --editor 1   # generated land, editor open
 cargo run --release -- --export-sounds sounds/                # write every sound as a WAV
 ```
 
 ## Layout
 
 - `src/sim/`: simulation. Uses rayon for multithreading, spatial grids, and per-team flow fields.
+  `terrain.rs` makes the land, `carrier.rs` drives troop carriers, `hazards.rs` has fire and mines.
 - `src/render/`: wgpu renderer and WGSL shaders. Covers terrain, decals, troops, effects and bloom.
 - `src/ui.rs`: egui interface.
 - `src/game.rs`: tools, battle phases, input handling.

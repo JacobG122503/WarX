@@ -164,8 +164,30 @@ fn paint_kind_icon(p: &egui::Painter, c: Pos2, r: f32, kind: Kind, team: Color32
         p.circle_filled(at(-0.95, 0.0), r * 0.36, team.linear_multiply(0.6));
         return;
     }
+    if kind == Kind::Carrier {
+        // Boxy armored hull on six wheels, a hatch on the roof, a door at the back.
+        let dark = Color32::from_rgb(24, 24, 26);
+        let at = |x: f32, y: f32| c + Vec2::new(r * x, r * y);
+        for x in [-0.95, 0.0, 0.95] {
+            for y in [-0.78, 0.78] {
+                p.rect_filled(Rect::from_center_size(at(x, y), Vec2::new(r * 0.55, r * 0.3)), 1.0, dark);
+            }
+        }
+        p.rect_filled(Rect::from_center_size(c, Vec2::new(r * 3.2, r * 1.55)), 2.0, team.linear_multiply(0.85));
+        p.rect_filled(Rect::from_center_size(at(0.95, 0.0), Vec2::new(r * 0.9, r * 1.35)), 2.0, team);
+        p.rect_filled(Rect::from_center_size(at(1.2, 0.0), Vec2::new(r * 0.22, r * 1.0)), 1.0, Color32::from_rgb(110, 150, 170));
+        p.circle_filled(at(-0.35, 0.0), r * 0.32, team.linear_multiply(0.55));
+        p.rect_filled(Rect::from_center_size(at(-1.55, 0.0), Vec2::new(r * 0.12, r * 0.9)), 1.0, dark);
+        return;
+    }
     if kind == Kind::Heavy {
         p.rect_filled(Rect::from_center_size(c + Vec2::new(-r * 0.75, 0.0), Vec2::new(r * 0.6, r * 1.1)), 2.0, Color32::from_rgb(30, 30, 22));
+    }
+    if kind == Kind::Flamer {
+        // Two fuel tanks on the back.
+        for y in [-0.38, 0.38] {
+            p.circle_filled(c + Vec2::new(-r * 0.85, r * y), r * 0.38, Color32::from_rgb(150, 62, 30));
+        }
     }
     p.circle_filled(c, r, team);
     p.circle_stroke(c, r, Stroke::new(1.0_f32, team.linear_multiply(0.4)));
@@ -215,7 +237,14 @@ fn paint_kind_icon(p: &egui::Painter, c: Pos2, r: f32, kind: Kind, team: Color32
             p.line_segment([c + Vec2::new(-r * 0.6, -r * 0.65), c + Vec2::new(r * 0.5, r * 0.72)], Stroke::new(r * 0.22, Color32::from_rgb(196, 48, 34)));
             p.circle_filled(c, r * 0.52, Color32::from_rgb(88, 66, 46));
         }
-        Kind::Tank | Kind::MgNest | Kind::MortarNest | Kind::MgTruck | Kind::MortarTruck => {}
+        Kind::Tank | Kind::MgNest | Kind::MortarNest | Kind::MgTruck | Kind::MortarTruck | Kind::Carrier => {}
+        Kind::Flamer => {
+            // Nozzle with a pilot light, hood and mask.
+            p.line_segment([c + Vec2::new(r * 0.2, r * 0.3), c + Vec2::new(r * 1.6, r * 0.3)], Stroke::new(r * 0.22, gun));
+            p.circle_filled(c + Vec2::new(r * 1.75, r * 0.3), r * 0.2, Color32::from_rgb(255, 150, 50));
+            p.circle_filled(c, r * 0.55, Color32::from_rgb(70, 64, 54));
+            p.circle_filled(c + Vec2::new(r * 0.3, 0.0), r * 0.2, Color32::from_rgb(40, 40, 40));
+        }
         Kind::Rocket => {
             p.line_segment([c + Vec2::new(-r * 0.9, r * 0.45), c + Vec2::new(r * 1.7, r * 0.45)], Stroke::new(r * 0.32, Color32::from_rgb(52, 58, 38)));
             p.circle_filled(c, r * 0.52, Color32::from_rgb(60, 66, 44));
@@ -358,6 +387,35 @@ fn paint_tile_icon(p: &egui::Painter, rect: Rect, t: Option<Tile>) {
     }
 }
 
+/// A land mine: a squat disc with a pressure plate in the team's color.
+fn paint_mine_icon(p: &egui::Painter, rect: Rect, team: Color32) {
+    let c = rect.center();
+    p.circle_filled(c + Vec2::new(1.5, 1.5), 9.0, Color32::from_black_alpha(110));
+    p.circle_filled(c, 9.0, Color32::from_rgb(78, 82, 70));
+    p.circle_stroke(c, 9.0, Stroke::new(1.0_f32, Color32::from_rgb(50, 53, 46)));
+    for k in 0..6 {
+        let a = k as f32 * std::f32::consts::TAU / 6.0;
+        p.circle_filled(c + Vec2::angled(a) * 6.5, 1.1, Color32::from_rgb(120, 124, 110));
+    }
+    p.circle_filled(c, 3.6, team);
+}
+
+/// A patch of land: meadow, a river with a bridge over it, and trees.
+fn paint_terrain_icon(p: &egui::Painter, rect: Rect) {
+    let r = rect.shrink(2.0);
+    p.rect_filled(r, 3.0, Color32::from_rgb(92, 112, 70));
+    let water = Stroke::new(4.0_f32, Color32::from_rgb(60, 110, 160));
+    let pts: Vec<Pos2> = (0..=8).map(|k| {
+        let t = k as f32 / 8.0;
+        Pos2::new(r.left() + t * r.width(), r.center().y + (t * 7.0).sin() * 3.0 + 2.0)
+    }).collect();
+    p.add(egui::Shape::line(pts, water));
+    p.rect_filled(Rect::from_center_size(Pos2::new(r.left() + r.width() * 0.62, r.center().y + 2.0), Vec2::new(4.0, 10.0)), 0.0, Color32::from_rgb(150, 118, 78));
+    for (x, y) in [(0.2, 0.22), (0.38, 0.18), (0.28, 0.32), (0.78, 0.78), (0.62, 0.86), (0.86, 0.9)] {
+        p.circle_filled(Pos2::new(r.left() + x * r.width(), r.top() + y * r.height()), 3.0, Color32::from_rgb(38, 74, 42));
+    }
+}
+
 /// A full-width selectable card with an icon area on the left.
 fn tool_card(
     ui: &mut egui::Ui,
@@ -407,7 +465,7 @@ fn visible_checkboxes(ui: &mut egui::Ui) {
 
 /// "Label  [slider] value" that always fits the panel width.
 /// The slider covers the usual values; the number beside it takes any.
-fn slider_row(ui: &mut egui::Ui, label: &str, slider: egui::Slider<'_>) {
+fn slider_row(ui: &mut egui::Ui, label: &str, slider: egui::Slider<'_>) -> egui::Response {
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 6.0;
         let (r, _) = ui.allocate_exact_size(Vec2::new(52.0, 18.0), Sense::hover());
@@ -416,7 +474,8 @@ fn slider_row(ui: &mut egui::Ui, label: &str, slider: egui::Slider<'_>) {
         // As tall as the value box, so slider and value line up.
         ui.spacing_mut().interact_size.y = 18.0;
         ui.add(slider.clamping(egui::SliderClamping::Never));
-    });
+    })
+    .response
 }
 
 /// A label and a box to type into. Gives back what it says whenever that
@@ -628,14 +687,16 @@ pub fn draw(ctx: &egui::Context, game: &mut Game) {
     }
     tool_options(ctx, game);
     overlays(ctx, game);
+    terrain_editor(ctx, game);
     // Free map area between the panels, so "fit" centers the map there.
     let r = ctx.available_rect();
     let ppp = ctx.pixels_per_point();
     game.cam.free_min = glam::Vec2::new(r.min.x * ppp, r.min.y * ppp);
     game.cam.free_max = glam::Vec2::new(r.max.x * ppp, r.max.y * ppp);
     if game.fit_frames > 0 {
+        game.cam.map = game.world.size();
         if game.start_fit_whole_map {
-            game.cam.fit();
+            game.cam.fit(game.world.arena, game.world.size());
         } else {
             game.cam.home();
         }
@@ -682,7 +743,7 @@ fn top_bar(ctx: &egui::Context, game: &mut Game) {
                 {
                     game.reset();
                 }
-                if icon_button(ui, true, paint_trash).on_hover_text("Clear: remove all troops and defenses").clicked() {
+                if icon_button(ui, true, paint_trash).on_hover_text("Clear: remove all troops, defenses and mines").clicked() {
                     game.clear();
                 }
                 ui.spacing_mut().item_spacing.x = 8.0;
@@ -787,20 +848,22 @@ fn left_panel(ctx: &egui::Context, game: &mut Game) {
             }
 
             section(ui, "DEFENSES & TOOLS");
-            let defs: [(Option<Tile>, &str, &str, &str); 5] = [
-                (Some(Tile::Wall), "Wall", "Z", "Blocks movement and bullets"),
-                (Some(Tile::HalfWall), "Half Wall", "G", "Tough cover; can be shot over"),
-                (Some(Tile::Sandbag), "Sandbags", "C", "Cover; can be shot over"),
-                (Some(Tile::Wire), "Barbed Wire", "V", "Slows troops to a crawl"),
-                (None, "Eraser", "X", "Removes troops & defenses"),
+            let defs: [(Tool, &str, &str, &str); 6] = [
+                (Tool::Defense(Tile::Wall), "Wall", "Z", "Blocks movement and bullets"),
+                (Tool::Defense(Tile::HalfWall), "Half Wall", "G", "Tough cover; can be shot over"),
+                (Tool::Defense(Tile::Sandbag), "Sandbags", "C", "Cover; can be shot over"),
+                (Tool::Defense(Tile::Wire), "Barbed Wire", "V", "Slows troops to a crawl"),
+                (Tool::Mine, "Land Mine", "", "Goes off under enemies"),
+                (Tool::Erase, "Eraser", "X", "Removes troops, defenses & mines"),
             ];
-            for (t, name, key, sub) in defs {
-                let tool = match t {
-                    Some(t) => Tool::Defense(t),
-                    None => Tool::Erase,
-                };
+            for (tool, name, key, sub) in defs {
                 let sel = game.tool == tool;
-                if tool_card(ui, sel, name, key, sub, |p, r| paint_tile_icon(p, r, t)).clicked() {
+                let resp = tool_card(ui, sel, name, key, sub, |p, r| match tool {
+                    Tool::Defense(t) => paint_tile_icon(p, r, Some(t)),
+                    Tool::Mine => paint_mine_icon(p, r, team_c),
+                    _ => paint_tile_icon(p, r, None),
+                });
+                if resp.clicked() {
                     game.select(tool);
                 }
                 ui.add_space(1.0);
@@ -811,6 +874,11 @@ fn left_panel(ctx: &egui::Context, game: &mut Game) {
                 .clicked()
             {
                 game.select(Tool::Convert);
+            }
+
+            section(ui, "MAP");
+            if tool_card(ui, game.terrain_open, "Terrain Editor", "", "Size, rivers, forests, bridges", paint_terrain_icon).clicked() {
+                game.terrain_open = true;
             }
 
             section(ui, "PRESETS");
@@ -933,7 +1001,7 @@ fn tool_options(ctx: &egui::Context, game: &mut Game) {
                     st.spacing.button_padding = Vec2::new(4.0, 1.0);
                     st.spacing.item_spacing.y = 3.0;
                     // Only what would make no sense, or cover more than the map.
-                    let map = crate::sim::MAP_SIZE * 1.5;
+                    let map = game.world.size() * 1.5;
                     game.spacing = game.spacing.max(0.0).min(map);
                     game.brush_radius = game.brush_radius.max(0.5).min(map);
                     game.wall_radius = game.wall_radius.max(1.0).min(map);
@@ -973,12 +1041,29 @@ fn tool_options(ctx: &egui::Context, game: &mut Game) {
                         });
                         return;
                     }
+                    if kind == Kind::Carrier {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            let load = game.carrier_load.to_string();
+                            if let Some(v) = text_box_row(ui, "Carries", &load, "").and_then(|t| read_number(&t)) {
+                                game.carrier_load = v.min(u32::MAX as f64) as u32;
+                            }
+                            ui.label("troops");
+                        });
+                    }
                     // Scouts go and find out; everyone else can start with it.
-                    if kind != Kind::Scout {
+                    if kind == Kind::Scout {
+                        ui.horizontal(|ui| {
+                            visible_checkboxes(ui);
+                            ui.checkbox(&mut game.last_seen, "Realistic").on_hover_text(
+                                "Reports where it saw the enemy, not where the enemy is now.",
+                            );
+                        });
+                    } else {
                         ui.horizontal(|ui| {
                             visible_checkboxes(ui);
                             ui.checkbox(&mut game.intel, "Intel");
-                            if !kind.is_static() {
+                            if !kind.is_static() && kind != Kind::Carrier {
                                 ui.checkbox(&mut game.defend, "Defend");
                             }
                         });
@@ -1004,6 +1089,182 @@ fn tool_options(ctx: &egui::Context, game: &mut Game) {
                     }
                 });
         });
+}
+
+/// Ground colors for the terrain preview, by tile.
+fn terrain_color(t: u8) -> Color32 {
+    match t {
+        5 => Color32::from_rgb(50, 92, 136),
+        6 => Color32::from_rgb(36, 70, 40),
+        7 | 8 => Color32::from_rgb(146, 114, 76),
+        9 => Color32::from_rgb(96, 138, 156),
+        _ => Color32::from_rgb(96, 114, 72),
+    }
+}
+
+/// Picture of the land `s` makes, a pixel for every `step` cells.
+/// The editor's picture of the land: the last one made, while one for the
+/// settings as they are now is made in the background.
+#[derive(Default)]
+struct Preview {
+    shown: Option<(crate::sim::terrain::Settings, egui::TextureHandle)>,
+    making: Option<(crate::sim::terrain::Settings, std::sync::mpsc::Receiver<egui::ColorImage>)>,
+}
+
+fn terrain_preview(ctx: &egui::Context, s: &crate::sim::terrain::Settings) -> Option<egui::TextureHandle> {
+    use std::sync::{mpsc, Arc, Mutex};
+    let id = egui::Id::new("terrain preview");
+    let p = ctx.data_mut(|d| d.get_temp_mut_or_default::<Arc<Mutex<Preview>>>(id).clone());
+    let mut p = p.lock().unwrap();
+    let show = |img| ctx.load_texture("terrain preview", img, egui::TextureOptions::NEAREST);
+    if let Some((had, made)) = p.making.take() {
+        match made.try_recv() {
+            Ok(img) => p.shown = Some((had, show(img))),
+            Err(mpsc::TryRecvError::Empty) => {
+                p.making = Some((had, made));
+                ctx.request_repaint_after(std::time::Duration::from_millis(30));
+            }
+            Err(mpsc::TryRecvError::Disconnected) => {}
+        }
+    }
+    let current = p.shown.as_ref().is_some_and(|(had, _)| had == s) || p.making.as_ref().is_some_and(|(had, _)| had == s);
+    if !current && p.making.is_none() {
+        // The first picture of a map no bigger than the least is quick enough to wait for.
+        if p.shown.is_none() && crate::sim::map_cells(s.size) <= crate::sim::NAV_W {
+            p.shown = Some((*s, show(preview_image(s))));
+        } else {
+            let (send, made) = mpsc::channel();
+            let at = *s;
+            std::thread::spawn(move || send.send(preview_image(&at)));
+            p.making = Some((*s, made));
+            ctx.request_repaint();
+        }
+    }
+    p.shown.as_ref().map(|(_, tex)| tex.clone())
+}
+
+/// The land `s` makes, about 256 pixels across.
+fn preview_image(s: &crate::sim::terrain::Settings) -> egui::ColorImage {
+    let tiles = crate::sim::terrain::picture(s);
+    let n = crate::sim::map_cells(s.size);
+    let step = n.div_ceil(256).max(1);
+    let side = n / step;
+    let (mn, mx) = crate::sim::terrain::arena(s.size);
+    let mut px = Vec::with_capacity(side * side);
+    for y in 0..side {
+        for x in 0..side {
+            // Beyond the battlefield, dimmed as on the map.
+            let at = (glam::Vec2::new(x as f32, y as f32) + 0.5) * (step as f32 * crate::sim::CELL);
+            let out = at.cmplt(mn).any() || at.cmpgt(mx).any();
+            let cells = (0..step * step).map(|k| tiles[(y * step + k / step) * n + x * step + k % step]);
+            let c = if step <= 2 {
+                // Whatever's most telling in the block: a bridge over water, water over trees.
+                let rank = |t: u8| [0, 0, 0, 0, 0, 3, 1, 4, 4, 2, 0][t as usize % 11];
+                terrain_color(cells.max_by_key(|&t| rank(t)).unwrap_or(0))
+            } else {
+                // Too many cells to a pixel for any one to stand out: their mix.
+                let sum = cells.fold([0u32; 3], |a, t| {
+                    let c = terrain_color(t);
+                    [a[0] + c.r() as u32, a[1] + c.g() as u32, a[2] + c.b() as u32]
+                });
+                let k = (step * step) as u32;
+                Color32::from_rgb((sum[0] / k) as u8, (sum[1] / k) as u8, (sum[2] / k) as u8)
+            };
+            px.push(if out { c.gamma_multiply(0.62) } else { c });
+        }
+    }
+    egui::ColorImage { size: [side, side], pixels: px }
+}
+
+/// The terrain editor: a window in the middle of the screen, the rest dimmed.
+fn terrain_editor(ctx: &egui::Context, game: &mut Game) {
+    if !game.terrain_open {
+        return;
+    }
+    enum Then {
+        Stay,
+        Make,
+        Blank,
+        Close,
+    }
+    let mut then = Then::Stay;
+    let frame = egui::Frame::default()
+        .fill(PANEL_BG.to_opaque())
+        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(60, 64, 74)))
+        .corner_radius(CornerRadius::same(10))
+        .inner_margin(Margin::same(18));
+    let modal = egui::Modal::new(egui::Id::new("terrain editor")).frame(frame).backdrop_color(Color32::from_black_alpha(160)).show(ctx, |ui| {
+        ui.label(RichText::new("TERRAIN EDITOR").size(15.0).family(bold()).color(TEXT));
+        ui.add_space(8.0);
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = 18.0;
+            ui.vertical(|ui| {
+                ui.set_width(270.0);
+                let st = ui.style_mut();
+                st.override_font_id = Some(FontId::proportional(12.5));
+                st.spacing.item_spacing.y = 6.0;
+                let t = &mut game.terrain;
+                let max = crate::sim::MAX_ARENA;
+                slider_row(ui, "Size", egui::Slider::new(&mut t.size, 64.0..=max).logarithmic(true).suffix(" m").step_by(2.0));
+                slider_row(
+                    ui,
+                    "Forests",
+                    egui::Slider::new(&mut t.trees, 0.0..=1.0)
+                        .custom_formatter(|v, _| format!("{:.0}%", v * 100.0))
+                        .custom_parser(|s| s.trim().trim_end_matches('%').trim().parse::<f64>().ok().map(|v| v / 100.0)),
+                );
+                slider_row(ui, "Rivers", egui::Slider::new(&mut t.rivers, 0..=6));
+                slider_row(ui, "Bridges", egui::Slider::new(&mut t.bridges, 0..=6)).on_hover_text("On each river");
+                slider_row(ui, "Fords", egui::Slider::new(&mut t.fords, 0..=6)).on_hover_text("On each river");
+                slider_row(ui, "Lakes", egui::Slider::new(&mut t.lakes, 0..=10));
+                t.size = t.size.max(0.0);
+                t.trees = t.trees.max(0.0);
+                ui.add_space(2.0);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    let seed = t.seed.to_string();
+                    if let Some(v) = text_box_row(ui, "Seed", &seed, "").and_then(|s| s.trim().parse::<u64>().ok()) {
+                        t.seed = v;
+                    }
+                    if ui.add(egui::Button::new(RichText::new("Random").size(12.5)).fill(CARD_BG)).clicked() {
+                        t.seed = fastrand::u64(..) % 1_000_000;
+                    }
+                });
+            });
+            match terrain_preview(ui.ctx(), &game.terrain) {
+                Some(tex) => ui.add(egui::Image::new(&tex).fit_to_exact_size(Vec2::splat(256.0)).corner_radius(4)),
+                None => ui.allocate_exact_size(Vec2::splat(256.0), egui::Sense::hover()).1,
+            };
+        });
+        ui.add_space(12.0);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            let make = egui::Button::new(RichText::new("Generate").size(14.0).family(semi()).color(Color32::WHITE)).fill(ACCENT.linear_multiply(0.55));
+            if ui.add_sized([110.0, 30.0], make).clicked() {
+                then = Then::Make;
+            }
+            if ui.add_sized([90.0, 30.0], egui::Button::new(RichText::new("Blank").size(14.0)).fill(CARD_BG)).on_hover_text("Open ground, the whole map").clicked() {
+                then = Then::Blank;
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.add_sized([90.0, 30.0], egui::Button::new(RichText::new("Cancel").size(14.0)).fill(CARD_BG)).clicked() {
+                    then = Then::Close;
+                }
+            });
+        });
+        if ui.input(|i| i.key_pressed(egui::Key::Enter)) && !ui.ctx().wants_keyboard_input() {
+            then = Then::Make;
+        }
+    });
+    if modal.should_close() && matches!(then, Then::Stay) {
+        then = Then::Close;
+    }
+    match then {
+        Then::Stay => {}
+        Then::Make => game.make_terrain(false),
+        Then::Blank => game.make_terrain(true),
+        Then::Close => game.terrain_open = false,
+    }
 }
 
 fn presets_section(ui: &mut egui::Ui, game: &mut Game) {
@@ -1209,7 +1470,7 @@ fn overlays(ctx: &egui::Context, game: &mut Game) {
             // Placed on the press: nothing to preview until it's released.
             Tool::Fort if game.drag.is_some() => {}
             Tool::Fort => {
-                for (a, b, t) in game.fort.outline(mw, game.fort_gate) {
+                for (a, b, t) in game.fort.outline(mw, game.fort_gate, game.world.walls.w) {
                     let r = Rect::from_min_max(to_pt(game.cam.world_to_screen(a)), to_pt(game.cam.world_to_screen(b)));
                     let col = match t {
                         Tile::Wall => Color32::from_rgba_unmultiplied(225, 225, 230, 130),
@@ -1233,6 +1494,17 @@ fn overlays(ctx: &egui::Context, game: &mut Game) {
                     painter.line_segment([mp - Vec2::new(0.0, k), mp + Vec2::new(0.0, k)], Stroke::new(1.5_f32, red));
                 }
             }
+            Tool::Mine => {
+                let from = game.drag.map_or(mw, |d| d.start);
+                let row = crate::game::mine_row(from, mw);
+                let r = (0.45 * zoom_pt).max(3.0);
+                for q in &row {
+                    painter.circle_stroke(to_pt(game.cam.world_to_screen(*q)), r, Stroke::new(1.5_f32, team_c));
+                }
+                if row.len() > 1 {
+                    painter.text(mp + Vec2::new(12.0, -12.0), Align2::LEFT_BOTTOM, format!("{} mines", row.len()), FontId::new(15.0, semi()), Color32::WHITE);
+                }
+            }
             Tool::None => {}
         }
     }
@@ -1241,13 +1513,16 @@ fn overlays(ctx: &egui::Context, game: &mut Game) {
     let map_painter = painter.with_clip_rect(ctx.available_rect());
     // Barracks: what each one trains, once zoomed in enough to read it.
     if zoom_pt > 2.5 {
-        for &b in game.world.barracks_indices() {
-            let Some(u) = game.world.units.get(b as usize) else { continue };
-            if u.kind != Kind::Barracks {
+        let w = &game.world;
+        let labelled = w.barracks_indices().iter().chain(w.carrier_indices()).filter_map(|&b| w.units.get(b as usize));
+        for u in labelled {
+            let carrier = u.kind == Kind::Carrier;
+            if !matches!(u.kind, Kind::Barracks | Kind::Carrier) || carrier && game.phase != Phase::Setup {
                 continue;
             }
             let top = to_pt(game.cam.world_to_screen(u.pos - glam::Vec2::new(0.0, u.kind.stats().radius * 1.15)));
             let (text, col) = match Kind::from_u8(u.garrison) {
+                Some(k) if carrier => (format!("{} {}", fmt_num(u.cap as usize), k.name()), team_color32(u.team as usize)),
                 Some(k) => (k.name().to_string(), team_color32(u.team as usize)),
                 None => ("Empty".to_string(), TEXT_DIM),
             };

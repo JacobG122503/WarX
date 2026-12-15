@@ -3,20 +3,25 @@
 //! Format (little endian):
 //!   b"WARX", version u32, nav_w u32, unit_count u32,
 //!   unit_count × { pos f32×2, dir f32×2, team u8, kind u8, garrison u8,
-//!                  orders u8 (bit 0 intel, bit 1 defend), squad u32, slot f32×2 },
+//!                  orders u8 (bit 0 intel, bit 1 defend, bit 2 last seen),
+//!                  squad u32, slot f32×2 },
 //!   nav_w² tile bytes,
 //!   squad_count u32,
 //!   squad_count × { group u32, pos f32×2, facing f32×2, station f32×2,
 //!                   half f32×2, spacing f32, kind u8, team u8 },
-//!   barracks_count u32,
-//!   barracks_count × { unit u32, rate f32, limit u32 (u32::MAX: none) }
+//!   barracks_count u32 (barracks and troop carriers),
+//!   barracks_count × { unit u32, rate f32, limit u32 (u32::MAX: none) },
+//!   land u8 (1: made by the terrain editor, from) { size f32, seed u64, trees f32,
+//!   rivers u32, bridges u32, fords u32, lakes u32 },
+//!   mine_count u32, mine_count × { pos f32×2, team u8 }
 //! Older files still load: version 1 units end after `kind`, version 2 units
 //! after `garrison`, neither has squads, and version 3 ends after those.
 //! Version 5 has a list of forts at the end, which no longer means anything.
+//! Before version 7 the battlefield is the whole map and there are no mines.
 
 use crate::sim::world::{Unit, EMPTY_GARRISON};
 use crate::sim::squads::Squad;
-use crate::sim::{Kind, Tile, World, MAX_TEAMS, NAV_W, NONE};
+use crate::sim::{Kind, World, MAX_TEAMS, NAV_W, NONE};
 use glam::Vec2;
 use std::collections::HashMap;
 use std::fs;
@@ -24,9 +29,9 @@ use std::io;
 use std::path::PathBuf;
 
 const MAGIC: &[u8; 4] = b"WARX";
-const VERSION: u32 = 6;
+const VERSION: u32 = 7;
 /// Bytes per unit, by version.
-const UNIT_SIZE: [usize; 6] = [18, 19, 32, 32, 32, 32];
+const UNIT_SIZE: [usize; 7] = [18, 19, 32, 32, 32, 32, 32];
 const SQUAD_SIZE: usize = 42;
 const EXT: &str = "warx";
 
@@ -82,10 +87,10 @@ pub fn exists(name: &str) -> bool {
 }
 
 pub fn save(name: &str, world: &World) -> io::Result<()> {
-    let mut buf = Vec::with_capacity(16 + world.units.len() * UNIT_SIZE[3] + NAV_W * NAV_W);
+    let mut buf = Vec::with_capacity(16 + world.units.len() * UNIT_SIZE[3] + world.walls.tile.len());
     buf.extend_from_slice(MAGIC);
     buf.extend_from_slice(&VERSION.to_le_bytes());
-    buf.extend_from_slice(&(NAV_W as u32).to_le_bytes());
+    buf.extend_from_slice(&(world.walls.w as u32).to_le_bytes());
     buf.extend_from_slice(&(world.units.len() as u32).to_le_bytes());
     for u in &world.units {
         for v in [u.pos.x, u.pos.y, u.dir.x, u.dir.y] {
@@ -94,7 +99,7 @@ pub fn save(name: &str, world: &World) -> io::Result<()> {
         buf.push(u.team);
         buf.push(u.kind as u8);
         buf.push(u.garrison);
-        buf.push(u.omni as u8 | (u.defend as u8) << 1);
+        buf.push(u.omni as u8 | (u.defend as u8) << 1 | (u.last_seen as u8) << 2);
         buf.extend_from_slice(&u.squad.to_le_bytes());
         buf.extend_from_slice(&u.slot.x.to_le_bytes());
         buf.extend_from_slice(&u.slot.y.to_le_bytes());
@@ -111,12 +116,28 @@ pub fn save(name: &str, world: &World) -> io::Result<()> {
         buf.push(q.kind as u8);
         buf.push(q.team);
     }
-    let barracks: Vec<(usize, &Unit)> = world.units.iter().enumerate().filter(|(_, u)| u.kind == Kind::Barracks).collect();
+    let barracks: Vec<(usize, &Unit)> =
+        world.units.iter().enumerate().filter(|(_, u)| matches!(u.kind, Kind::Barracks | Kind::Carrier)).collect();
     buf.extend_from_slice(&(barracks.len() as u32).to_le_bytes());
     for (i, u) in barracks {
         buf.extend_from_slice(&(i as u32).to_le_bytes());
         buf.extend_from_slice(&u.rate.to_le_bytes());
         buf.extend_from_slice(&u.cap.to_le_bytes());
+    }
+    buf.push(world.land.is_some() as u8);
+    if let Some(s) = world.land {
+        buf.extend_from_slice(&s.size.to_le_bytes());
+        buf.extend_from_slice(&s.seed.to_le_bytes());
+        buf.extend_from_slice(&s.trees.to_le_bytes());
+        for v in [s.rivers, s.bridges, s.fords, s.lakes] {
+            buf.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+    buf.extend_from_slice(&(world.mines.len() as u32).to_le_bytes());
+    for m in &world.mines {
+        buf.extend_from_slice(&m.pos.x.to_le_bytes());
+        buf.extend_from_slice(&m.pos.y.to_le_bytes());
+        buf.push(m.team);
     }
     fs::create_dir_all(dir())?;
     // Write to a temp file then rename, so a crash never leaves half a preset.
@@ -151,7 +172,9 @@ pub fn load(name: &str, world: &mut World) -> io::Result<usize> {
     }
     let rec = UNIT_SIZE[version as usize - 1];
     let vec_of = |b: &[u8]| Vec2::new(f32_of(&b[0..4]), f32_of(&b[4..8]));
-    if u32_of(take(4)?) as usize != NAV_W {
+    // Cells along a side of the map. Maps were all the least size once.
+    let w = u32_of(take(4)?) as usize;
+    if w < 8 || w > crate::sim::map_cells(crate::sim::MAX_ARENA) || version < 7 && w != NAV_W {
         return Err(bad("preset was saved for a different map size"));
     }
     let n = u32_of(take(4)?) as usize;
@@ -166,7 +189,7 @@ pub fn load(name: &str, world: &mut World) -> io::Result<usize> {
         let kind = Kind::from_u8(b[17]).ok_or_else(|| bad("unknown troop type"))?;
         units.push((pos, dir, b[16], kind, garrison, orders, squad, slot));
     }
-    let tiles = take(NAV_W * NAV_W)?.to_vec();
+    let tiles = take(w * w)?.to_vec();
     let mut squads = Vec::new();
     if version >= 3 {
         for _ in 0..u32_of(take(4)?) {
@@ -195,12 +218,34 @@ pub fn load(name: &str, world: &mut World) -> io::Result<usize> {
             barracks.insert(u32_of(&b[0..4]) as usize, (if rate >= 0.0 { rate } else { 1.0 }, u32_of(&b[8..12])));
         }
     }
+    let mut land = None;
+    let mut mines = Vec::new();
+    if version >= 7 {
+        if take(1)?[0] == 1 {
+            let b = take(32)?;
+            let seed = u64::from_le_bytes(b[4..12].try_into().unwrap());
+            land = Some(crate::sim::terrain::Settings {
+                size: f32_of(&b[0..4]),
+                seed,
+                trees: f32_of(&b[12..16]),
+                rivers: u32_of(&b[16..20]),
+                bridges: u32_of(&b[20..24]),
+                fords: u32_of(&b[24..28]),
+                lakes: u32_of(&b[28..32]),
+            });
+        }
+        for _ in 0..u32_of(take(4)?) {
+            let b = take(9)?;
+            mines.push((vec_of(&b[0..8]), b[8]));
+        }
+    }
 
     world.clear_all();
-    for (i, t) in tiles.iter().enumerate() {
-        if *t != 0 {
-            world.walls.set_cell((i % NAV_W) as i32, (i / NAV_W) as i32, Tile::from_u8(*t));
-        }
+    world.set_land(&tiles);
+    world.arena = land.map_or(crate::sim::MAP_SIZE, |s| s.size);
+    world.land = land;
+    for (pos, team) in mines {
+        world.place_mine(pos, team);
     }
     let mut placed = 0;
     world.squads = squads;
@@ -209,6 +254,7 @@ pub fn load(name: &str, world: &mut World) -> io::Result<usize> {
             let u = world.units.last_mut().unwrap();
             u.omni = orders & 1 != 0 && kind != Kind::Scout;
             u.defend = orders & 2 != 0;
+            u.last_seen = orders & 4 != 0;
             if let Some(&(rate, cap)) = barracks.get(&i) {
                 (u.rate, u.cap) = (rate, cap);
             }
@@ -217,7 +263,9 @@ pub fn load(name: &str, world: &mut World) -> io::Result<usize> {
                 u.slot = slot;
                 q.full += 1;
             }
-            if kind == Kind::Barracks && Kind::from_u8(garrison).is_some_and(|k| k.can_garrison()) {
+            if kind == Kind::Barracks && Kind::from_u8(garrison).is_some_and(|k| k.can_garrison())
+                || kind == Kind::Carrier && Kind::from_u8(garrison).is_some_and(|k| k.can_ride())
+            {
                 world.units.last_mut().unwrap().garrison = garrison;
             }
             placed += 1;
@@ -234,6 +282,7 @@ pub fn delete(name: &str) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sim::Tile;
 
     #[test]
     fn round_trip() {
@@ -253,6 +302,10 @@ mod tests {
         (b.rate, b.cap) = (2.5, 40);
         w.units[2].omni = false;
         w.units[3].defend = true;
+        let c = w.units.iter_mut().find(|u| u.kind == Kind::Carrier).unwrap();
+        (c.garrison, c.cap, c.last_seen) = (Kind::Scout as u8, 7, true);
+        w.place_mine(Vec2::new(150.0, 260.0), 2);
+        w.place_mine(Vec2::new(160.0, 260.0), 5);
         let pv = crate::scenarios::FormationPreview {
             kind: Kind::Heavy,
             team: 3,
@@ -274,9 +327,27 @@ mod tests {
             assert_eq!((a.pos, a.team, a.kind as u8, a.garrison), (b.pos, b.team, b.kind as u8, b.garrison));
         }
         for (a, b) in w.units.iter().zip(&w2.units) {
-            assert_eq!((a.omni, a.defend, a.squad, a.slot), (b.omni, b.defend, b.squad, b.slot));
+            assert_eq!((a.omni, a.defend, a.last_seen, a.squad, a.slot), (b.omni, b.defend, b.last_seen, b.squad, b.slot));
             assert_eq!((a.rate, a.cap), (b.rate, b.cap));
         }
+        assert_eq!(w2.mines.iter().map(|m| (m.pos, m.team)).collect::<Vec<_>>(), [(Vec2::new(150.0, 260.0), 2), (Vec2::new(160.0, 260.0), 5)]);
+
+        // A battlefield with terrain, smaller than the map, comes back the same.
+        let mut t = World::new();
+        let s = crate::sim::terrain::Settings { size: 600.0, seed: 4, ..Default::default() };
+        t.apply_terrain(Some(s));
+        save("Test Layout", &t).unwrap();
+        let mut t2 = World::new();
+        load("Test Layout", &mut t2).unwrap();
+        assert_eq!((t.arena, &t.walls.tile, t.land), (t2.arena, &t2.walls.tile, t2.land));
+        // So does one bigger than the least map, with troops out past where it ends.
+        let s = crate::sim::terrain::Settings { size: 2400.0, seed: 9, ..Default::default() };
+        t.apply_terrain(Some(s));
+        assert!(t.spawn(Kind::Tank, 1, Vec2::splat(2000.0), Vec2::X));
+        save("Test Layout", &t).unwrap();
+        load("Test Layout", &mut t2).unwrap();
+        assert_eq!((t.arena, t.walls.w, &t.walls.tile, t.land), (t2.arena, t2.walls.w, &t2.walls.tile, t2.land));
+        assert_eq!(t2.units.iter().map(|u| u.pos).collect::<Vec<_>>(), [Vec2::splat(2000.0)]);
         assert!(!w.squads.is_empty());
         assert_eq!(format!("{:?}", w.squads), format!("{:?}", w2.squads));
         assert_eq!(w.walls.tile, w2.walls.tile);

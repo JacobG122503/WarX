@@ -73,7 +73,7 @@ pub(super) fn landing(i: usize, c: &Ctx, p: Vec2, radius: f32) -> Option<Vec2> {
     let open = |q: &Vec2| {
         let room = Vec2::splat(radius + 0.5);
         q.cmpge(room).all()
-            && q.cmple(Vec2::splat(super::super::MAP_SIZE) - room).all()
+            && q.cmple(Vec2::splat(c.walls.size()) - room).all()
             && c.walls.collide(*q, *q, radius + 0.2).1.is_none()
             && outside_buildings(i, c, *q, radius) == *q
     };
@@ -137,7 +137,7 @@ pub(super) fn think(i: usize, c: &Ctx, ev: &mut Vec<Ev>) -> Unit {
     }
     n.target = tgt;
 
-    let edge = |p: Vec2| p.clamp(Vec2::splat(s.radius), Vec2::splat(super::super::MAP_SIZE - s.radius));
+    let edge = |p: Vec2| p.clamp(Vec2::splat(s.radius), Vec2::splat(c.walls.size() - s.radius));
     let known = n.known() & c.foes[u.team as usize];
     let way = match post {
         Some(_) => Some(TO_FLAG + u.team as usize).filter(|w| c.flow.ready & (1 << w) != 0),
@@ -210,9 +210,9 @@ pub(super) fn think(i: usize, c: &Ctx, ev: &mut Vec<Ev>) -> Unit {
         let mut close = 0;
         let (cx, cy) = Walls::cell_of(u.pos);
         let r = (CLAP_NEAR / CELL) as i32 + 1;
-        for y in (cy - r).max(0)..=(cy + r).min(NAV_W as i32 - 1) {
-            for x in (cx - r).max(0)..=(cx + r).min(NAV_W as i32 - 1) {
-                for &j in c.cgrid.cell(y as usize * NAV_W + x as usize) {
+        for y in (cy - r).max(0)..=(cy + r).min(c.walls.w as i32 - 1) {
+            for x in (cx - r).max(0)..=(cx + r).min(c.walls.w as i32 - 1) {
+                for &j in c.cgrid.cell(y as usize * c.walls.w + x as usize) {
                     let o = &c.units[j as usize];
                     close += (o.team != u.team && !o.kind.is_static() && o.pos.distance_squared(u.pos) < CLAP_NEAR * CLAP_NEAR) as usize;
                 }
@@ -367,9 +367,9 @@ impl World {
         let (cx, cy) = Walls::cell_of(su.pos);
         let r = (CLAP_RADIUS / CELL) as i32 + 1;
         let mut hits = Vec::new();
-        for y in (cy - r).max(0)..=(cy + r).min(NAV_W as i32 - 1) {
-            for x in (cx - r).max(0)..=(cx + r).min(NAV_W as i32 - 1) {
-                for &j in self.cgrid.cell(y as usize * NAV_W + x as usize) {
+        for y in (cy - r).max(0)..=(cy + r).min(self.walls.w as i32 - 1) {
+            for x in (cx - r).max(0)..=(cx + r).min(self.walls.w as i32 - 1) {
+                for &j in self.cgrid.cell(y as usize * self.walls.w + x as usize) {
                     let o = &self.units[j as usize];
                     let d = o.pos.distance(su.pos);
                     if o.team != su.team && o.hp > 0.0 && d < CLAP_RADIUS {

@@ -30,9 +30,12 @@ const DOT_EXT: f32 = 1.65;
 const MARK: u32 = 200u;
 // Flags stay big enough to spot from any distance.
 const FLAG: u32 = 16u;
+// A land mine on the ground.
+const MINE: u32 = 201u;
+const CARRIER: u32 = 22u;
 
 fn is_truck(kind: u32) -> bool {
-    return kind == 19u || kind == 20u;
+    return kind == 19u || kind == 20u || kind == CARRIER;
 }
 
 // Which way a truck or tank itself points; `dir` is its gun.
@@ -59,7 +62,7 @@ fn vs_shadow(@builtin(vertex_index) vi: u32, inst: UIn) -> UOut {
     let kind = inst.kind_flags & 255u;
     let ghost = ((inst.kind_flags >> 8u) & 128u) != 0u;
     // Nothing to see: shadows fade out on small troops (barracks keep theirs).
-    if (ghost || kind == MARK || (o.misc.w <= 2.5 && kind != 13u)) {
+    if (ghost || kind == MARK || kind == MINE || (o.misc.w <= 2.5 && kind != 13u)) {
         o.clip = vec4<f32>(2.0, 2.0, 0.0, 1.0);
     }
     return o;
@@ -87,7 +90,7 @@ fn unit_quad(vi: u32, inst: UIn) -> UOut {
 
 @fragment
 fn fs_shadow(in: UOut) -> @location(0) vec4<f32> {
-    if (((in.kind_flags >> 8u) & 128u) != 0u || (in.kind_flags & 255u) == MARK) {
+    if (((in.kind_flags >> 8u) & 128u) != 0u || (in.kind_flags & 255u) == MARK || (in.kind_flags & 255u) == MINE) {
         return vec4<f32>(0.0);
     }
     let rpx = in.misc.w;
@@ -104,7 +107,8 @@ fn fs_shadow(in: UOut) -> @location(0) vec4<f32> {
         let fwd = hull_dir(in.kind_flags);
         let sq = in.q - vec2<f32>(0.2, 0.28);
         let f = vec2<f32>(dot(sq, fwd), dot(sq, vec2<f32>(-fwd.y, fwd.x)));
-        let d = sd_box(f, vec2<f32>(1.42, 0.62));
+        let half = select(vec2<f32>(1.42, 0.62), vec2<f32>(1.66, 0.72), (in.kind_flags & 255u) == CARRIER);
+        let d = sd_box(f, half);
         return vec4<f32>(0.0, 0.0, 0.0, (1.0 - smoothstep(-0.1, 0.25, d)) * 0.42 * smoothstep(2.5, 5.0, rpx));
     }
     // Airborne units cast a smaller, fainter shadow further away.
@@ -159,6 +163,24 @@ fn fs_unit(in: UOut) -> @location(0) vec4<f32> {
         return m * fade;
     }
 
+    if (kind == MINE) {
+        // Squat disc with a pressure plate in its team's color, studs around it.
+        let d = length(q) - 1.0;
+        var m = vec4<f32>(0.0);
+        m = over(m, vec3<f32>(0.0), cov(length(q - vec2<f32>(0.18, 0.24)) - 1.0, aa) * 0.4);
+        let lit = 0.85 + 0.3 * clamp(dot(q, normalize(vec2<f32>(-0.6, -0.8))), -1.0, 1.0);
+        m = over(m, vec3<f32>(0.075, 0.08, 0.065) * lit, cov(d, aa));
+        m = over(m, vec3<f32>(0.03, 0.032, 0.028), cov(abs(d + 0.08) - 0.05, aa));
+        if (rpx > 4.0) {
+            for (var k = 0; k < 6; k = k + 1) {
+                let a = f32(k) * 1.0471976;
+                m = over(m, vec3<f32>(0.16, 0.165, 0.15), cov(length(q - vec2<f32>(cos(a), sin(a)) * 0.68) - 0.1, aa));
+            }
+        }
+        m = over(m, team * 0.8 * lit, cov(length(q) - 0.4, aa));
+        return m;
+    }
+
     if (kind == FLAG) {
         // The bar sits under the base, clear of the cloth.
         return health_bar(draw_flag(in.q, team, flash, hit, aa), in.q - vec2<f32>(0.0, 3.5), rpx, hp, aa);
@@ -176,6 +198,10 @@ fn fs_unit(in: UOut) -> @location(0) vec4<f32> {
 
     if (kind == 5u) {
         return health_bar(draw_tank(hull_dir(in.kind_flags), in.dir, q, team, flash, hit, aa), q, rpx, hp, aa);
+    }
+    if (kind == CARRIER) {
+        let open = (flags & 4u) != 0u;
+        return health_bar(draw_carrier(hull_dir(in.kind_flags), q, team, hit, aa, open), q, rpx, hp, aa);
     }
     if (is_truck(kind)) {
         return health_bar(draw_truck(hull_dir(in.kind_flags), in.dir, q, team, flash, hit, aa, kind), q, rpx, hp, aa);
@@ -228,6 +254,17 @@ fn fs_unit(in: UOut) -> @location(0) vec4<f32> {
         let vein = abs(vnoise(q * 2.6 + vec2<f32>(floor(g.time * 9.0) * 3.7, 1.0)) - 0.5);
         let lit = spark * smoothstep(0.05, 0.0, vein) * 0.8;
         col = over(col, vec3<f32>(0.15, 0.16, 0.21) * (0.7 + 0.7 * n) + (team * 0.8 + vec3<f32>(0.6)) * lit, clamp(cloud, 0.0, 0.9));
+    } else if (kind == 21u) {
+        // Flamethrower: two fuel tanks on the back with a hose between.
+        for (var k = -1.0; k <= 1.0; k += 2.0) {
+            let tp = f - vec2<f32>(-0.78, 0.27 * k);
+            let tank = length(tp) - 0.27;
+            let tl = 0.8 + 0.5 * clamp(dot(tp / 0.27, L), -1.0, 1.0);
+            col = over(col, vec3<f32>(0.26, 0.24, 0.12) * tl, cov(tank, aa));
+            col = over(col, vec3<f32>(0.05, 0.05, 0.04), cov(length(tp) - 0.08, aa));
+        }
+        let hose = abs(length(f - vec2<f32>(-0.2, 0.62)) - 0.5) - 0.045;
+        col = over(col, vec3<f32>(0.03, 0.03, 0.03), cov(max(hose, f.y - 0.62), aa));
     } else if (kind == 9u) {
         // Engineer's toolbox backpack.
         let pack = sd_box(f - vec2<f32>(-0.75, 0.0), vec2<f32>(0.26, 0.5)) - 0.06;
@@ -496,6 +533,23 @@ fn fs_unit(in: UOut) -> @location(0) vec4<f32> {
         let laurel = max(abs(length(hp_) - 0.4) - 0.06, hp_.x - 0.3);
         let leaf = 0.75 + 0.35 * sin(atan2(hp_.y, hp_.x) * 18.0);
         col = over(col, vec3<f32>(0.95, 0.66, 0.16) * leaf, cov(laurel, aa));
+    } else if (kind == 21u) {
+        // Flamethrower: a stubby wand with a pilot light, under a gas mask and helmet.
+        let wand = sd_box(f - vec2<f32>(0.85, 0.3), vec2<f32>(0.6, 0.085)) - 0.02;
+        col = over(col, gunmetal, cov(wand, aa));
+        let grip = sd_box(f - vec2<f32>(0.55, 0.3), vec2<f32>(0.1, 0.13)) - 0.02;
+        col = over(col, vec3<f32>(0.2, 0.17, 0.1), cov(grip, aa));
+        let tip = f - vec2<f32>(1.5, 0.3);
+        let flicker = 0.75 + 0.25 * sin(g.time * 23.0 + f32(in.team) * 3.0);
+        let pilot = exp(-dot(tip * vec2<f32>(0.8, 1.5), tip * vec2<f32>(0.8, 1.5)) * 60.0) * flicker;
+        col = vec4<f32>(col.rgb + vec3<f32>(1.6, 0.9, 0.25) * pilot * 0.6, max(col.a, min(pilot * 0.6, 1.0)));
+        col = muzzle_glow(col, f, vec2<f32>(1.75, 0.3), flash, 1.3);
+        let hp_ = f - vec2<f32>(-0.05, 0.0);
+        let hl = clamp(dot(hp_ / 0.5, L), -1.0, 1.0);
+        col = over(col, vec3<f32>(0.08, 0.085, 0.07) * (0.8 + 0.5 * hl), cov(length(hp_) - 0.5, aa));
+        col = over(col, team * 0.85, cov(abs(length(hp_) - 0.36) - 0.045, aa));
+        // Mask filter, out front.
+        col = over(col, vec3<f32>(0.14, 0.14, 0.12) * (0.8 + 0.5 * hl), cov(length(f - vec2<f32>(0.42, 0.0)) - 0.15, aa));
     } else if (kind == 15u) {
         // Scout: wide-brimmed hat, both hands holding binoculars up.
         for (var k = -1.0; k <= 1.0; k += 2.0) {
@@ -699,6 +753,53 @@ fn draw_truck(hull: vec2<f32>, aim: vec2<f32>, q: vec2<f32>, team: vec3<f32>, fl
             col = over(col, vec3<f32>(0.42, 0.32, 0.10) * lit, cov(sd_box(sp, vec2<f32>(0.09, 0.04)) - 0.02, aa));
         }
         col = muzzle_glow(col, f, vec2<f32>(0.5, 0.0), flash, 0.4);
+    }
+    return col;
+}
+
+// Troop carrier: a cab up front and a long canvas-covered bed on six wheels.
+// `open`: the ramp is down at the back and troops are getting out.
+fn draw_carrier(hull: vec2<f32>, q: vec2<f32>, team: vec3<f32>, hit: f32, aa: f32, open: bool) -> vec4<f32> {
+    let h = vec2<f32>(dot(q, hull), dot(q, vec2<f32>(-hull.y, hull.x)));
+    let L = normalize(vec2<f32>(-0.6, -0.8));
+    let lit = 0.88 + 0.25 * clamp(dot(q, L) * 0.6, -1.0, 1.0);
+    var col = vec4<f32>(0.0);
+
+    for (var k = 0; k < 3; k = k + 1) {
+        let x = select(select(-1.12, -0.55, k == 1), 1.12, k == 0);
+        let wheel = sd_box(vec2<f32>(h.x - x, abs(h.y) - 0.72), vec2<f32>(0.24, 0.11)) - 0.03;
+        col = over(col, vec3<f32>(0.03, 0.03, 0.033), cov(wheel, aa));
+    }
+    if (open) {
+        // Ramp down behind it.
+        let ramp = sd_box(h - vec2<f32>(-1.88, 0.0), vec2<f32>(0.28, 0.44)) - 0.02;
+        let slats = 0.75 + 0.25 * smoothstep(0.05, 0.12, abs(fract(h.x * 6.0) - 0.5));
+        col = over(col, vec3<f32>(0.10, 0.085, 0.06) * slats * lit, cov(ramp, aa));
+    }
+    // Chassis and cab in the team's color.
+    var bc = mix(team, vec3<f32>(0.20, 0.18, 0.14), 0.2) * 0.9 * lit * (0.92 + 0.08 * vnoise(h * 5.0));
+    bc = mix(bc, vec3<f32>(1.0, 0.95, 0.9), hit * 0.22);
+    let chassis = sd_box(h - vec2<f32>(-0.05, 0.0), vec2<f32>(1.62, 0.6)) - 0.08;
+    col = over(col, bc * 0.8, cov(chassis, aa));
+    let cab = sd_box(h - vec2<f32>(1.18, 0.0), vec2<f32>(0.42, 0.58)) - 0.1;
+    col = over(col, bc, cov(cab, aa));
+    col = over(col, team * 0.25, cov(abs(cab + 0.03) - 0.03, aa) * 0.8);
+    let glass = sd_box(h - vec2<f32>(1.04, 0.0), vec2<f32>(0.12, 0.48)) - 0.04;
+    col = over(col, vec3<f32>(0.05, 0.075, 0.09) * (0.8 + 0.6 * lit), cov(glass, aa));
+    let lamp = sd_box(vec2<f32>(h.x - 1.62, abs(h.y) - 0.46), vec2<f32>(0.03, 0.09)) - 0.02;
+    col = over(col, vec3<f32>(1.0, 0.92, 0.65), cov(lamp, aa));
+    // Canvas over the bed: hoops under it, a ridge down the middle.
+    let canvas = sd_box(h - vec2<f32>(-0.48, 0.0), vec2<f32>(1.14, 0.64)) - 0.04;
+    let arch = 1.0 - 0.28 * abs(h.y) / 0.64;
+    let hoop = 0.82 + 0.18 * smoothstep(0.06, 0.16, abs(fract((h.x + 0.48) * 1.4) - 0.5));
+    var cc = mix(vec3<f32>(0.20, 0.19, 0.12), team * 0.6, 0.25) * arch * hoop * lit * (0.94 + 0.12 * vnoise(h * 7.0));
+    cc = mix(cc, vec3<f32>(1.0, 0.95, 0.9), hit * 0.22);
+    col = over(col, cc, cov(canvas, aa));
+    col = over(col, cc * 1.12, cov(max(abs(h.y) - 0.04, abs(h.x + 0.48) - 1.1), aa) * 0.7);
+    if (open) {
+        // The flap rolled up: dark inside.
+        let door = sd_box(h - vec2<f32>(-1.56, 0.0), vec2<f32>(0.08, 0.4));
+        col = over(col, vec3<f32>(0.015, 0.015, 0.015), cov(door, aa));
     }
     return col;
 }

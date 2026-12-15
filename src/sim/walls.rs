@@ -1,6 +1,7 @@
-//! Static defenses on a coarse cell grid: walls, sandbags and barbed wire.
+//! What stands on the ground, on a coarse cell grid: defenses (walls, sandbags
+//! and barbed wire) and terrain (water, trees, bridges).
 
-use super::{CELL, MAP_SIZE, NAV_W};
+use super::{CELL, NAV_W};
 use glam::Vec2;
 
 #[repr(u8)]
@@ -16,6 +17,17 @@ pub enum Tile {
     /// Chest-high concrete: like sandbags (blocks movement, can be shot over,
     /// gives cover) but nearly as tough as a full wall.
     HalfWall = 4,
+    /// Deep water: nobody gets across, but it can be seen and shot over.
+    Water = 5,
+    /// Blocks movement and sight like a wall, and falls to shells and tanks.
+    Tree = 6,
+    /// Over water. Bridges run east-west (H) or north-south (V).
+    BridgeH = 7,
+    BridgeV = 8,
+    /// Shallow water: troops and vehicles wade across, slowly.
+    Ford = 9,
+    /// Outside the battlefield.
+    Edge = 10,
 }
 
 impl Tile {
@@ -25,6 +37,12 @@ impl Tile {
             2 => Tile::Sandbag,
             3 => Tile::Wire,
             4 => Tile::HalfWall,
+            5 => Tile::Water,
+            6 => Tile::Tree,
+            7 => Tile::BridgeH,
+            8 => Tile::BridgeV,
+            9 => Tile::Ford,
+            10 => Tile::Edge,
             _ => Tile::Empty,
         }
     }
@@ -35,6 +53,9 @@ impl Tile {
             Tile::Sandbag => 380.0,
             Tile::Wire => 140.0,
             Tile::HalfWall => 3000.0,
+            Tile::Tree => 700.0,
+            // Nothing can damage them; full health for anything that asks.
+            Tile::Water | Tile::BridgeH | Tile::BridgeV | Tile::Ford | Tile::Edge => 1.0,
         }
     }
     /// Share of a stray bullet's damage a tile takes. Masonry shrugs off
@@ -42,6 +63,7 @@ impl Tile {
     pub fn bullet_mult(self) -> f32 {
         match self {
             Tile::Wall | Tile::HalfWall => 0.08,
+            Tile::Tree => 0.15,
             _ => 1.0,
         }
     }
@@ -52,13 +74,47 @@ impl Tile {
             Tile::Sandbag => "Sandbags",
             Tile::Wire => "Barbed Wire",
             Tile::HalfWall => "Half Wall",
+            Tile::Water => "Water",
+            Tile::Tree => "Trees",
+            Tile::BridgeH | Tile::BridgeV => "Bridge",
+            Tile::Ford => "Ford",
+            Tile::Edge => "Off limits",
         }
     }
 }
 
 #[inline]
 pub fn blocks_move(t: u8) -> bool {
-    t == 1 || t == 2 || t == 4
+    matches!(t, 1 | 2 | 4 | 5 | 6 | 10)
+}
+/// Stops bullets and gives cover: defenses that block the way, and trees.
+#[inline]
+pub fn is_solid(t: u8) -> bool {
+    matches!(t, 1 | 2 | 4 | 6)
+}
+/// What players build and engineers keep up: walls, sandbags, wire.
+#[inline]
+pub fn is_defense(t: u8) -> bool {
+    matches!(t, 1..=4)
+}
+/// Part of the lay of the land, which the terrain editor makes.
+#[inline]
+pub fn is_terrain(t: u8) -> bool {
+    t >= 5
+}
+/// Can be shot, blown up or driven down.
+#[inline]
+pub fn destructible(t: u8) -> bool {
+    matches!(t, 1..=4 | 6)
+}
+/// How fast troops go through it, compared with open ground.
+#[inline]
+pub fn pace(t: u8) -> f32 {
+    match t {
+        3 => 0.35,
+        9 => 0.5,
+        _ => 1.0,
+    }
 }
 /// Low cover that can be fired over: sandbags and half walls.
 #[inline]
@@ -67,11 +123,13 @@ pub fn is_low_cover(t: u8) -> bool {
 }
 #[inline]
 pub fn blocks_los(t: u8) -> bool {
-    t == 1
+    t == 1 || t == 6
 }
 
 #[derive(Clone)]
 pub struct Walls {
+    /// Cells along a side of the map.
+    pub w: usize,
     pub tile: Vec<u8>,
     pub hp: Vec<f32>,
     /// What stood in each cell before it was brought down, for engineers to
@@ -91,7 +149,18 @@ impl Default for Walls {
 
 impl Walls {
     pub fn new() -> Self {
-        Self { tile: vec![0; NAV_W * NAV_W], hp: vec![0.0; NAV_W * NAV_W], fell: vec![0; NAV_W * NAV_W], version: 1, hp_version: 0 }
+        Self::sized(NAV_W)
+    }
+
+    /// An empty map `w` cells on a side.
+    pub fn sized(w: usize) -> Self {
+        Self { w, tile: vec![0; w * w], hp: vec![0.0; w * w], fell: vec![0; w * w], version: 1, hp_version: 0 }
+    }
+
+    /// Side of the map, m.
+    #[inline]
+    pub fn size(&self) -> f32 {
+        self.w as f32 * CELL
     }
 
     pub fn clear(&mut self) {
@@ -101,20 +170,44 @@ impl Walls {
         self.version += 1;
     }
 
+
+    /// Replace the terrain with `tiles` (`Empty` where there is none), leaving
+    /// defenses that stand on open ground. A map of another size starts empty.
+    pub fn set_terrain(&mut self, tiles: &[u8]) {
+        let w = (tiles.len() as f64).sqrt() as usize;
+        if w != self.w {
+            let v = self.version;
+            *self = Self::sized(w);
+            self.version = v + 1;
+        }
+        for (i, &t) in tiles.iter().enumerate() {
+            let now = self.tile[i];
+            if t != 0 {
+                self.set_index(i, Tile::from_u8(t));
+            } else if is_terrain(now) {
+                self.set_index(i, Tile::Empty);
+            }
+        }
+    }
+
+    fn set_index(&mut self, i: usize, t: Tile) {
+        self.set_cell((i % self.w) as i32, (i / self.w) as i32, t);
+    }
+
     #[inline]
     pub fn cell_of(p: Vec2) -> (i32, i32) {
         ((p.x / CELL).floor() as i32, (p.y / CELL).floor() as i32)
     }
 
     #[inline]
-    pub fn in_bounds(cx: i32, cy: i32) -> bool {
-        cx >= 0 && cy >= 0 && (cx as usize) < NAV_W && (cy as usize) < NAV_W
+    pub fn in_bounds(&self, cx: i32, cy: i32) -> bool {
+        cx >= 0 && cy >= 0 && (cx as usize) < self.w && (cy as usize) < self.w
     }
 
     #[inline]
     pub fn get(&self, cx: i32, cy: i32) -> u8 {
-        if Self::in_bounds(cx, cy) {
-            self.tile[cy as usize * NAV_W + cx as usize]
+        if self.in_bounds(cx, cy) {
+            self.tile[cy as usize * self.w + cx as usize]
         } else {
             0
         }
@@ -127,10 +220,10 @@ impl Walls {
     }
 
     pub fn set_cell(&mut self, cx: i32, cy: i32, t: Tile) {
-        if !Self::in_bounds(cx, cy) {
+        if !self.in_bounds(cx, cy) {
             return;
         }
-        let i = cy as usize * NAV_W + cx as usize;
+        let i = cy as usize * self.w + cx as usize;
         self.fell[i] = 0;
         if self.tile[i] != t as u8 || (t != Tile::Empty && self.hp[i] < t.max_hp()) {
             self.tile[i] = t as u8;
@@ -144,11 +237,12 @@ impl Walls {
         let r = radius.max(CELL * 0.5);
         let (x0, y0) = Self::cell_of(center - Vec2::splat(r));
         let (x1, y1) = Self::cell_of(center + Vec2::splat(r));
-        let last = NAV_W as i32 - 1;
+        let last = self.w as i32 - 1;
         for cy in y0.max(0)..=y1.min(last) {
             for cx in x0.max(0)..=x1.min(last) {
                 let c = Vec2::new((cx as f32 + 0.5) * CELL, (cy as f32 + 0.5) * CELL);
-                if c.distance_squared(center) <= r * r {
+                let under = self.tile[cy as usize * self.w + cx as usize];
+                if c.distance_squared(center) <= r * r && (under == 0 || is_defense(under) || under == 6) {
                     self.set_cell(cx, cy, t);
                 }
             }
@@ -167,13 +261,14 @@ impl Walls {
 
     /// Damage a cell; returns true if it was destroyed.
     pub fn damage(&mut self, idx: usize, amount: f32) -> bool {
-        if self.tile[idx] == 0 {
+        if !destructible(self.tile[idx]) {
             return false;
         }
         self.hp[idx] -= amount;
         self.hp_version += 1;
         if self.hp[idx] <= 0.0 {
-            self.fell[idx] = self.tile[idx];
+            // Engineers put defenses back up, not trees.
+            self.fell[idx] = if is_defense(self.tile[idx]) { self.tile[idx] } else { 0 };
             self.tile[idx] = 0;
             self.hp[idx] = 0.0;
             self.version += 1;
@@ -185,7 +280,7 @@ impl Walls {
     /// Engineers: restore hit points of an existing defense.
     pub fn repair(&mut self, idx: usize, amount: f32) {
         let t = Tile::from_u8(self.tile[idx]);
-        if t != Tile::Empty && self.hp[idx] < t.max_hp() {
+        if is_defense(t as u8) && self.hp[idx] < t.max_hp() {
             // Tougher materials go up proportionally faster, so a wall takes an
             // engineer about as long as it always did.
             let amount = amount * (t.max_hp() / 900.0).max(1.0);
@@ -265,10 +360,10 @@ impl Walls {
         for k in [1.1f32, 2.2] {
             let q = p - from_dir * k;
             let (cx, cy) = Self::cell_of(q);
-            if Self::in_bounds(cx, cy) {
-                let t = self.tile[cy as usize * NAV_W + cx as usize];
-                if blocks_move(t) {
-                    return Some(cy as usize * NAV_W + cx as usize);
+            if self.in_bounds(cx, cy) {
+                let t = self.tile[cy as usize * self.w + cx as usize];
+                if is_solid(t) {
+                    return Some(cy as usize * self.w + cx as usize);
                 }
             }
         }
@@ -283,7 +378,7 @@ impl Walls {
             for s in [0.0f32, -0.9, 0.9] {
                 let q = p + dir * k + side * s;
                 let (cx, cy) = Self::cell_of(q);
-                if Self::in_bounds(cx, cy) && is_low_cover(self.tile[cy as usize * NAV_W + cx as usize]) {
+                if self.in_bounds(cx, cy) && is_low_cover(self.tile[cy as usize * self.w + cx as usize]) {
                     return true;
                 }
             }
@@ -302,10 +397,10 @@ impl Walls {
         let (cx, cy) = Self::cell_of(p);
         for yy in (cy - 1)..=(cy + 1) {
             for xx in (cx - 1)..=(cx + 1) {
-                if !Self::in_bounds(xx, yy) {
+                if !self.in_bounds(xx, yy) {
                     continue;
                 }
-                let idx = yy as usize * NAV_W + xx as usize;
+                let idx = yy as usize * self.w + xx as usize;
                 if !blocks_move(self.tile[idx]) {
                     continue;
                 }
@@ -354,7 +449,7 @@ impl Walls {
                 }
             }
         }
-        p = p.clamp(Vec2::splat(r), Vec2::splat(MAP_SIZE - r));
+        p = p.clamp(Vec2::splat(r), Vec2::splat(self.size() - r));
         (p, hit)
     }
 }

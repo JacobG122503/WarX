@@ -7,7 +7,7 @@ mod lightning;
 use crate::camera::Camera;
 use crate::sim::fx::{Decal, PKind, Tracer};
 use crate::sim::world::{F_AIR, F_HEALING};
-use crate::sim::{World, CELL, MAP_SIZE, NAV_W, TEAM_COLORS};
+use crate::sim::{World, CELL, NAV_W, TEAM_COLORS};
 use bytemuck::{Pod, Zeroable};
 use rayon::prelude::*;
 use wgpu::util::DeviceExt;
@@ -17,6 +17,8 @@ const DECAL_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 const DECAL_RES: u32 = 4096;
 /// Not a troop: an exclamation mark floating over one (see units.wgsl).
 const MARK_KIND: u32 = 200;
+/// Not a troop: a land mine (see units.wgsl).
+const MINE_KIND: u32 = 201;
 /// Instance flag (in the high byte of kind_flags): placement preview ghost.
 const GHOST_FLAG: u8 = 128;
 
@@ -151,6 +153,10 @@ pub struct Renderer {
     globals_bg: wgpu::BindGroup,
     /// What drawing the ground cache reads: everything but the cache itself.
     terrain_bg: wgpu::BindGroup,
+    terrain_bgl: wgpu::BindGroupLayout,
+    /// The land beyond the battlefield (terrain::Scenery), and what it was made from.
+    land_buf: wgpu::Buffer,
+    land_for: Option<Option<crate::sim::terrain::Settings>>,
     terrain_pipe: wgpu::RenderPipeline,
     ground_bgl: wgpu::BindGroupLayout,
     ground_pipe: wgpu::RenderPipeline,
@@ -172,6 +178,8 @@ pub struct Renderer {
     decals_need_clear: bool,
     wall_tex: wgpu::Texture,
     wall_view: wgpu::TextureView,
+    /// Cells along a side of the map the wall texture is for.
+    wall_w: usize,
     wall_version: u64,
     wall_hp_version: u64,
     wall_hp_time: f32,
@@ -188,6 +196,42 @@ pub struct Renderer {
     pub bloom_intensity: f32,
     /// Parts of the picture to leave out, for `--bench-draw` (bit each).
     pub skip: u32,
+}
+
+/// The walls of a map `w` cells on a side, a texel each.
+fn wall_texture(device: &wgpu::Device, w: usize) -> (wgpu::Texture, wgpu::TextureView) {
+    let tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("walls"),
+        size: wgpu::Extent3d { width: w as u32, height: w as u32, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    let view = tex.create_view(&Default::default());
+    (tex, view)
+}
+
+fn terrain_group(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    decals: &wgpu::TextureView,
+    sampler: &wgpu::Sampler,
+    walls: &wgpu::TextureView,
+    land: &wgpu::Buffer,
+) -> wgpu::BindGroup {
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("terrain_bg"),
+        layout,
+        entries: &[
+            wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(decals) },
+            wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(sampler) },
+            wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(walls) },
+            wgpu::BindGroupEntry { binding: 4, resource: land.as_entire_binding() },
+        ],
+    })
 }
 
 fn shader(device: &wgpu::Device, label: &str, src: &str, with_common: bool) -> wgpu::ShaderModule {
@@ -348,17 +392,7 @@ impl Renderer {
         });
         let decal_view = decal_tex.create_view(&Default::default());
 
-        let wall_tex = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("walls"),
-            size: wgpu::Extent3d { width: NAV_W as u32, height: NAV_W as u32, depth_or_array_layers: 1 },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8Unorm,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-            view_formats: &[],
-        });
-        let wall_view = wall_tex.create_view(&Default::default());
+        let (wall_tex, wall_view) = wall_texture(device, NAV_W);
 
         let ground_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("ground_bgl"),
@@ -366,17 +400,15 @@ impl Renderer {
         });
         let terrain_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("terrain_bgl"),
-            entries: &[tex_entry(0, true), sampler_entry(1), tex_entry(2, false)],
+            entries: &[tex_entry(0, true), sampler_entry(1), tex_entry(2, false), uniform_entry(4, wgpu::ShaderStages::FRAGMENT)],
         });
-        let terrain_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("terrain_bg"),
-            layout: &terrain_bgl,
-            entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&decal_view) },
-                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&sampler) },
-                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&wall_view) },
-            ],
+        let land_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("land"),
+            size: std::mem::size_of::<crate::sim::terrain::Scenery>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
         });
+        let terrain_bg = terrain_group(device, &terrain_bgl, &decal_view, &sampler, &wall_view, &land_buf);
 
         let scene_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("scene_layout"),
@@ -480,6 +512,9 @@ impl Renderer {
             globals_buf,
             globals_bg,
             terrain_bg,
+            terrain_bgl,
+            land_buf,
+            land_for: None,
             terrain_pipe,
             ground_bgl,
             ground_pipe,
@@ -500,6 +535,7 @@ impl Renderer {
             decals_need_clear: true,
             wall_tex,
             wall_view,
+            wall_w: NAV_W,
             wall_version: 0,
             wall_hp_version: 0,
             wall_hp_time: 0.0,
@@ -530,9 +566,9 @@ impl Renderer {
             },
             &self.wall_staging,
             wgpu::TexelCopyBufferLayout {
-                offset: ((y * NAV_W + x) * 4) as u64,
-                bytes_per_row: Some(NAV_W as u32 * 4),
-                rows_per_image: Some(NAV_W as u32),
+                offset: ((y * self.wall_w + x) * 4) as u64,
+                bytes_per_row: Some(self.wall_w as u32 * 4),
+                rows_per_image: Some(self.wall_w as u32),
             },
             wgpu::Extent3d {
                 width: (area.max.0 - x) as u32,
@@ -730,7 +766,24 @@ impl Renderer {
         time: f32,
         grid_alpha: f32,
     ) {
+        // A map of another size: the walls go in a texture of its size.
+        if world.walls.w != self.wall_w {
+            let w = world.walls.w;
+            (self.wall_tex, self.wall_view) = wall_texture(device, w);
+            self.terrain_bg =
+                terrain_group(device, &self.terrain_bgl, &self.decal_view, &self.sampler, &self.wall_view, &self.land_buf);
+            (self.wall_w, self.wall_staging, self.wall_version) = (w, vec![0; w * w * 4], 0);
+            // The ground cache reads the walls too.
+            self.targets = None;
+        }
         self.ensure_targets(device, size);
+        // The land beyond the battlefield: all of the ground is drawn again.
+        if self.land_for != Some(world.land) {
+            self.land_for = Some(world.land);
+            queue.write_buffer(&self.land_buf, 0, bytemuck::bytes_of(&crate::sim::terrain::scenery(world.land.as_ref())));
+            self.ground.forget();
+        }
+
         // Whole pixels, so that the ground can be reused as the camera moves.
         let at = (cam.center.as_dvec2() * cam.zoom as f64).round();
         let cam = &Camera { center: (at / cam.zoom as f64).as_vec2(), ..cam.clone() };
@@ -746,9 +799,9 @@ impl Renderer {
             zoom: cam.zoom,
             time,
             viewport: [size.0 as f32, size.1 as f32],
-            map_size: MAP_SIZE,
+            map_size: world.size(),
             cell: CELL,
-            params: [grid_alpha, NAV_W as f32, corner.0 as f32, corner.1 as f32],
+            params: [grid_alpha, world.walls.w as f32, corner.0 as f32, corner.1 as f32],
             team,
         };
         queue.write_buffer(&self.globals_buf, 0, bytemuck::bytes_of(&globals));
@@ -824,7 +877,18 @@ impl Renderer {
         // Battle updates can be fewer than frames: draw in between them.
         let (lag, ago) = (world.lag, world.lag_time());
         self.units_scratch.clear();
-        self.units_scratch.par_extend(world.units.par_iter().filter_map(|u| {
+        // Mines lie under everyone.
+        self.units_scratch.extend(world.mines.iter().filter(|m| m.pos.cmpge(view_min).all() && m.pos.cmple(view_max).all()).map(|m| UnitInstance {
+            pos: m.pos.to_array(),
+            dir: [0.0, -1.0],
+            radius: 0.45,
+            hp: 1.0,
+            team: m.team as u32,
+            kind_flags: MINE_KIND,
+            flash: 0.0,
+            hit: 0.0,
+        }));
+        let instance = |u: &crate::sim::world::Unit| {
             if u.pos.x < view_min.x || u.pos.y < view_min.y || u.pos.x > view_max.x || u.pos.y > view_max.y {
                 return None;
             }
@@ -833,17 +897,25 @@ impl Renderer {
             }
             let s = u.kind.stats();
             let l = u.look(lag);
+            let mut flags = u.flags & (F_HEALING | F_AIR);
+            // A carrier letting its troops out has its ramp down.
+            if u.kind == crate::sim::Kind::Carrier && u.task == crate::sim::world::TASK_UNLOAD {
+                flags |= F_HEALING;
+            }
             Some(UnitInstance {
                 pos: l.pos.to_array(),
                 dir: l.dir.to_array(),
                 radius: s.radius,
                 hp: (u.hp / s.hp).clamp(0.0, 1.0),
                 team: u.team as u32,
-                kind_flags: u.kind as u32 | (((u.flags & (F_HEALING | F_AIR)) as u32) << 8) | high_bits(u, &l),
+                kind_flags: u.kind as u32 | ((flags as u32) << 8) | high_bits(u, &l),
                 flash: l.flash,
                 hit: l.hit,
             })
-        }));
+        };
+        self.units_scratch.par_extend(world.units.par_iter().filter_map(instance));
+        // Carriers on their way off the map, out of the battle already.
+        self.units_scratch.extend(world.leaving.iter().filter_map(instance));
         // Anything in view that moves by itself, even with the battle paused?
         self.animated = world.flags().any(|u| u.pos.cmpge(view_min).all() && u.pos.cmple(view_max).all())
             || self.units_scratch.iter().any(|u| u.radius * cam.zoom > 1.0 && moves_by_itself(u.kind_flags, u.hp));
@@ -891,8 +963,8 @@ impl Renderer {
                     || p.y > view_max.y
                     || p.x < radius
                     || p.y < radius
-                    || p.x > MAP_SIZE - radius
-                    || p.y > MAP_SIZE - radius
+                    || p.x > world.size() - radius
+                    || p.y > world.size() - radius
                     || crate::sim::walls::blocks_move(world.walls.at(p))
                 {
                     return;

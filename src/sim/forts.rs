@@ -8,7 +8,7 @@
 use super::kinds::Kind;
 use super::walls::{Tile, Walls};
 use super::world::World;
-use super::{CELL, NAV_W};
+use super::CELL;
 use glam::{IVec2, Vec2};
 use std::sync::OnceLock;
 
@@ -79,16 +79,16 @@ impl Fort {
 
     /// The cell its flag goes in to have it at `at`, shifted so that all of
     /// the fort fits on the map.
-    fn middle(self, at: Vec2, gate: Gate) -> IVec2 {
+    fn middle(self, at: Vec2, gate: Gate, w: usize) -> IVec2 {
         let plan = self.plan();
         let (a, b) = (gate.turn(plan.lo), gate.turn(plan.hi));
         let (x, y) = Walls::cell_of(at);
-        IVec2::new(x, y).clamp(-a.min(b), IVec2::splat(NAV_W as i32 - 1) - a.max(b))
+        IVec2::new(x, y).clamp(-a.min(b), IVec2::splat(w as i32 - 1) - a.max(b))
     }
 
     /// Everything solid, as rectangles (two corners) to preview it with.
-    pub fn outline(self, at: Vec2, gate: Gate) -> impl Iterator<Item = (Vec2, Vec2, Tile)> {
-        let mid = self.middle(at, gate);
+    pub fn outline(self, at: Vec2, gate: Gate, w: usize) -> impl Iterator<Item = (Vec2, Vec2, Tile)> {
+        let mid = self.middle(at, gate, w);
         self.plan().blocks.iter().map(move |(a, b, t)| {
             let (a, b) = (mid + gate.turn(*a), mid + gate.turn(*b));
             (a.min(b).as_vec2() * CELL, (a.max(b) + 1).as_vec2() * CELL, *t)
@@ -168,7 +168,7 @@ impl World {
     /// Put up a fort for `team` with its flag at `at`. Troops on the ground it
     /// covers stay; nests, barracks and flags make way for its own.
     pub fn place_fort(&mut self, fort: Fort, gate: Gate, team: u8, at: Vec2) {
-        let mid = fort.middle(at, gate);
+        let mid = fort.middle(at, gate, self.walls.w);
         for (c, t) in &fort.plan().cells {
             let c = mid + gate.turn(*c);
             self.walls.set_cell(c.x, c.y, *t);
@@ -207,7 +207,7 @@ mod tests {
                     assert_eq!(w.flags().count(), 1);
                     let solid = plan.cells.iter().filter(|(_, t)| *t != Tile::Empty).count();
                     assert_eq!(w.walls.tile.iter().filter(|t| **t != 0).count(), solid);
-                    let drawn: f32 = fort.outline(at, gate).map(|(a, b, _)| (b - a).element_product()).sum();
+                    let drawn: f32 = fort.outline(at, gate, w.walls.w).map(|(a, b, _)| (b - a).element_product()).sum();
                     assert_eq!(drawn, solid as f32 * CELL * CELL);
                 }
             }

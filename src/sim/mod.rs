@@ -6,6 +6,7 @@ pub mod fx;
 pub mod grid;
 pub mod kinds;
 pub mod squads;
+pub mod terrain;
 pub mod walls;
 pub mod world;
 
@@ -13,12 +14,24 @@ pub use kinds::Kind;
 pub use walls::Tile;
 pub use world::World;
 
-/// Side length of the square battlefield, in meters.
+/// Side of the map, m, unless the land made for it is bigger: the whole map
+/// when there's no land, and the least any map is.
 pub const MAP_SIZE: f32 = 1024.0;
 /// Size of one wall / navigation cell, in meters.
 pub const CELL: f32 = 2.0;
-/// Number of nav cells along one side of the map.
+/// Number of nav cells along one side of that map.
 pub const NAV_W: usize = (MAP_SIZE / CELL) as usize;
+/// Biggest battlefield a map is made for, m.
+pub const MAX_ARENA: f32 = 10_000.0;
+
+/// Nav cells along a side of the map that holds a battlefield `arena` m across.
+pub fn map_cells(arena: f32) -> usize {
+    if arena > MAP_SIZE {
+        ((arena.min(MAX_ARENA) / CELL).ceil() as usize).next_multiple_of(16)
+    } else {
+        NAV_W
+    }
+}
 pub const MAX_TEAMS: usize = 8;
 /// Sentinel for "no unit".
 pub const NONE: u32 = u32::MAX;

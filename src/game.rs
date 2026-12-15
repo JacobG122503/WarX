@@ -5,7 +5,8 @@ use crate::scenarios;
 use crate::sim::forts::{Fort, Gate};
 use crate::sim::world::pilot::{self, Button, Hands};
 use crate::sim::world::Snapshot;
-use crate::sim::{Kind, Tile, World, MAP_SIZE};
+use crate::sim::walls::is_defense;
+use crate::sim::{Kind, Tile, World};
 use glam::Vec2;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -18,7 +19,12 @@ pub enum Tool {
     Erase,
     /// Drag a box: troops inside switch to the selected team.
     Convert,
+    /// A click lays one, a drag a row of them.
+    Mine,
 }
+
+/// Mines along a dragged row are this far apart, m.
+pub const MINE_ROW: f32 = 4.0;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum PlaceMode {
@@ -117,6 +123,13 @@ pub struct Game {
     /// many of them are alive (NONE: never).
     pub barracks_every: f32,
     pub barracks_cap: u32,
+    /// Troop carriers placed take this many troops.
+    pub carrier_load: u32,
+    /// Scouts placed only tell where they last saw the enemy.
+    pub last_seen: bool,
+    /// The terrain editor: what it makes, and whether it's open.
+    pub terrain: crate::sim::terrain::Settings,
+    pub terrain_open: bool,
     pub fort: Fort,
     pub fort_gate: Gate,
     /// Troops along each side of a Formation-mode block.
@@ -197,6 +210,10 @@ impl Game {
             defend: false,
             barracks_every: 1.0,
             barracks_cap: crate::sim::NONE,
+            carrier_load: 10,
+            last_seen: false,
+            terrain: Default::default(),
+            terrain_open: false,
             fort: Fort::Simple,
             fort_gate: Gate::Down,
             block: 8,
@@ -391,14 +408,35 @@ impl Game {
         self.winner = None;
     }
 
+    /// Everything off the battlefield but the lay of the land.
     pub fn clear(&mut self) {
-        if !self.world.units.is_empty() || self.world.walls.tile.iter().any(|&t| t != 0) || self.phase != Phase::Setup {
+        let w = &self.world;
+        if !w.units.is_empty() || !w.mines.is_empty() || w.walls.tile.iter().any(|&t| is_defense(t)) || self.phase != Phase::Setup {
             self.checkpoint_layout();
         }
-        self.world.clear_all();
+        self.world.clear_keep_terrain();
         self.snapshot = None;
         self.phase = Phase::Setup;
         self.winner = None;
+    }
+
+    /// Blank map and all: for the demos, which are laid out on open ground.
+    fn wipe(&mut self) {
+        self.clear();
+        self.world.clear_all();
+    }
+
+    /// A new map from the editor's settings, or a blank one. Everything on
+    /// the old one goes (undo brings it back).
+    pub fn make_terrain(&mut self, blank: bool) {
+        self.checkpoint_layout();
+        self.world.apply_terrain((!blank).then_some(self.terrain));
+        self.snapshot = None;
+        self.phase = Phase::Setup;
+        self.winner = None;
+        self.terrain_open = false;
+        self.fit_frames = 2;
+        self.start_fit_whole_map = true;
     }
 
     pub fn can_save_preset(&self) -> bool {
@@ -451,14 +489,14 @@ impl Game {
     }
 
     pub fn load_demo(&mut self) {
-        self.clear();
+        self.wipe();
         scenarios::demo(&mut self.world);
         let n = self.world.units.len();
         self.toast(format!("Siege demo loaded: {} troops", fmt_num(n)));
     }
 
     pub fn load_stress(&mut self, per_team: usize) {
-        self.clear();
+        self.wipe();
         scenarios::stress(&mut self.world, per_team);
         let n = self.world.units.len();
         self.toast(format!("4-way battle loaded: {} troops", fmt_num(n)));
@@ -698,7 +736,12 @@ impl Game {
         self.world.place_defend = self.defend;
         self.world.place_rate = 1.0 / self.barracks_every.max(1e-3);
         self.world.place_cap = self.barracks_cap;
+        self.world.place_load = self.carrier_load;
+        self.world.place_last_seen = self.last_seen;
         match self.tool {
+            Tool::Mine => {
+                self.world.place_mine(p, self.team);
+            }
             Tool::Troop(kind) if kind.is_building() || self.place_mode == PlaceMode::Single => {
                 let f = self.default_facing(p);
                 self.world.place(kind, self.team, p, f);
@@ -748,6 +791,11 @@ impl Game {
                 };
                 self.world.erase_rect(a, b);
             }
+            Tool::Mine => {
+                for q in mine_row(d.start, end).into_iter().skip(1) {
+                    self.world.place_mine(q, self.team);
+                }
+            }
             Tool::Convert => {
                 let (a, b) = if d.start.distance(end) < 0.5 {
                     (end - Vec2::splat(1.5), end + Vec2::splat(1.5))
@@ -762,8 +810,16 @@ impl Game {
             _ => {}
         }
         if let (Tool::Troop(kind), Some(r)) = (self.tool, rev) {
-            if self.world.rev != r && kind.can_garrison() {
-                self.toast(format!("Barracks will turn out {} every second", kind.name()));
+            if self.world.rev != r {
+                let at = self.world.carrier_at(end).or(self.world.carrier_at(d.start));
+                if let Some((g, cap)) = at.map(|c| (self.world.units[c].garrison, self.world.units[c].cap)).filter(|_| kind.can_ride() || kind == Kind::Carrier) {
+                    match Kind::from_u8(g) {
+                        Some(k) => self.toast(format!("Carrier will carry {} {}", fmt_num(cap as usize), k.name())),
+                        None => self.toast(format!("Carrier will carry {} troops", fmt_num(cap as usize))),
+                    }
+                } else if kind.can_garrison() {
+                    self.toast(format!("Barracks will turn out {} every second", kind.name()));
+                }
             }
         }
         self.finish_edit();
@@ -832,13 +888,16 @@ impl Game {
                 }
             }
         }
-        let target = best.unwrap_or(Vec2::splat(MAP_SIZE * 0.5));
+        let target = best.unwrap_or(Vec2::splat(self.world.size() * 0.5));
         (target - p).try_normalize().unwrap_or(Vec2::X)
     }
 
     // ------------------------------------------------------------------ per frame
 
     pub fn update(&mut self, dt: f32) {
+        self.cam.map = self.world.size();
+        // Carriers drive off out of sight of this.
+        self.world.view = Some((self.cam.screen_to_world(Vec2::ZERO), self.cam.screen_to_world(self.cam.viewport)));
         if self.phase == Phase::Running {
             self.bend_time(dt);
         }
@@ -955,6 +1014,13 @@ impl Game {
     }
 }
 
+/// Where the mines of a row dragged from `a` to `b` go, `a` first.
+pub fn mine_row(a: Vec2, b: Vec2) -> Vec<Vec2> {
+    let len = a.distance(b);
+    let n = (len / MINE_ROW) as usize;
+    (0..=n).map(|k| a + (b - a) * (k as f32 * MINE_ROW / len.max(1e-6))).collect()
+}
+
 pub fn fmt_num(n: usize) -> String {
     let s = n.to_string();
     let mut out = String::new();
@@ -1051,6 +1117,74 @@ mod tests {
             drag(&mut g, A, A);
             assert_eq!(g.world.units.len(), 1, "{mode:?}");
         }
+    }
+
+    #[test]
+    fn mines_by_the_click_and_by_the_row() {
+        let mut g = game(Tool::Mine, PlaceMode::Box);
+        drag(&mut g, A, A);
+        assert_eq!(g.world.mines.len(), 1);
+        g.tool = Tool::Mine;
+        drag(&mut g, Vec2::new(470.0, 520.0), Vec2::new(510.0, 520.0));
+        assert_eq!(g.world.mines.len(), 1 + 11, "every {MINE_ROW} m");
+        g.undo();
+        assert_eq!(g.world.mines.len(), 1);
+        g.tool = Tool::Erase;
+        drag(&mut g, A - Vec2::splat(3.0), A + Vec2::splat(3.0));
+        assert!(g.world.mines.is_empty());
+    }
+
+    #[test]
+    fn carriers_start_empty_and_take_what_is_dropped_on_them() {
+        let mut g = game(Tool::Troop(Kind::Carrier), PlaceMode::Single);
+        g.carrier_load = 25;
+        drag(&mut g, A, A);
+        let c = g.world.units[0];
+        assert_eq!((c.garrison, c.cap), (crate::sim::world::EMPTY_GARRISON, 25));
+        g.tool = Tool::Troop(Kind::Shotgunner);
+        drag(&mut g, A, A);
+        assert_eq!(g.world.units.len(), 1, "it goes in, it isn't placed");
+        assert_eq!(g.world.units[0].garrison, Kind::Shotgunner as u8);
+        // Vehicles don't fit: one is placed beside it as usual.
+        g.tool = Tool::Troop(Kind::Tank);
+        drag(&mut g, A, A);
+        assert_eq!(g.world.units[0].garrison, Kind::Shotgunner as u8);
+        // Heroes do.
+        g.tool = Tool::Troop(Kind::Flash);
+        drag(&mut g, A, A);
+        assert_eq!(g.world.units[0].garrison, Kind::Flash as u8);
+    }
+
+    #[test]
+    fn a_new_map_clears_everything_and_clear_keeps_the_land() {
+        let mut g = game(Tool::None, PlaceMode::Box);
+        g.world.spawn(Kind::Infantry, 0, A, Vec2::X);
+        g.world.place_mine(B, 1);
+        g.world.walls.paint(B + Vec2::X * 6.0, 1.0, Tile::Wall);
+        g.terrain = crate::sim::terrain::Settings { size: 500.0, seed: 3, rivers: 2, ..Default::default() };
+        g.make_terrain(false);
+        assert!(g.world.units.is_empty() && g.world.mines.is_empty());
+        assert!(!g.world.walls.tile.iter().any(|&t| crate::sim::walls::is_defense(t)));
+        assert_eq!((g.world.arena, g.world.land), (500.0, Some(g.terrain)));
+        let land = g.world.walls.tile.clone();
+        // Troops, walls and mines on it go with Clear; the land stays.
+        let open = (0..land.len()).find(|&i| land[i] == 0).unwrap();
+        let at = Vec2::new((open % crate::sim::NAV_W) as f32 + 0.5, (open / crate::sim::NAV_W) as f32 + 0.5) * crate::sim::CELL;
+        assert!(g.world.spawn(Kind::Infantry, 0, at, Vec2::X));
+        g.world.walls.set_cell((open % crate::sim::NAV_W) as i32, (open / crate::sim::NAV_W) as i32, Tile::Wall);
+        g.clear();
+        assert!(g.world.units.is_empty());
+        assert_eq!(g.world.walls.tile, land);
+        assert_eq!((g.world.arena, g.world.land), (500.0, Some(g.terrain)));
+        // Undo brings back what was there before the new map.
+        g.undo();
+        g.undo();
+        assert_eq!(g.world.units.len(), 1);
+        assert_eq!((g.world.mines.len(), g.world.land), (1, None));
+        g.redo();
+        g.make_terrain(true);
+        assert!(g.world.walls.tile.iter().all(|&t| t == 0));
+        assert_eq!((g.world.arena, g.world.land), (crate::sim::MAP_SIZE, None));
     }
 
     #[test]

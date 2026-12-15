@@ -25,6 +25,8 @@ pub enum Kind {
     Shotgunner = 18,
     MgTruck = 19,
     MortarTruck = 20,
+    Flamer = 21,
+    Carrier = 22,
 }
 
 pub struct Stats {
@@ -71,7 +73,7 @@ pub struct Stats {
     pub regen: f32,
 }
 
-pub const KIND_COUNT: usize = 21;
+pub const KIND_COUNT: usize = 23;
 
 pub static STATS: [Stats; KIND_COUNT] = [
     Stats {
@@ -625,6 +627,59 @@ pub static STATS: [Stats; KIND_COUNT] = [
         repair: 0.0,
         regen: 0.0,
     },
+    // `damage` is per lick of flame, to everyone in it. See flame() in sim/world.rs.
+    Stats {
+        name: "Flamethrower",
+        blurb: "Hoses a cone of fire over everyone in front, and leaves the ground burning. Short reach; bad against armor.",
+        hp: 130.0,
+        speed: 3.6,
+        radius: 0.5,
+        range: 10.0,
+        acquire: 42.0,
+        damage: 9.0,
+        cooldown: 1.6,
+        burst: 12,
+        burst_interval: 0.1,
+        accuracy: 1.0,
+        armor: 0.15,
+        bullet_speed: 0.0,
+        melee: false,
+        heal: 0.0,
+        wall_damage: 6.0,
+        splash: 0.0,
+        pierce: 0.0,
+        min_range: 0.0,
+        indirect: false,
+        repair: 0.0,
+        regen: 0.0,
+    },
+    // No gun: placed empty like a barracks, then filled by dropping troops on
+    // it. What it does is in sim/carrier.rs.
+    Stats {
+        name: "Troop Carrier",
+        blurb: "Armored truck. Drives its troops up to the enemy, lets them out, and leaves.",
+        hp: 1100.0,
+        speed: 14.0,
+        radius: 1.4,
+        range: 0.0,
+        acquire: 60.0,
+        damage: 0.0,
+        cooldown: 1.0,
+        burst: 1,
+        burst_interval: 0.0,
+        accuracy: 0.0,
+        armor: 0.5,
+        bullet_speed: 0.0,
+        melee: false,
+        heal: 0.0,
+        wall_damage: 0.0,
+        splash: 0.0,
+        pierce: 0.0,
+        min_range: 0.0,
+        indirect: false,
+        repair: 0.0,
+        regen: 0.0,
+    },
 ];
 
 impl Kind {
@@ -663,6 +718,7 @@ impl Kind {
         Kind::Swordsman,
         Kind::Heavy,
         Kind::Shotgunner,
+        Kind::Flamer,
         Kind::Medic,
         Kind::Scout,
         Kind::Rocket,
@@ -671,6 +727,7 @@ impl Kind {
         Kind::Tank,
         Kind::MgTruck,
         Kind::MortarTruck,
+        Kind::Carrier,
         Kind::MgNest,
         Kind::MortarNest,
         Kind::Barracks,
@@ -702,10 +759,11 @@ impl Kind {
         self == Kind::Tank || self.is_truck()
     }
 
-    /// Pickups: they steer, with a weapon on the back that turns by itself.
+    /// Wheeled: they steer like a car. Pickups have a weapon on the back that
+    /// turns by itself; the carrier has none.
     #[inline]
     pub fn is_truck(self) -> bool {
-        matches!(self, Kind::MgTruck | Kind::MortarTruck)
+        matches!(self, Kind::MgTruck | Kind::MortarTruck | Kind::Carrier)
     }
 
     /// Goes through a wall there's no way around.
@@ -726,6 +784,12 @@ impl Kind {
         !self.is_static()
     }
 
+    /// What a troop carrier can carry: anyone on foot, heroes too.
+    #[inline]
+    pub fn can_ride(self) -> bool {
+        !self.is_machine()
+    }
+
     /// Super-powered one-offs, listed under SPECIAL.
     #[inline]
     pub fn is_special(self) -> bool {
@@ -735,7 +799,7 @@ impl Kind {
     /// Troops that fight on the front line, for support troops to stay behind.
     #[inline]
     pub fn is_fighter(self) -> bool {
-        !self.is_static() && !matches!(self, Kind::Medic | Kind::Engineer | Kind::Flash | Kind::Bomber | Kind::Scout | Kind::MortarTruck)
+        !self.is_static() && !matches!(self, Kind::Medic | Kind::Engineer | Kind::Flash | Kind::Bomber | Kind::Scout | Kind::MortarTruck | Kind::Carrier)
     }
 
     /// Armor against blades and fists. Most armor only half-stops a blade;

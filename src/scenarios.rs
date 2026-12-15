@@ -211,6 +211,41 @@ pub fn shotguns_test(world: &mut World) {
     fill_rect(world, Kind::Infantry, 1, Vec2::new(m + 6.0, m - 12.0), Vec2::new(m + 14.0, m + 12.0), 1.6, -Vec2::X);
 }
 
+/// Flamethrowers walking into a line of infantry, for looking at them.
+pub fn flamers_test(world: &mut World) {
+    world.clear_all();
+    let m = MAP_SIZE * 0.5;
+    fill_rect(world, Kind::Flamer, 0, Vec2::new(m - 20.0, m - 10.0), Vec2::new(m - 14.0, m + 10.0), 1.8, Vec2::X);
+    fill_rect(world, Kind::Infantry, 1, Vec2::new(m + 2.0, m - 12.0), Vec2::new(m + 10.0, m + 12.0), 1.6, -Vec2::X);
+}
+
+/// Troop carriers full of infantry driving at an enemy line behind a minefield.
+pub fn carriers_test(world: &mut World) {
+    world.clear_all();
+    let m = MAP_SIZE * 0.5;
+    world.place_load = 12;
+    for (k, y) in [-14.0, 14.0].into_iter().enumerate() {
+        let at = Vec2::new(m - 120.0 - k as f32 * 6.0, m + y);
+        world.place(Kind::Carrier, 0, at, Vec2::X);
+        world.place(if k == 0 { Kind::Infantry } else { Kind::Flamer }, 0, at, Vec2::X);
+    }
+    fill_rect(world, Kind::Infantry, 1, Vec2::new(m + 30.0, m - 20.0), Vec2::new(m + 38.0, m + 20.0), 1.8, -Vec2::X);
+    for k in 0..12 {
+        world.place_mine(Vec2::new(m + 14.0 + (k % 2) as f32 * 3.0, m - 22.0 + k as f32 * 4.0), 1);
+    }
+}
+
+/// Generated land with an army on each side of it.
+pub fn terrain_armies(world: &mut World) {
+    let m = world.size() * 0.5;
+    let half = world.arena * 0.5;
+    fill_rect(world, Kind::Infantry, 0, Vec2::new(m - half + 20.0, m - 40.0), Vec2::new(m - half + 40.0, m + 40.0), 2.0, Vec2::X);
+    fill_rect(world, Kind::Tank, 0, Vec2::new(m - half + 45.0, m - 30.0), Vec2::new(m - half + 50.0, m + 30.0), 12.0, Vec2::X);
+    fill_rect(world, Kind::Infantry, 1, Vec2::new(m + half - 40.0, m - 40.0), Vec2::new(m + half - 20.0, m + 40.0), 2.0, -Vec2::X);
+    fill_rect(world, Kind::Flamer, 1, Vec2::new(m + half - 50.0, m - 30.0), Vec2::new(m + half - 44.0, m + 30.0), 2.0, -Vec2::X);
+    world.place(Kind::Scout, 1, Vec2::new(m + half - 60.0, m), -Vec2::X);
+}
+
 /// Two fortified armies and a contested middle.
 pub fn demo(world: &mut World) {
     world.clear_all();

@@ -279,6 +279,10 @@ impl App {
             }
             return;
         }
+        // The terrain editor takes the keys it needs itself.
+        if game.terrain_open && pressed {
+            return;
+        }
         match code {
             KeyCode::KeyW | KeyCode::ArrowUp => game.pan_keys.up = pressed,
             KeyCode::KeyS | KeyCode::ArrowDown => game.pan_keys.down = pressed,
@@ -298,7 +302,7 @@ impl App {
             KeyCode::KeyR => game.reset(),
             KeyCode::KeyF => {
                 game.stop_following();
-                game.cam.fit();
+                game.cam.fit(game.world.arena, game.world.size());
             }
             KeyCode::KeyH => game.show_left = !game.show_left,
             KeyCode::KeyJ => game.show_right = !game.show_right,
@@ -349,8 +353,8 @@ impl App {
                 game.wall_radius = (game.wall_radius / 1.25).max(1.0);
             }
             KeyCode::BracketRight => {
-                game.brush_radius = (game.brush_radius * 1.25).min(sim::MAP_SIZE * 1.5);
-                game.wall_radius = (game.wall_radius * 1.25).min(sim::MAP_SIZE * 1.5);
+                game.brush_radius = (game.brush_radius * 1.25).min(game.world.size() * 1.5);
+                game.wall_radius = (game.wall_radius * 1.25).min(game.world.size() * 1.5);
             }
             _ => {}
         }
@@ -633,8 +637,24 @@ fn screenshot(args: &[String]) {
         "trucks" => scenarios::trucks_test(&mut game.world),
         "shotguns" => scenarios::shotguns_test(&mut game.world),
         "bombers" => scenarios::bombers_test(&mut game.world),
+        "flamers" => scenarios::flamers_test(&mut game.world),
+        "flame1" => {
+            let m = sim::MAP_SIZE * 0.5;
+            game.world.spawn(Kind::Flamer, 0, Vec2::new(m - 4.0, m), Vec2::X);
+            game.world.spawn(Kind::Heavy, 1, Vec2::new(m + 4.0, m), -Vec2::X);
+            game.world.units[1].hp = 1e7;
+        }
+        "carriers" => scenarios::carriers_test(&mut game.world),
+        "terrain" => {
+            let seed = arg_value(args, "--seed").and_then(|v| v.parse().ok()).unwrap_or(7);
+            let size = arg_value(args, "--size").and_then(|v| v.parse().ok()).unwrap_or(760.0);
+            game.terrain = sim::terrain::Settings { seed, size, ..Default::default() };
+            game.make_terrain(false);
+            scenarios::terrain_armies(&mut game.world);
+        }
         _ => game.load_demo(),
     }
+    game.terrain_open = arg_value(args, "--editor").is_some();
     game.toast = None;
     game.pointer_over_ui = arg_value(args, "--mouse").is_none();
     game.start_fit_whole_map = arg_value(args, "--fit").is_some();
@@ -648,6 +668,7 @@ fn screenshot(args: &[String]) {
             game.cam.center = Vec2::new(v[0], v[1]);
         }
     }
+    game.world.view = Some((game.cam.screen_to_world(Vec2::ZERO), game.cam.screen_to_world(game.cam.viewport)));
     let mut decals = Vec::new();
     if secs > 0.0 {
         game.start_or_toggle();

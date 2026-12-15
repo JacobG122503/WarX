@@ -7,7 +7,7 @@
 
 use crate::camera::Camera;
 use crate::sim::walls::Walls;
-use crate::sim::{CELL, NAV_W};
+use crate::sim::CELL;
 use glam::{I64Vec2, Vec2};
 use rayon::prelude::*;
 
@@ -140,14 +140,15 @@ impl Cache {
 /// Copy the walls (tile and hit points) into the texture's pixels; returns
 /// the areas that differ.
 pub fn wall_changes(pixels: &mut [u8], walls: &Walls) -> Vec<Cells> {
-    let per_row = NAV_W.div_ceil(BLOCK);
+    let w = walls.w;
+    let per_row = w.div_ceil(BLOCK);
     pixels
-        .par_chunks_mut(NAV_W * 4 * BLOCK)
+        .par_chunks_mut(w * 4 * BLOCK)
         .enumerate()
         .flat_map_iter(|(by, rows)| {
             let mut changed = vec![false; per_row];
-            for (r, row) in rows.chunks_exact_mut(NAV_W * 4).enumerate() {
-                let start = (by * BLOCK + r) * NAV_W;
+            for (r, row) in rows.chunks_exact_mut(w * 4).enumerate() {
+                let start = (by * BLOCK + r) * w;
                 for (x, px) in row.chunks_exact_mut(4).enumerate() {
                     let new = [walls.tile[start + x], (walls.hp_frac(start + x) * 255.0) as u8];
                     if px[..2] != new {
@@ -157,10 +158,10 @@ pub fn wall_changes(pixels: &mut [u8], walls: &Walls) -> Vec<Cells> {
                 }
             }
             // Neighbors go together.
-            let (y0, y1) = (by * BLOCK, ((by + 1) * BLOCK).min(NAV_W));
+            let (y0, y1) = (by * BLOCK, ((by + 1) * BLOCK).min(w));
             let mut out: Vec<Cells> = Vec::new();
             for bx in (0..per_row).filter(|&b| changed[b]) {
-                let (x0, x1) = (bx * BLOCK, ((bx + 1) * BLOCK).min(NAV_W));
+                let (x0, x1) = (bx * BLOCK, ((bx + 1) * BLOCK).min(w));
                 match out.last_mut() {
                     Some(c) if c.max.0 == x0 => c.max.0 = x1,
                     _ => out.push(Cells { min: (x0, y0), max: (x1, y1) }),

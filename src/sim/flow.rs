@@ -16,9 +16,16 @@ pub const TO_TEAM: usize = MAX_TEAMS;
 pub const TO_REPORT: usize = MAX_TEAMS * 2;
 pub const TO_EXPLORE: usize = MAX_TEAMS * 3;
 pub const TO_FLAG: usize = MAX_TEAMS * 4;
-const FIELDS: usize = MAX_TEAMS * 5;
+/// To where a team's scouts last saw the enemy.
+pub const TO_SIGHT: usize = MAX_TEAMS * 5;
+/// Out of the battlefield, for everyone (one field, not one per team).
+pub const TO_EDGE: usize = MAX_TEAMS * 6;
+const FIELDS: usize = MAX_TEAMS * 6 + 1;
 
 pub struct FlowFields {
+    /// Nav cells along a side of the map.
+    w: usize,
+    /// Each field, empty until it's first computed.
     pub dist: Vec<Vec<u16>>,
     /// Extra fields that are up to date (bit per field).
     pub ready: u64,
@@ -43,6 +50,10 @@ pub struct Goals<'a> {
     pub explore: &'a [u8],
     /// Per nav cell: teams with a flag there.
     pub flags: &'a [u8],
+    /// Per nav cell: teams whose scouts last saw the enemy there.
+    pub sight: &'a [u8],
+    /// Per nav cell: 1 along the edge of the battlefield.
+    pub edge: &'a [u8],
 }
 
 /// A background job's own copy of the maps in `Goals`.
@@ -53,6 +64,8 @@ struct Map {
     report: Vec<u8>,
     explore: Vec<u8>,
     flags: Vec<u8>,
+    sight: Vec<u8>,
+    edge: Vec<u8>,
 }
 
 /// Fields being computed on other threads while the battle goes on.
@@ -66,18 +79,22 @@ struct Job {
     steps: u32,
 }
 
-/// How many steps a background job gets.
+/// How many steps a background job gets, on a map no bigger than the least
+/// one. Bigger maps give it longer, in proportion.
 const JOB_STEPS: u32 = 4;
 
 const ORTH: u32 = 2;
 const DIAG: u32 = 3;
 const WIRE_MULT: u32 = 4;
+const FORD_MULT: u32 = 2;
 const NB: usize = 16;
 
 impl FlowFields {
-    pub fn new() -> Self {
+    /// For a map `w` nav cells on a side.
+    pub fn new(w: usize) -> Self {
         Self {
-            dist: (0..FIELDS).map(|i| if i < MAX_TEAMS { vec![UNREACHABLE; NAV_W * NAV_W] } else { Vec::new() }).collect(),
+            w,
+            dist: vec![Vec::new(); FIELDS],
             ready: 0,
             present: 0,
             job: None,
@@ -136,6 +153,8 @@ impl FlowFields {
             (&mut map.report, g.report, (g.want >> TO_REPORT) & 0xFF != 0),
             (&mut map.explore, g.explore, (g.want >> TO_EXPLORE) & 0xFF != 0),
             (&mut map.flags, g.flags, (g.want >> TO_FLAG) & 0xFF != 0),
+            (&mut map.sight, g.sight, (g.want >> TO_SIGHT) & 0xFF != 0),
+            (&mut map.edge, g.edge, (g.want >> TO_EDGE) & 1 != 0),
         ];
         for (to, from, _) in copies.into_iter().filter(|c| c.2) {
             to.clear();
@@ -145,12 +164,23 @@ impl FlowFields {
         let (send, done) = mpsc::channel();
         rayon::spawn(move || {
             let m = &map;
-            let g = Goals { want, present, tiles: &m.tiles, occ: &m.occ, report: &m.report, explore: &m.explore, flags: &m.flags };
+            let g = Goals {
+                want,
+                present,
+                tiles: &m.tiles,
+                occ: &m.occ,
+                report: &m.report,
+                explore: &m.explore,
+                flags: &m.flags,
+                sight: &m.sight,
+                edge: &m.edge,
+            };
             dist.par_iter_mut().enumerate().filter(|(i, _)| fields & (1 << i) != 0).for_each(|(i, d)| field(i, d, &g));
             // Nobody is waiting if the battle was thrown away meanwhile.
             let _ = send.send((map, dist));
         });
-        self.job = Some(Job { done: Mutex::new(done), fields, steps: JOB_STEPS });
+        let steps = JOB_STEPS * (self.w * self.w).div_ceil(NAV_W * NAV_W) as u32;
+        self.job = Some(Job { done: Mutex::new(done), fields, steps });
     }
 
     /// The field a troop of `team` follows to the nearest enemy it knows of:
@@ -170,22 +200,27 @@ impl FlowFields {
     }
 
     #[inline]
+    fn in_bounds(&self, cx: i32, cy: i32) -> bool {
+        cx >= 0 && cy >= 0 && (cx as usize) < self.w && (cy as usize) < self.w
+    }
+
+    #[inline]
     pub fn dist_at(&self, team: usize, p: Vec2) -> u16 {
         let (cx, cy) = Walls::cell_of(p);
-        if !Walls::in_bounds(cx, cy) {
+        if !self.in_bounds(cx, cy) {
             return UNREACHABLE;
         }
-        self.dist[team][cy as usize * NAV_W + cx as usize]
+        self.dist[team].get(cy as usize * self.w + cx as usize).copied().unwrap_or(UNREACHABLE)
     }
 
     /// Direction to walk to get closer to the nearest enemy, if any route exists.
     pub fn dir(&self, team: usize, p: Vec2, walls: &Walls) -> Option<Vec2> {
         let d = &self.dist[team];
         let (cx, cy) = Walls::cell_of(p);
-        if !Walls::in_bounds(cx, cy) {
+        if !self.in_bounds(cx, cy) {
             return None;
         }
-        let here = d[cy as usize * NAV_W + cx as usize];
+        let here = *d.get(cy as usize * self.w + cx as usize)?;
         let mut best = here;
         let mut best_cell: Option<(i32, i32)> = None;
         // Smooth gradient over the reachable neighbours (avoids 8-way banding).
@@ -193,7 +228,7 @@ impl FlowFields {
         for (dx, dy) in [(1, 0), (-1, 0), (0, 1), (0, -1), (1, 1), (1, -1), (-1, 1), (-1, -1)] {
             let nx = cx + dx;
             let ny = cy + dy;
-            if !Walls::in_bounds(nx, ny) {
+            if !self.in_bounds(nx, ny) {
                 continue;
             }
             if dx != 0 && dy != 0 {
@@ -202,7 +237,7 @@ impl FlowFields {
                     continue;
                 }
             }
-            let v = d[ny as usize * NAV_W + nx as usize];
+            let v = d[ny as usize * self.w + nx as usize];
             if v < best {
                 best = v;
                 best_cell = Some((nx, ny));
@@ -239,14 +274,16 @@ fn wanted(g: &Goals) -> u64 {
 
 /// Compute field `i`.
 fn field(i: usize, d: &mut Vec<u16>, g: &Goals) {
-    d.resize(NAV_W * NAV_W, UNREACHABLE);
+    d.resize(g.tiles.len(), UNREACHABLE);
     let bit = 1u8 << (i % MAX_TEAMS);
     let (to, teams) = match i - i % MAX_TEAMS {
         0 => (g.occ, g.present & !bit),
         TO_TEAM => (g.occ, bit),
         TO_REPORT => (g.report, bit),
         TO_EXPLORE => (g.explore, bit),
-        _ => (g.flags, bit),
+        TO_FLAG => (g.flags, bit),
+        TO_SIGHT => (g.sight, bit),
+        _ => (g.edge, 1),
     };
     dial(d, g.tiles, to, teams);
 }
@@ -262,7 +299,7 @@ fn dial(d: &mut [u16], tiles: &[u8], occ: &[u8], enemies: u8) {
             pending += 1;
         }
     }
-    let w = NAV_W as i32;
+    let w = (tiles.len() as f64).sqrt() as i32;
     let mut cur: u32 = 0;
     while pending > 0 {
         let b = cur as usize % NB;
@@ -294,6 +331,8 @@ fn dial(d: &mut [u16], tiles: &[u8], occ: &[u8], enemies: u8) {
                 let mut cost = if diag { DIAG } else { ORTH };
                 if t == 3 {
                     cost *= WIRE_MULT;
+                } else if t == 9 {
+                    cost *= FORD_MULT;
                 }
                 let nd = cur + cost;
                 if nd < d[ni] as u32 && nd < UNREACHABLE as u32 {

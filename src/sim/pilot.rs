@@ -74,6 +74,8 @@ pub fn abilities(kind: Kind) -> &'static [(Button, &'static str)] {
         Kind::Swordsman => &[(Fire, "Sword")],
         Kind::Heavy | Kind::MgNest | Kind::MgTruck => &[(Fire, "Machine gun")],
         Kind::Shotgunner => &[(Fire, "Shotgun")],
+        Kind::Flamer => &[(Fire, "Flamethrower")],
+        Kind::Carrier => &[(Fire, "Let them out")],
         Kind::Medic => &[(Fire, "Pistol"), (Alt, "Heal")],
         Kind::Scout => &[(Fire, "Pistol"), (Alt, "Binoculars")],
         Kind::Rocket => &[(Fire, "Rocket")],
@@ -229,16 +231,16 @@ fn walls_ahead(c: &Ctx, u: &Unit, aim: Vec2) -> Vec<usize> {
         let from = u.pos + aim.perp() * side * s.radius;
         let steps = ((s.range + s.radius) / (CELL * 0.2)) as usize;
         let first = (0..=steps).map(|k| from + aim * k as f32 * CELL * 0.2).find(|p| blocks_move(c.walls.at(*p)));
-        cells.extend(first.map(CollisionGrid::cell_index));
+        cells.extend(first.map(|p| c.cgrid.cell_index(p)));
     }
     cells.sort_unstable();
     cells.dedup();
     cells
 }
 
-fn cut(cell: usize, u: &Unit, ev: &mut Vec<Ev>) {
+fn cut(c: &Ctx, cell: usize, u: &Unit, ev: &mut Vec<Ev>) {
     let dmg = u.kind.stats().wall_damage;
-    ev.push(Ev::Wall { cell: cell as u32, dmg, pos: (cell_center(cell) + u.pos) * 0.5 });
+    ev.push(Ev::Wall { cell: cell as u32, dmg, pos: (cell_center(cell, c.walls.w) + u.pos) * 0.5 });
 }
 
 /// One step of the troop the player controls, in place of think().
@@ -267,12 +269,18 @@ pub(super) fn think(i: usize, c: &Ctx, hands: &Hands, ev: &mut Vec<Ev>) -> Unit 
             n.dir = (t.pos - u.pos).normalize_or(u.dir);
             n.rate = t.pos.distance(u.pos) - s.radius - t.kind.stats().radius;
         }
-    } else {
+    } else if u.kind != Kind::Carrier {
         n.task = TASK_NONE;
     }
     n.target = NONE;
     // `special` and `rate` only mean something for the special ones.
-    n.special = if u.kind.is_special() { (n.special - dt).max(0.0) } else { 0.0 };
+    n.special = if u.kind.is_special() {
+        (n.special - dt).max(0.0)
+    } else if u.kind == Kind::Carrier {
+        n.special
+    } else {
+        0.0
+    };
     if matches!(u.kind, Kind::Flash | Kind::Zeus) {
         n.rate = (n.rate - dt).clamp(0.0, IMP_COOLDOWN);
     }
@@ -282,7 +290,7 @@ pub(super) fn think(i: usize, c: &Ctx, hands: &Hands, ev: &mut Vec<Ev>) -> Unit 
         hear(i, c, &mut n);
         let enemies = c.present & !(1 << u.team);
         if u.kind == Kind::Scout {
-            scout_look(c, &mut n, enemies);
+            scout_look(c, &mut n, enemies, ev);
             n.task = TASK_NONE;
         } else if enemies & !n.intel != 0 {
             let mut checks = 0;
@@ -297,7 +305,7 @@ pub(super) fn think(i: usize, c: &Ctx, hands: &Hands, ev: &mut Vec<Ev>) -> Unit 
         }
     }
 
-    let edge = |p: Vec2| p.clamp(Vec2::splat(s.radius), Vec2::splat(MAP_SIZE - s.radius));
+    let edge = |p: Vec2| p.clamp(Vec2::splat(s.radius), Vec2::splat(c.walls.size() - s.radius));
     if airborne {
         fly(&mut n, edge, dt, ev);
         return n;
@@ -350,7 +358,7 @@ pub(super) fn think(i: usize, c: &Ctx, hands: &Hands, ev: &mut Vec<Ev>) -> Unit 
             let ran_into = travel(i, c, &mut n, desired, true, ev);
             if lunging {
                 if let Some(cell) = ran_into {
-                    cut(cell, &n, ev);
+                    cut(c, cell, &n, ev);
                     n.flash = 1.0;
                 }
                 n.rate -= LUNGE_SPEED * dt;
@@ -434,6 +442,25 @@ pub(super) fn think(i: usize, c: &Ctx, hands: &Hands, ev: &mut Vec<Ev>) -> Unit 
                 n.flags |= F_ENGAGED;
             }
         }
+        Kind::Carrier => {
+            let loaded = u.garrison != EMPTY_GARRISON && u.cap > 0;
+            if hands.on(Button::Fire) && loaded && n.task != carrier::TASK_UNLOAD {
+                n.task = carrier::TASK_UNLOAD;
+                n.rate = (u.cap as f32 / 2.0).max(6.0);
+                n.special = 1.0;
+            }
+            if n.task == carrier::TASK_UNLOAD && loaded {
+                // By the battle's clock, like everything that comes out of it.
+                n.special += c.dt * n.rate;
+                let out = n.special.floor();
+                if out >= 1.0 {
+                    n.special -= out;
+                    ev.push(Ev::Unload { carrier: shooter, count: out as u32 });
+                }
+            } else {
+                n.task = TASK_NONE;
+            }
+        }
         _ => {
             let busy = match u.kind {
                 Kind::Medic => hands.on(Button::Alt) && mend(i, c, &mut n, hands.aim, ev),
@@ -465,8 +492,9 @@ fn gives(pusher: Kind, o: &Unit) -> f32 {
 fn around(c: &Ctx, a: Vec2, b: Vec2, r: f32) -> Vec<u32> {
     let reach = r + Kind::Tank.stats().radius + a.distance(b) + 0.5;
     let ((x0, y0), (x1, y1)) = (Walls::cell_of(a - reach), Walls::cell_of(a + reach));
-    (y0.max(0)..=y1.min(NAV_W as i32 - 1))
-        .flat_map(|y| (x0.max(0)..=x1.min(NAV_W as i32 - 1)).map(move |x| y as usize * NAV_W + x as usize))
+    let w = c.walls.w;
+    (y0.max(0)..=y1.min(w as i32 - 1))
+        .flat_map(|y| (x0.max(0)..=x1.min(w as i32 - 1)).map(move |x| y as usize * w + x as usize))
         .flat_map(|cell| c.cgrid.cell(cell).iter().copied())
         .collect()
 }
@@ -534,7 +562,7 @@ pub(super) fn barge(i: usize, c: &Ctx, next: &mut [Unit]) {
                 }
                 let away = off.try_normalize().unwrap_or(step.normalize_or(Vec2::X));
                 let ro = o.kind.stats().radius;
-                let p = (o.pos + away * (deep.min(most) * give)).clamp(Vec2::splat(ro), Vec2::splat(MAP_SIZE - ro));
+                let p = (o.pos + away * (deep.min(most) * give)).clamp(Vec2::splat(ro), Vec2::splat(c.walls.size() - ro));
                 let p = c.walls.collide(o.pos, outside_buildings(j as usize, c, p, ro), width(o.kind)).0;
                 if !pushed.iter().any(|(k, _)| *k == j) {
                     pushed.push((j, o.pos));
@@ -605,7 +633,7 @@ fn swing(i: usize, c: &Ctx, n: &mut Unit, aim: Vec2, ev: &mut Vec<Ev>) {
         ev.push(Ev::Fire { shooter: i as u32, target });
     }
     if n.kind == Kind::Shardbearer {
-        walls_ahead(c, n, aim).into_iter().for_each(|cell| cut(cell, n, ev));
+        walls_ahead(c, n, aim).into_iter().for_each(|cell| cut(c, cell, n, ev));
     }
 }
 
@@ -720,7 +748,7 @@ fn work(c: &Ctx, n: &mut Unit, hands: &Hands, at: Vec2, ev: &mut Vec<Ev>) -> boo
     } else {
         return false;
     };
-    let under = CollisionGrid::cell_index(at);
+    let under = c.cgrid.cell_index(at);
     if let (Some(tile), 0) = (tile, c.walls.tile[under]) {
         if n.cooldown <= 0.0 && c.cgrid.cell(under).is_empty() {
             ev.push(Ev::Build { cell: under as u32, tile });
@@ -748,10 +776,10 @@ fn damaged_cell(c: &Ctx, n: &Unit, at: Vec2) -> Option<usize> {
     let (cx, cy) = Walls::cell_of(at);
     (-1..=1)
         .flat_map(|y| (-1..=1).map(move |x| (cx + x, cy + y)))
-        .filter(|&(x, y)| Walls::in_bounds(x, y))
-        .map(|(x, y)| y as usize * NAV_W + x as usize)
-        .filter(|&k| c.walls.tile[k] != 0 && c.walls.hp_frac(k) < 0.999 && cell_center(k).distance(n.pos) < WORK_REACH + CELL)
-        .min_by(|a, b| cell_center(*a).distance(at).total_cmp(&cell_center(*b).distance(at)))
+        .filter(|&(x, y)| c.walls.in_bounds(x, y))
+        .map(|(x, y)| y as usize * c.walls.w + x as usize)
+        .filter(|&k| c.walls.tile[k] != 0 && c.walls.hp_frac(k) < 0.999 && cell_center(k, c.walls.w).distance(n.pos) < WORK_REACH + CELL)
+        .min_by(|a, b| cell_center(*a, c.walls.w).distance(at).total_cmp(&cell_center(*b, c.walls.w).distance(at)))
 }
 
 #[cfg(test)]
@@ -973,7 +1001,7 @@ mod tests {
             hold(&mut w, &[button], spot);
             run(&mut w, 0.5);
             assert_eq!(w.walls.at(spot), tile as u8);
-            let cell = CollisionGrid::cell_index(spot);
+            let cell = w.cgrid.cell_index(spot);
             let before = w.walls.hp_frac(cell);
             run(&mut w, 60.0);
             assert!(before < 0.2 && w.walls.hp_frac(cell) > 0.99, "{before} to {}", w.walls.hp_frac(cell));
@@ -1250,7 +1278,7 @@ mod tests {
     /// Letting go hands the troop back to itself, even in mid-air.
     #[test]
     fn fights_on_by_itself_once_let_go() {
-        for kind in Kind::ALL.into_iter().filter(|k| can_control(*k) && !matches!(k, Kind::Scout | Kind::Medic | Kind::Engineer)) {
+        for kind in Kind::ALL.into_iter().filter(|k| can_control(*k) && !matches!(k, Kind::Scout | Kind::Medic | Kind::Engineer | Kind::Carrier)) {
             let mut w = pilot(kind);
             let d = (kind.stats().min_range + 10.0).max(12.0);
             dummies(&mut w, Kind::Infantry, &[HERE + Vec2::X * d]);
