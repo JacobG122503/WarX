@@ -33,7 +33,7 @@ The first build takes a minute or two. After that it's fast.
 | O | Fort |
 | T | Edit: click a troop or drag a box over several to select them, then change them |
 | ` | Duplicate: click a troop to place more just like it |
-| (click only) | Flamethrower, Troop Carrier, Land Mine, Terrain Editor |
+| (click only) | Flamethrower, Troop Carrier, Land Mine, General, Terrain Editor |
 | ⌘Z / Shift+⌘Z (Ctrl+Z / Ctrl+Y) | Undo / redo edits made before the battle |
 | Q / E | Box / Brush placement |
 | Space | Start / pause / resume |
@@ -62,6 +62,52 @@ same way: drag a box and everything inside it is removed.
 Troops spread out over the enemy line rather than all going for the nearest few enemies. They prefer
 enemies straight ahead and ones few others are already fighting, so fronts meet as lines instead of
 wedges.
+
+## How armies fight
+
+Each team has an unseen commander who runs the army as a whole:
+
+- **Gathering.** When the leading troops get far ahead of the rest, they stop and wait for the army
+  to come up level with them before going on. They go as soon as they make contact.
+- **Lanes.** The army spreads across the width of the enemy line instead of funnelling into one spot.
+- **Flanking.** In an army of 40 or more, about one troop in five swings wide around the side of the
+  enemy line while the rest hold it in front, then turns in.
+- **Vehicles** keep pace with their infantry instead of driving ahead alone.
+- **Marching blocks.** Loose foot soldiers far from the enemy fall into square blocks, facing the enemy,
+  and blocks that broke up form again.
+- **Routes** avoid places where the army has been dying, and crowded paths.
+
+Each soldier also looks after itself:
+
+- **Fear.** Near misses and blasts pin troops down: they move slower and shoot worse. Seeing friends die
+  close by can break them. How scary something is depends on the odds around: a troop with many friends
+  nearby and few enemies shrugs off a lot and calms down fast, and one that is outnumbered breaks
+  sooner. In a dense crowd, each loss shakes each troop less. Troops behind sandbags or walls, troops
+  guarding something, and blocks in good order scare less easily.
+- **Running.** Broken troops stop shooting and run for ground that is both a long walk from the enemy
+  and well out of its range, going around the enemy rather than past it. Out of a walled yard, that
+  means back out the gap they came in by, not into the far corner. Once safe, they rally and return.
+- **Cornered.** A broken troop with nowhere to run, or that gets nowhere for a second and a half, turns
+  and fights at full accuracy for 8 seconds before it tries to run again.
+- **Blocks hold together.** A marching block slows down when its troops are pinned, and doesn't lose
+  single troops to fear: it breaks only once most of it is badly scared, and then everyone pinned or
+  worse runs with the rest.
+- **Wounded.** Badly hurt troops go back to a medic if their team has one.
+- **Cover.** Pinned troops, and shooters stuck in the open, move behind sandbags or half walls nearby.
+- **Spacing.** Shooters in a firefight keep a little space from each other.
+- **Range.** Snipers back away from enemies that get too close.
+- **Melee.** Swordsmen and other melee fighters surround their target instead of queueing behind each
+  other.
+- **Steering.** Troops look ahead and step around others before they bump into them.
+
+### General
+
+The **General** steadies every friend within 30 m: they calm down much faster and are much harder to
+pin or break. He stays about 35 m behind the front line, backs away from enemies that get close, and
+up to six of the nearest soldiers stay around him as bodyguards. Medics see to him first. The enemy
+goes for him above anyone else. His .50 pistol kills a soldier in one shot. When he dies, everyone
+within 60 m of him is badly shaken, and for the next 25 seconds his whole side scares about twice as
+easily and calms down at less than half the pace, fading as they get over it.
 
 ## Taking control
 
@@ -94,6 +140,7 @@ their way and stop at walls.
 | Sniper | Rifle | Scope on / off: look further toward the cursor | | |
 | Swordsman | Sword | | | |
 | Medic | Pistol | Hold: heal a friend within 6 m | | |
+| General | .50 pistol: one shot kills a soldier | | | |
 | Scout | Pistol | Binoculars on / off | | |
 | Engineer | Pistol | Hold: repair | Hold: build sandbags | Hold: build a wall |
 | Suicide Bomber | Detonate | | | |
@@ -200,9 +247,11 @@ Presets are stored in `~/Library/Application Support/WarX/presets/`.
   vehicle or emplacement), and drop it on the carrier to load it with that troop. **Carries** in its
   placement options sets how many, and dropping a carrier on a carrier changes that. An empty carrier
   also fills up on the field: troops with a walk of 150 m or more to the enemy and a carrier within
-  50 m on their way get in, up to 10, and it sets off once they're all in. It drives toward the enemy,
-  stops short and lets everyone out the back, then stays there, empty, for its side to use again. If
-  it's shot up before it gets there, it lets them out where it is. Nobody aims at an empty carrier
+  50 m on their way get in, up to 10, and it sets off once they're all in. It drives toward the enemy
+  and stops to let everyone out the back 15 m before it would come within reach of the longest-ranged
+  gun the enemy has (snipers and mortars aside), or 20 m behind the front of its own army, whichever
+  comes first. Then it stays there, empty, for its side to use again. If it comes under fire before
+  it gets there, it lets them out where it is. Nobody aims at an empty carrier
   (blasts still hurt it), and it doesn't keep its side in the battle. An enemy who gets into one takes
   it for their own side. Troops lost in a destroyed carrier count as losses.
 

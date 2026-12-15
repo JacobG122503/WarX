@@ -33,6 +33,21 @@ const FLAG: u32 = 16u;
 // A land mine on the ground.
 const MINE: u32 = 201u;
 const CARRIER: u32 = 22u;
+const GENERAL: u32 = 23u;
+
+// Five-pointed star pointing along +y, outer radius `r` (iq).
+fn sd_star5(p_in: vec2<f32>, r: f32, rf: f32) -> f32 {
+    let k1 = vec2<f32>(0.809016994375, -0.587785252292);
+    let k2 = vec2<f32>(-k1.x, k1.y);
+    var p = vec2<f32>(abs(p_in.x), p_in.y);
+    p -= 2.0 * max(dot(k1, p), 0.0) * k1;
+    p -= 2.0 * max(dot(k2, p), 0.0) * k2;
+    p.x = abs(p.x);
+    p.y -= r;
+    let ba = rf * vec2<f32>(-k1.y, k1.x) - vec2<f32>(0.0, 1.0);
+    let h = clamp(dot(p, ba) / dot(ba, ba), 0.0, r);
+    return length(p - ba * h) * sign(p.y * ba.x - p.x * ba.y);
+}
 
 fn is_truck(kind: u32) -> bool {
     return kind == 19u || kind == 20u || kind == CARRIER;
@@ -220,6 +235,10 @@ fn fs_unit(in: UOut) -> @location(0) vec4<f32> {
         let shade = 0.85 + 0.25 * clamp(-q.y, -1.0, 1.0);
         let c = mix(min(team * 1.1 * shade, vec3<f32>(0.9)), vec3<f32>(0.9), hit * 0.5);
         var o = vec4<f32>(c * a, a);
+        if (kind == GENERAL) {
+            // A gold rim so he stands out in the crowd.
+            o = over(o, vec3<f32>(0.95, 0.72, 0.2), cov(abs(body_d + 0.12) - 0.14, aa) * a);
+        }
         if (flash > 0.5 && kind != 2u) {
             let gl = exp(-dot(q, q) * 2.0) * (flash - 0.5) * 2.0;
             o = vec4<f32>(o.rgb + vec3<f32>(1.2, 0.8, 0.3) * gl, max(o.a, gl * 0.5));
@@ -284,6 +303,9 @@ fn fs_unit(in: UOut) -> @location(0) vec4<f32> {
         bc = mix(bc, team * shade, smoothstep(0.24, 0.19, abs(dot(f, vec2<f32>(0.6, 0.8)) + 0.05)));
     } else if (kind == 11u) {
         bc = mix(team, vec3<f32>(0.10, 0.10, 0.12), 0.55) * shade;
+    } else if (kind == GENERAL) {
+        // A darker dress coat.
+        bc = mix(team, vec3<f32>(0.11, 0.11, 0.08), 0.35) * shade;
     }
     if (kind == 1u) {
         // Ghillie texture on snipers.
@@ -586,6 +608,25 @@ fn fs_unit(in: UOut) -> @location(0) vec4<f32> {
         col = over(col, vec3<f32>(0.25, 0.02, 0.01) + vec3<f32>(1.3, 0.05, 0.02) * blink, cov(length(lp) - 0.09, aa));
         let gl = exp(-dot(lp, lp) * 22.0) * blink * 0.18;
         col = vec4<f32>(col.rgb + vec3<f32>(2.2, 0.2, 0.08) * gl, max(col.a, min(gl, 1.0)));
+    } else if (kind == GENERAL) {
+        // General: gold epaulettes, a big chrome .50 pistol, and a peaked cap
+        // with a gold band and star.
+        for (var k = -1.0; k <= 1.0; k += 2.0) {
+            let ep = sd_box(f - vec2<f32>(-0.08, 0.7 * k), vec2<f32>(0.17, 0.13)) - 0.05;
+            col = over(col, vec3<f32>(0.9, 0.68, 0.18) * (0.85 + 0.3 * clamp(dot(q, L), -1.0, 1.0)), cov(ep, aa));
+        }
+        let pistol = sd_box(f - vec2<f32>(0.74, 0.3), vec2<f32>(0.34, 0.1)) - 0.025;
+        col = over(col, vec3<f32>(0.40, 0.41, 0.44), cov(pistol, aa));
+        col = over(col, vec3<f32>(0.75, 0.76, 0.8), cov(sd_box(f - vec2<f32>(0.78, 0.27), vec2<f32>(0.26, 0.025)), aa));
+        col = muzzle_glow(col, f, vec2<f32>(1.1, 0.3), flash, 0.7);
+        let hp_ = f - vec2<f32>(-0.05, 0.0);
+        let hl = clamp(dot(hp_ / 0.5, L), -1.0, 1.0);
+        let visor = length((f - vec2<f32>(0.3, 0.0)) / vec2<f32>(0.6, 1.0)) - 0.4;
+        col = over(col, vec3<f32>(0.03, 0.03, 0.03), cov(visor, aa));
+        col = over(col, mix(team * 0.4, vec3<f32>(0.08, 0.08, 0.06), 0.5) * (0.8 + 0.45 * hl), cov(length(hp_) - 0.5, aa));
+        col = over(col, vec3<f32>(0.9, 0.68, 0.18), cov(abs(length(hp_) - 0.43) - 0.05, aa));
+        let star = sd_star5(vec2<f32>(hp_.y, hp_.x), 0.24, 0.45);
+        col = over(col, vec3<f32>(1.0, 0.8, 0.25), cov(star, aa));
     } else {
         // Medic: pistol, white helmet with red cross, green aura while healing.
         let healing = (flags & 4u) != 0u;

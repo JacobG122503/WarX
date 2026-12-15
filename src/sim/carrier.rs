@@ -15,10 +15,15 @@ pub const TASK_UNLOAD: u8 = 12;
 pub const TASK_DRIVE: u8 = 13;
 
 /// It stops to let them out once an enemy it can see is this close, or the
-/// walk to the nearest is this short, m.
+/// walk to the nearest is this short, m...
 const DROP_SIGHT: f32 = 40.0;
 const DROP_WALK: u16 = 50;
-/// ...or once it's hit this hard (share of its health left).
+/// ...or it would come within this much of the reach of the enemy's guns
+/// (the longest of them it knows of, snipers aside), m...
+const OUT_OF_REACH: f32 = 15.0;
+/// ...or it's this close behind the front of its own army, m of walking...
+const BEHIND_FRONT: u16 = 20;
+/// ...or it's under fire, or this badly hit (share of its health left)...
 const BAIL: f32 = 0.5;
 /// ...or held up this long on the way, s.
 const STUCK: f32 = 3.0;
@@ -144,14 +149,25 @@ fn drive(c: &Ctx, u: &Unit, n: &mut Unit) -> Vec2 {
         // At the spot a scout saw them: let them look around from here.
         None => fd <= 12,
     };
-    let hurt = u.hp < s.hp * BAIL;
-    if seen || hurt || (way.is_some() && (near || fd == UNREACHABLE)) || n.rate > STUCK {
+    // Never within reach of the enemy's guns, nor out in front of its own army.
+    let reach = (0..MAX_TEAMS).filter(|e| known & (1 << e) != 0).map(|e| c.brain.reach[e]).fold(0.0, f32::max) + OUT_OF_REACH;
+    let in_reach = known != 0 && c.tgrid.nearest(c.units, u.pos, reach, known, false, |_, _| true).0 != NONE;
+    let cmd = &c.command()[team];
+    let own = c.flow.dist_at(team, u.pos);
+    let at_front = toward.is_some() && cmd.led && own != UNREACHABLE && own <= cmd.front.saturating_add(BEHIND_FRONT);
+    let hurt = u.hit > 0.0 || u.hp < s.hp * BAIL;
+    if seen || hurt || in_reach || at_front || (way.is_some() && (near || fd == UNREACHABLE)) || n.rate > STUCK {
         n.task = TASK_UNLOAD;
         n.rate = (u.load() as f32 / UNLOAD_TIME).max(1.0 / UNLOAD_GAP);
         n.special = 1.0;
         return Vec2::ZERO;
     }
     let Some(dir) = way.and_then(|w| c.flow.dir(w, u.pos, c.walls)) else { return Vec2::ZERO };
+    // Not ahead of the army while it gathers.
+    if waits(c, u, fd) {
+        n.rate = 0.0;
+        return Vec2::ZERO;
+    }
     // Going nowhere?
     n.rate = if u.vel.length() < 1.0 { n.rate + c.dt } else { 0.0 };
     dir * s.speed
@@ -504,6 +520,61 @@ mod tests {
         assert!(w.riders.is_empty() && c.team == 0);
         run(&mut w, 2.0);
         assert!(carrier(&w).unwrap().empty_carrier());
+    }
+
+    #[test]
+    fn it_lets_them_out_beyond_the_reach_of_the_enemy_guns_and_lives() {
+        let mut w = World::new();
+        w.place_load = 10;
+        w.place_fill = Kind::Infantry as u8;
+        assert!(w.place(Kind::Carrier, 0, Vec2::new(150.0, 500.0), Vec2::X));
+        let nest = Vec2::new(700.0, 500.0);
+        w.spawn(Kind::MgNest, 1, nest, -Vec2::X);
+        for k in 0..6 {
+            w.spawn(Kind::Infantry, 1, nest + Vec2::new(6.0, k as f32 * 4.0 - 10.0), -Vec2::X);
+        }
+        let mut at = None;
+        for _ in 0..60 * 60 {
+            w.step(1.0 / 60.0);
+            let c = carrier(&w).unwrap();
+            if c.task == TASK_UNLOAD && at.is_none() {
+                at = Some(c.pos);
+            }
+            if at.is_some() && c.empty_carrier() {
+                break;
+            }
+        }
+        let at = at.expect("never let them out");
+        let reach = Kind::MgNest.stats().range;
+        assert!(at.distance(nest) > reach + 5.0, "let out {} m from the nest", at.distance(nest));
+        let c = carrier(&w).expect("blown up");
+        assert!(c.hp > c.kind.stats().hp * 0.9, "hit hard: {}", c.hp);
+    }
+
+    #[test]
+    fn it_keeps_behind_the_front_of_its_army() {
+        let mut w = World::new();
+        w.place_load = 10;
+        w.place_fill = Kind::Infantry as u8;
+        assert!(w.place(Kind::Carrier, 0, Vec2::new(200.0, 500.0), Vec2::X));
+        for k in 0..60 {
+            w.place(Kind::Infantry, 0, Vec2::new(300.0 - (k / 20) as f32 * 3.0, 470.0 + (k % 20) as f32 * 3.0), Vec2::X);
+        }
+        w.spawn(Kind::MgNest, 1, Vec2::new(950.0, 500.0), -Vec2::X);
+        w.units.iter_mut().for_each(|u| u.cooldown = 1e9);
+        let mut at = None;
+        for _ in 0..60 * 60 {
+            w.step(1.0 / 60.0);
+            let c = carrier(&w).unwrap();
+            if c.task == TASK_UNLOAD {
+                let mut xs: Vec<f32> = w.units.iter().filter(|u| u.kind == Kind::Infantry && u.team == 0).map(|u| u.pos.x).collect();
+                xs.sort_by(|a, b| b.total_cmp(a));
+                at = Some((c.pos.x, xs[xs.len() / 10]));
+                break;
+            }
+        }
+        let (x, front) = at.expect("never let them out");
+        assert!(x < front + 5.0, "let out at {x}, the front at {front}");
     }
 
     #[test]

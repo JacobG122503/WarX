@@ -72,7 +72,7 @@ impl World {
             Change::Intel(on) => {
                 for &i in &sel {
                     let u = &mut self.units[i];
-                    if u.kind != Kind::Scout && u.kind != Kind::Flag && u.omni != on {
+                    if !matches!(u.kind, Kind::Scout | Kind::Flag | Kind::Carrier | Kind::Barracks) && u.omni != on {
                         u.omni = on;
                         if !on {
                             u.intel = 0;

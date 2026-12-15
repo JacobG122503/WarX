@@ -3,6 +3,9 @@
 
 use super::walls::{blocks_move, Walls};
 use super::{CELL, MAX_TEAMS, NAV_W};
+
+/// Nav cells along a side of a coarse cell (see `Goals::cost`).
+pub const COARSE: usize = 8;
 use glam::Vec2;
 use rayon::prelude::*;
 use std::sync::{mpsc, Mutex};
@@ -18,7 +21,18 @@ pub const TO_EXPLORE: usize = MAX_TEAMS * 3;
 pub const TO_FLAG: usize = MAX_TEAMS * 4;
 /// To where a team's scouts last saw the enemy.
 pub const TO_SIGHT: usize = MAX_TEAMS * 5;
-const FIELDS: usize = MAX_TEAMS * 6;
+/// To where a team's commander sends its flanking group.
+pub const TO_FLANK: usize = MAX_TEAMS * 6;
+/// To ground out of the enemy's reach, for a team's troops who have had
+/// enough: a long walk from the enemy, and nowhere near them as the crow
+/// flies (see `Goals::near`).
+pub const TO_SAFE: usize = MAX_TEAMS * 7;
+const FIELDS: usize = MAX_TEAMS * 8;
+/// Fields only ever worked out in the background: troops make do without
+/// them until they're there.
+pub const LAZY: u64 = 0xFF << TO_SAFE;
+/// Ground this long a walk from the nearest enemy is out of its reach.
+pub const SAFE: u16 = 110;
 
 pub struct FlowFields {
     /// Nav cells along a side of the map.
@@ -42,6 +56,9 @@ pub struct Goals<'a> {
     pub tiles: &'a [u8],
     /// Per nav cell: teams with troops there.
     pub occ: &'a [u8],
+    /// Per nav cell: teams with anyone there, scouts and all: who will
+    /// look the way up.
+    pub here: &'a [u8],
     /// Per nav cell: teams with troops there who lack news their scouts have.
     pub report: &'a [u8],
     /// Per nav cell: teams for whom this is unscouted ground.
@@ -50,6 +67,14 @@ pub struct Goals<'a> {
     pub flags: &'a [u8],
     /// Per nav cell: teams whose scouts last saw the enemy there.
     pub sight: &'a [u8],
+    /// Per nav cell: teams whose flanking group goes there.
+    pub flank: &'a [u8],
+    /// Per team and coarse cell (`COARSE` nav cells a side): extra cost of
+    /// walking through, for the team's own field; and coarse cells a side.
+    pub cost: &'a [u8],
+    pub cw: usize,
+    /// Per coarse cell: teams with an enemy close by as the crow flies.
+    pub near: &'a [u8],
 }
 
 /// A background job's own copy of the maps in `Goals`.
@@ -57,10 +82,14 @@ pub struct Goals<'a> {
 struct Map {
     tiles: Vec<u8>,
     occ: Vec<u8>,
+    here: Vec<u8>,
     report: Vec<u8>,
     explore: Vec<u8>,
     flags: Vec<u8>,
     sight: Vec<u8>,
+    flank: Vec<u8>,
+    cost: Vec<u8>,
+    near: Vec<u8>,
 }
 
 /// Fields being computed on other threads while the battle goes on.
@@ -76,7 +105,18 @@ struct Job {
 
 /// How many steps a background job gets, on a map no bigger than the least
 /// one. Bigger maps give it longer, in proportion.
-const JOB_STEPS: u32 = 4;
+const JOB_STEPS: u32 = 12;
+
+/// Background jobs get threads of their own, so the troops' thinking never
+/// waits for routes to be worked out.
+fn pool() -> &'static rayon::ThreadPool {
+    static POOL: std::sync::OnceLock<rayon::ThreadPool> = std::sync::OnceLock::new();
+    POOL.get_or_init(|| rayon::ThreadPoolBuilder::new().num_threads(2).thread_name(|_| "routes".into()).build().expect("route threads"))
+}
+
+/// How much further a field goes than the last troop that follows it,
+/// about a meter each: room to move before the next one is ready.
+const MARGIN: u32 = 80;
 
 const ORTH: u32 = 2;
 const DIAG: u32 = 3;
@@ -124,15 +164,15 @@ impl FlowFields {
 
     /// Extra fields in `want` that can't be followed yet, or teams new to the battle.
     pub fn lacks(&self, want: u64, present: u8) -> bool {
-        want & !self.ready != 0 || present & !self.present != 0
+        want & !LAZY & !self.ready != 0 || present & !self.present != 0
     }
 
     /// Compute the fields these goals call for that aren't there yet, now.
     pub fn fill(&mut self, g: &Goals) {
         // A job under way is about fields that are there already.
-        let fields = wanted(g) & !(self.ready | self.present as u64);
-        self.dist.par_iter_mut().enumerate().filter(|(i, _)| fields & (1 << i) != 0).for_each(|(i, d)| field(i, d, g));
-        self.ready |= g.want;
+        let fields = wanted(g) & !(self.ready | self.present as u64) & !LAZY;
+        compute(&mut self.dist, fields, g);
+        self.ready |= g.want & !LAZY;
         self.present |= g.present;
     }
 
@@ -145,30 +185,39 @@ impl FlowFields {
         let copies = [
             (&mut map.tiles, g.tiles, true),
             (&mut map.occ, g.occ, true),
+            (&mut map.here, g.here, true),
             (&mut map.report, g.report, (g.want >> TO_REPORT) & 0xFF != 0),
             (&mut map.explore, g.explore, (g.want >> TO_EXPLORE) & 0xFF != 0),
             (&mut map.flags, g.flags, (g.want >> TO_FLAG) & 0xFF != 0),
             (&mut map.sight, g.sight, (g.want >> TO_SIGHT) & 0xFF != 0),
+            (&mut map.flank, g.flank, (g.want >> TO_FLANK) & 0xFF != 0),
+            (&mut map.cost, g.cost, true),
+            (&mut map.near, g.near, g.want & LAZY != 0),
         ];
         for (to, from, _) in copies.into_iter().filter(|c| c.2) {
             to.clear();
             to.extend_from_slice(from);
         }
-        let (want, present) = (g.want, g.present);
+        let (want, present, cw) = (g.want, g.present, g.cw);
         let (send, done) = mpsc::channel();
-        rayon::spawn(move || {
+        pool().spawn(move || {
             let m = &map;
             let g = Goals {
                 want,
                 present,
                 tiles: &m.tiles,
                 occ: &m.occ,
+                here: &m.here,
                 report: &m.report,
                 explore: &m.explore,
                 flags: &m.flags,
                 sight: &m.sight,
+                flank: &m.flank,
+                cost: &m.cost,
+                cw,
+                near: &m.near,
             };
-            dist.par_iter_mut().enumerate().filter(|(i, _)| fields & (1 << i) != 0).for_each(|(i, d)| field(i, d, &g));
+            compute(&mut dist, fields, &g);
             // Nobody is waiting if the battle was thrown away meanwhile.
             let _ = send.send((map, dist));
         });
@@ -265,27 +314,109 @@ fn wanted(g: &Goals) -> u64 {
     g.want | g.present as u64
 }
 
-/// Compute field `i`.
-fn field(i: usize, d: &mut Vec<u16>, g: &Goals) {
+/// Compute `fields` (bit each) into `dist`. The ways to safety last: they go
+/// by the teams' own fields.
+fn compute(dist: &mut [Vec<u16>], fields: u64, g: &Goals) {
+    let (head, safe) = dist.split_at_mut(TO_SAFE);
+    head.par_iter_mut().enumerate().filter(|(i, _)| fields & (1 << i) != 0).for_each(|(i, d)| field(i, d, g, &[], &[]));
+    if fields & LAZY != 0 {
+        let head = &*head;
+        let close = close_by(g.here, g.w(), CLOSE);
+        safe.par_iter_mut()
+            .enumerate()
+            .filter(|(k, _)| fields & (1 << (TO_SAFE + k)) != 0)
+            .for_each(|(k, d)| field(TO_SAFE + k, d, g, &head[k], &close));
+    }
+}
+
+/// Nobody runs for safety past an enemy closer than this, in nav cells.
+const CLOSE: usize = 2;
+
+/// Per nav cell: teams with anyone within `r` cells, either way.
+fn close_by(here: &[u8], w: usize, r: usize) -> Vec<u8> {
+    if here.len() != w * w || w == 0 {
+        return Vec::new();
+    }
+    let mut across = vec![0u8; w * w];
+    across.par_chunks_mut(w).zip(here.par_chunks(w)).for_each(|(o, h)| {
+        for x in 0..w {
+            o[x] = h[x.saturating_sub(r)..(x + r + 1).min(w)].iter().fold(0, |a, b| a | b);
+        }
+    });
+    let mut out = vec![0u8; w * w];
+    out.par_chunks_mut(w).enumerate().for_each(|(y, o)| {
+        for yy in y.saturating_sub(r)..(y + r + 1).min(w) {
+            for (o, a) in o.iter_mut().zip(&across[yy * w..(yy + 1) * w]) {
+                *o |= a;
+            }
+        }
+    });
+    out
+}
+
+/// Compute field `i`. For a way to safety: `own`, the team's own field, and
+/// `close`, see `close_by`.
+fn field(i: usize, d: &mut Vec<u16>, g: &Goals, own: &[u16], close: &[u8]) {
     d.resize(g.tiles.len(), UNREACHABLE);
-    let bit = 1u8 << (i % MAX_TEAMS);
-    let (to, teams) = match i - i % MAX_TEAMS {
+    let t = i % MAX_TEAMS;
+    let bit = 1u8 << t;
+    let kind = i - t;
+    // Who follows it: everyone else, for the way to one team; otherwise
+    // the one team.
+    let users = if kind == TO_TEAM { g.present & !bit } else { bit };
+    // A team's own ways go around crowds and killing grounds.
+    let cells = g.cw * g.cw;
+    let extra = ((kind == 0 || kind == TO_SAFE) && g.cost.len() >= cells * MAX_TEAMS && cells > 0).then(|| (&g.cost[t * cells..(t + 1) * cells], g.cw));
+    if kind == TO_SAFE {
+        if own.len() != d.len() {
+            d.fill(UNREACHABLE);
+            return;
+        }
+        let (cw, near) = (g.cw, g.near);
+        let w = g.w();
+        let far = |i: usize| near.get((i / w / COARSE) * cw + (i % w) / COARSE).is_none_or(|n| n & bit == 0);
+        // Not past the enemy, either.
+        let past = |i: usize| close.get(i).is_some_and(|c| c & !bit != 0);
+        dial(d, g.tiles, |i| own[i] >= SAFE && !blocks_move(g.tiles[i]) && far(i), past, extra, (g.here, users));
+        return;
+    }
+    let (to, teams) = match kind {
         0 => (g.occ, g.present & !bit),
         TO_TEAM => (g.occ, bit),
         TO_REPORT => (g.report, bit),
         TO_EXPLORE => (g.explore, bit),
         TO_FLAG => (g.flags, bit),
-        _ => (g.sight, bit),
+        TO_SIGHT => (g.sight, bit),
+        _ => (g.flank, bit),
     };
-    dial(d, g.tiles, to, teams);
+    dial(d, g.tiles, |i| to.get(i).is_some_and(|m| m & teams != 0), |_| false, extra, (g.here, users));
 }
 
-fn dial(d: &mut [u16], tiles: &[u8], occ: &[u8], enemies: u8) {
+impl Goals<'_> {
+    /// Nav cells along a side of the map.
+    fn w(&self) -> usize {
+        (self.tiles.len() as f64).sqrt() as usize
+    }
+}
+
+/// Distances out from every cell `from` picks, never into one `shut` picks, as
+/// far as `MARGIN` past the last cell with any of `users` in `here` (or the
+/// whole map, if some of them can't get there).
+fn dial(
+    d: &mut [u16],
+    tiles: &[u8],
+    from: impl Fn(usize) -> bool,
+    shut: impl Fn(usize) -> bool,
+    extra: Option<(&[u8], usize)>,
+    (here, users): (&[u8], u8),
+) {
     d.fill(UNREACHABLE);
+    let mut left = if here.len() == d.len() { here.iter().filter(|&&h| h & users != 0).count() } else { usize::MAX };
+    let mut stop = u32::MAX;
     let mut buckets: [Vec<u32>; NB] = Default::default();
     let mut pending = 0usize;
-    for (i, &m) in occ.iter().enumerate() {
-        if m & enemies != 0 {
+    for i in 0..d.len() {
+        if from(i) {
             d[i] = 0;
             buckets[0].push(i as u32);
             pending += 1;
@@ -293,12 +424,18 @@ fn dial(d: &mut [u16], tiles: &[u8], occ: &[u8], enemies: u8) {
     }
     let w = (tiles.len() as f64).sqrt() as i32;
     let mut cur: u32 = 0;
-    while pending > 0 {
+    while pending > 0 && cur <= stop {
         let b = cur as usize % NB;
         while let Some(c) = buckets[b].pop() {
             pending -= 1;
             if d[c as usize] as u32 != cur {
                 continue;
+            }
+            if here.get(c as usize).is_some_and(|&h| h & users != 0) {
+                left -= 1;
+                if left == 0 {
+                    stop = cur + MARGIN;
+                }
             }
             let cx = c as i32 % w;
             let cy = c as i32 / w;
@@ -310,7 +447,7 @@ fn dial(d: &mut [u16], tiles: &[u8], occ: &[u8], enemies: u8) {
                 }
                 let ni = (ny * w + nx) as usize;
                 let t = tiles[ni];
-                if blocks_move(t) {
+                if blocks_move(t) || shut(ni) {
                     continue;
                 }
                 let diag = dx != 0 && dy != 0;
@@ -325,6 +462,10 @@ fn dial(d: &mut [u16], tiles: &[u8], occ: &[u8], enemies: u8) {
                     cost *= WIRE_MULT;
                 } else if t == 9 {
                     cost *= FORD_MULT;
+                }
+                if let Some((more, cw)) = extra {
+                    // (At most 3 more, so edges stay shorter than NB.)
+                    cost += more[(ny as usize / COARSE) * cw + nx as usize / COARSE].min(3) as u32;
                 }
                 let nd = cur + cost;
                 if nd < d[ni] as u32 && nd < UNREACHABLE as u32 {

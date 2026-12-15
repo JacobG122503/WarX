@@ -262,6 +262,33 @@ pub fn lineup(world: &mut World) {
     }
 }
 
+/// Two led armies, each with a General: one wide, strung out with its
+/// fastest troops ahead; one narrow and deep. Sandbags in between.
+pub fn generals(world: &mut World) {
+    world.clear_all();
+    let m = Vec2::splat(MAP_SIZE * 0.5);
+    let (a, b) = (m - Vec2::new(200.0, 0.0), m + Vec2::new(200.0, 0.0));
+    // Red: a wide line, swordsmen far ahead, tanks, medics, the General behind.
+    fill_rect(world, Kind::Infantry, 0, a + Vec2::new(-10.0, -110.0), a + Vec2::new(10.0, 110.0), 2.2, Vec2::X);
+    fill_rect(world, Kind::Swordsman, 0, a + Vec2::new(70.0, -30.0), a + Vec2::new(80.0, 30.0), 2.0, Vec2::X);
+    fill_rect(world, Kind::Tank, 0, a + Vec2::new(20.0, -60.0), a + Vec2::new(24.0, 60.0), 30.0, Vec2::X);
+    fill_rect(world, Kind::Medic, 0, a + Vec2::new(-24.0, -60.0), a + Vec2::new(-20.0, 60.0), 6.0, Vec2::X);
+    world.spawn(Kind::General, 0, a - Vec2::new(40.0, 0.0), Vec2::X);
+    // Blue: narrow and deep, snipers and rockets at the back.
+    fill_rect(world, Kind::Infantry, 1, b + Vec2::new(-20.0, -45.0), b + Vec2::new(20.0, 45.0), 2.2, -Vec2::X);
+    fill_rect(world, Kind::Sniper, 1, b + Vec2::new(30.0, -40.0), b + Vec2::new(36.0, 40.0), 3.0, -Vec2::X);
+    fill_rect(world, Kind::Rocket, 1, b + Vec2::new(24.0, -20.0), b + Vec2::new(27.0, 20.0), 2.5, -Vec2::X);
+    fill_rect(world, Kind::Medic, 1, b + Vec2::new(40.0, -30.0), b + Vec2::new(42.0, 30.0), 6.0, -Vec2::X);
+    world.spawn(Kind::General, 1, b + Vec2::new(55.0, 0.0), -Vec2::X);
+    // Cover in no man's land.
+    for k in 0..4 {
+        let x = m.x - 60.0 + k as f32 * 40.0;
+        let y = m.y - 90.0 + (k % 2) as f32 * 60.0;
+        world.walls.paint_line(Vec2::new(x, y), Vec2::new(x, y + 50.0), 1.0, crate::sim::Tile::Sandbag);
+    }
+    world.recount();
+}
+
 /// Generated land with an army on each side of it.
 pub fn terrain_armies(world: &mut World) {
     let m = world.size() * 0.5;

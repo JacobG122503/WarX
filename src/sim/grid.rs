@@ -5,6 +5,7 @@ use super::kinds::Kind;
 use super::world::Unit;
 use super::{CELL, MAX_TEAMS, NONE};
 use glam::Vec2;
+use rayon::prelude::*;
 
 /// Buckets of unit indices by key, filled by a counting sort that only ever
 /// touches the keys in use.
@@ -67,6 +68,13 @@ impl Buckets {
         }
     }
 
+    /// Where `key`'s units are in `items`.
+    #[inline]
+    fn span(&self, key: usize) -> std::ops::Range<usize> {
+        let [s, n] = self.spans[self.slot[key] as usize];
+        s as usize..(s + n) as usize
+    }
+
     #[inline]
     fn get(&self, key: usize) -> &[u32] {
         let [s, n] = self.spans[self.slot[key] as usize];
@@ -80,14 +88,21 @@ pub struct CollisionGrid {
     w: usize,
     buckets: Buckets,
     keys: Vec<u32>,
+    /// What crowding needs of each unit, packed in the same order as the
+    /// buckets: pushing through a crowd reads these one after another
+    /// instead of hopping all over the unit list.
+    bodies: Vec<Body>,
     /// Team bitmask per nav cell: where armies march to.
     pub occ: Vec<u8>,
+    /// Team bitmask per nav cell: anyone at all, scouts and empty carriers
+    /// too.
+    pub here: Vec<u8>,
 }
 
 impl CollisionGrid {
     /// For a map `w` nav cells on a side.
     pub fn new(w: usize) -> Self {
-        Self { w, buckets: Buckets::new(w * w), keys: Vec::new(), occ: vec![0; w * w] }
+        Self { w, buckets: Buckets::new(w * w), keys: Vec::new(), bodies: Vec::new(), occ: vec![0; w * w], here: vec![0; w * w] }
     }
 
     #[inline]
@@ -100,19 +115,27 @@ impl CollisionGrid {
 
     /// `scouts`: whether they count as occupying their cell.
     pub fn build(&mut self, units: &[Unit], scouts: bool) {
-        let occ = &mut self.occ;
-        self.buckets.clear(|k| occ[k] = 0);
+        let (occ, here) = (&mut self.occ, &mut self.here);
+        self.buckets.clear(|k| (occ[k], here[k]) = (0, 0));
         self.keys.clear();
         for u in units {
             let k = self.cell_index(u.pos) as u32;
             self.keys.push(k);
             self.buckets.count(k);
+            self.here[k as usize] |= 1 << u.team;
             // Nor is an empty carrier anywhere to march on.
             if (scouts || u.kind != Kind::Scout) && !u.empty_carrier() {
                 self.occ[k as usize] |= 1 << u.team;
             }
         }
         self.buckets.fill(&self.keys);
+        let items = &self.buckets.items;
+        self.bodies.resize(items.len(), Body::default());
+        self.bodies.par_chunks_mut(4096).zip(items.par_chunks(4096)).for_each(|(b, is)| {
+            for (b, &i) in b.iter_mut().zip(is) {
+                *b = Body::of(i as usize, &units[i as usize]);
+            }
+        });
     }
 
     #[inline]
@@ -120,10 +143,55 @@ impl CollisionGrid {
         self.buckets.get(idx)
     }
 
+    /// The bodies in nav cell `idx`.
+    #[inline]
+    pub fn bodies(&self, idx: usize) -> &[Body] {
+        &self.bodies[self.buckets.span(idx)]
+    }
+
     /// The units in nav cell (`x`, `y`), which must be on the map.
     #[inline]
     pub fn at(&self, x: i32, y: i32) -> &[u32] {
         self.buckets.get(y as usize * self.w + x as usize)
+    }
+}
+
+/// One unit, as far as bumping into it goes.
+#[derive(Clone, Copy, Default)]
+pub struct Body {
+    pub pos: Vec2,
+    pub vel: Vec2,
+    pub radius: f32,
+    /// How hard it is to push aside (see `firmness`).
+    pub firm: f32,
+    pub index: u32,
+    pub team: u8,
+    /// `VEHICLE` | `FIXED`.
+    pub bits: u8,
+}
+
+impl Body {
+    pub const VEHICLE: u8 = 1;
+    /// A nest, a flag, barracks: never moves.
+    pub const FIXED: u8 = 2;
+
+    fn of(i: usize, u: &Unit) -> Self {
+        let k = u.kind;
+        Self {
+            pos: u.pos,
+            vel: u.vel,
+            radius: k.stats().radius,
+            firm: super::world::firmness(u),
+            index: i as u32,
+            team: u.team,
+            bits: if k.is_vehicle() { Self::VEHICLE } else { 0 } | if k.is_static() { Self::FIXED } else { 0 },
+        }
+    }
+
+    /// Standing still (see `stands`).
+    #[inline]
+    pub fn stands(&self) -> bool {
+        self.vel.length_squared() < 0.2
     }
 }
 

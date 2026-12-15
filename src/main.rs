@@ -648,6 +648,7 @@ fn screenshot(args: &[String]) {
         "carriers" => scenarios::carriers_test(&mut game.world),
         "rides" => scenarios::rides_test(&mut game.world),
         "lineup" => scenarios::lineup(&mut game.world),
+        "generals" => scenarios::generals(&mut game.world),
         "terrain" => {
             let seed = arg_value(args, "--seed").and_then(|v| v.parse().ok()).unwrap_or(7);
             let size = arg_value(args, "--size").and_then(|v| v.parse().ok()).unwrap_or(760.0);

@@ -10,6 +10,7 @@ use super::flow::{FlowFields, TO_SIGHT, UNREACHABLE};
 use super::grid::TargetGrid;
 use super::kinds::Kind;
 use super::walls::{blocks_move, Walls};
+use super::world::command::{bend, block_pace, Command, BLOCK_BREAKS};
 use super::world::{nearest_enemy_army, Unit, F_CONTACT, F_ENGAGED, F_HEALING, F_HOLD};
 use super::{MAX_TEAMS, NONE};
 use glam::Vec2;
@@ -66,6 +67,10 @@ pub struct Squad {
     /// Seconds spent behind a block that is fighting.
     pub stalled: f32,
     pub broken: bool,
+    /// How scared its troops are, on the whole; and whether that is what
+    /// broke it.
+    pub fear: f32,
+    pub routed: bool,
 }
 
 /// How near an enemy gets before the troops go for them.
@@ -95,9 +100,24 @@ struct Tally {
     healing: u32,
     holding: u32,
     in_place: u32,
+    fear: f32,
     known: u8,
     /// Someone in it has heard where scouts saw the enemy.
     heard: bool,
+}
+
+impl Tally {
+    fn add(&mut self, o: &Tally) {
+        self.count += o.count;
+        self.contact += o.contact;
+        self.engaged += o.engaged;
+        self.healing += o.healing;
+        self.holding += o.holding;
+        self.in_place += o.in_place;
+        self.fear += o.fear;
+        self.known |= o.known;
+        self.heard |= o.heard;
+    }
 }
 
 #[derive(Default)]
@@ -124,6 +144,10 @@ pub struct Field<'a> {
     /// Per team: the word from its scouts its troops must have heard to go
     /// where they saw the enemy (u16::MAX: nowhere to go).
     pub sight_from: [u16; MAX_TEAMS],
+    /// Per team: while its army gathers, blocks this short a walk from the
+    /// enemy wait for the rest (0: go on).
+    pub hold: [u16; MAX_TEAMS],
+    pub command: &'a [Command; MAX_TEAMS],
 }
 
 /// Block lookup by position, so a block only checks the ones near it.
@@ -163,22 +187,34 @@ pub fn update(squads: &mut Vec<Squad>, f: &Field) {
     if squads.iter().all(|q| q.broken) {
         return;
     }
-    let mut tally = vec![Tally::default(); squads.len()];
-    for u in f.units {
-        if u.squad == NONE {
-            continue;
-        }
-        let q = &squads[u.squad as usize];
-        let t = &mut tally[u.squad as usize];
-        t.count += 1;
-        t.known |= u.known();
-        t.heard |= u.heard >= f.sight_from[u.team as usize];
-        t.contact += (u.flags & F_CONTACT != 0) as u32;
-        t.engaged += (u.flags & F_ENGAGED != 0) as u32;
-        t.healing += (u.flags & F_HEALING != 0) as u32;
-        t.holding += (u.flags & F_HOLD != 0) as u32;
-        t.in_place += ((q.pos + u.slot).distance_squared(u.pos) < (q.spacing * 1.5).powi(2)) as u32;
-    }
+    // Each block's members, counted a chunk of the army at a time.
+    let tally = f
+        .units
+        .par_chunks(16384)
+        .map(|units| {
+            let mut tally = vec![Tally::default(); squads.len()];
+            for u in units.iter().filter(|u| u.squad != NONE) {
+                let q = &squads[u.squad as usize];
+                let t = &mut tally[u.squad as usize];
+                t.count += 1;
+                t.fear += u.fear;
+                t.known |= u.known();
+                t.heard |= u.heard >= f.sight_from[u.team as usize];
+                t.contact += (u.flags & F_CONTACT != 0) as u32;
+                t.engaged += (u.flags & F_ENGAGED != 0) as u32;
+                t.healing += (u.flags & F_HEALING != 0) as u32;
+                t.holding += (u.flags & F_HOLD != 0) as u32;
+                t.in_place += ((q.pos + u.slot).distance_squared(u.pos) < (q.spacing * 1.5).powi(2)) as u32;
+            }
+            tally
+        })
+        .reduce_with(|mut a, b| {
+            for (a, b) in a.iter_mut().zip(&b) {
+                a.add(b);
+            }
+            a
+        })
+        .unwrap_or_else(|| vec![Tally::default(); squads.len()]);
 
     let mut groups: HashMap<u32, Group> = HashMap::new();
     for (q, t) in squads.iter_mut().zip(&tally) {
@@ -197,6 +233,10 @@ pub fn update(squads: &mut Vec<Squad>, f: &Field) {
         q.fd = f.flow.dist_at(q.way.unwrap_or(q.team as usize), q.pos);
         let n = t.count as f32;
         let s = q.kind.stats();
+        q.fear = if t.count > 0 { t.fear / n } else { 0.0 };
+        if !q.broken && q.fear >= BLOCK_BREAKS {
+            (q.broken, q.routed) = (true, true);
+        }
         if !q.broken {
             // Melee troops charge together; shooters only scatter when overrun.
             let limit = if s.melee { 0.1 } else { 0.25 };
@@ -291,16 +331,23 @@ fn march(i: usize, q: &Squad, t: &Tally, g: &Group, squads: &[Squad], near: &Nea
     }
 
     let mut want = Vec2::ZERO;
-    if let Some(way) = q.way.filter(|_| !q.halted && !support_waits(q, f)) {
+    let hold = f.hold[q.team as usize];
+    let gathering = hold > 0 && q.fd < hold && !q.engaged;
+    if let Some(way) = q.way.filter(|_| !q.halted && !gathering && !support_waits(q, f)) {
         let speed = q.kind.stats().speed;
         // Slow down for troops that fell behind, but never stop for them.
         let in_place = t.in_place as f32 / t.count.max(1) as f32;
-        let pace = speed * PACE * (0.35 + 0.65 * (in_place / 0.7).min(1.0));
+        let pace = speed * PACE * (0.35 + 0.65 * (in_place / 0.7).min(1.0)) * block_pace(q);
         let own = if q.fd == UNREACHABLE {
             // Shut in: go up to the wall facing the enemy and stand there.
             toward.filter(|d| clear_ahead(q, *d, f.walls, 1.5))
         } else {
-            f.flow.dir(way, q.pos, f.walls)
+            // Keeping its place across the army's line.
+            f.flow.dir(way, q.pos, f.walls).map(|d| {
+                // Only out in the open: going around a wall comes first.
+                let bent = bend(&f.command[q.team as usize], q.pos, d, q.fd);
+                if bent == d || clear_ahead(q, bent, f.walls, 7.0) { bent } else { d }
+            })
         };
         if let Some(own) = own {
             let in_step = g.dir != Vec2::ZERO && own.dot(g.dir) > 0.5 && clear_ahead(q, g.dir, f.walls, 7.0);

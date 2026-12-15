@@ -2,6 +2,8 @@
 
 #[path = "carrier.rs"]
 mod carrier;
+#[path = "command.rs"]
+pub mod command;
 #[path = "edit.rs"]
 pub mod edit;
 #[path = "hazards.rs"]
@@ -12,17 +14,18 @@ mod lastseen;
 pub mod pilot;
 pub use carrier::{HOLDS, TASK_UNLOAD};
 pub use hazards::Mine;
+use command::*;
 #[path = "trucks.rs"]
 mod trucks;
 #[path = "zeus.rs"]
 mod zeus;
 
-use super::flow::{FlowFields, Goals, TO_EXPLORE, TO_FLAG, TO_REPORT, TO_SIGHT, TO_TEAM, UNREACHABLE};
+use super::flow::{FlowFields, Goals, COARSE, SAFE, TO_EXPLORE, TO_FLAG, TO_FLANK, TO_REPORT, TO_SAFE, TO_SIGHT, TO_TEAM, UNREACHABLE};
 use super::fx::{Decal, Fx, PKind, Particle, Tracer, MAX_TRACERS};
-use super::grid::{CollisionGrid, TargetGrid, Verdict};
+use super::grid::{Body, CollisionGrid, TargetGrid, Verdict};
 use super::kinds::{Kind, KIND_COUNT};
 use super::squads::{self, Squad};
-use super::walls::{blocks_los, blocks_move, is_defense, is_terrain, Walls};
+use super::walls::{blocks_los, blocks_move, is_defense, is_low_cover, is_terrain, Walls};
 use super::{CELL, MAP_SIZE, MAX_TEAMS, MAX_UNITS, NAV_W, NONE, TEAM_COLORS};
 use glam::Vec2;
 use rayon::prelude::*;
@@ -123,6 +126,17 @@ pub struct Unit {
     pub aboard: u8,
     /// The carrier it's on its way to get into (a unit index), or NONE.
     pub ride: u32,
+    /// How shaken it is: pinned down from `PINNED`, falls back from `BROKEN`.
+    pub fear: f32,
+    /// What its army has it do (ROLE_*), and how it's holding up (MOOD_*).
+    pub role: u8,
+    pub mood: u8,
+    /// Bodyguards: the General they keep close to (a unit index), or NONE.
+    pub lead: u32,
+    /// Where it's headed for cover or a medic, or NO_SPOT.
+    pub spot: Vec2,
+    /// Seconds it still fights on with nowhere to run (MOOD_DESPERATE).
+    pub nerve: f32,
     /// How it looked before the last update, to draw frames in between.
     pub was: Look,
 }
@@ -206,6 +220,8 @@ const PELLETS: usize = 9;
 const PELLET_SPREAD: f32 = 0.15;
 /// Shotgunners keep walking as they fire, until this share of their range.
 const SHOTGUN_TO: f32 = 0.4;
+/// Snipers back away from enemies within this share of their range.
+const KITE: f32 = 0.3;
 
 /// `slot` of a troop that has no place of its own to stand watch yet.
 const NO_POST: Vec2 = Vec2::splat(-1000.0);
@@ -333,6 +349,7 @@ pub fn muzzle_offset(kind: Kind) -> (f32, f32) {
         Kind::Swordsman => (1.8, 0.55),
         Kind::Heavy => (1.75, 0.25),
         Kind::Medic | Kind::Scout => (0.95, 0.28),
+        Kind::General => (1.05, 0.3),
         Kind::Tank => (1.95, 0.0),
         Kind::Rocket => (1.7, 0.45),
         Kind::Engineer => (1.1, 0.28),
@@ -412,6 +429,7 @@ fn attack_sound(kind: Kind) -> SoundKind {
         Kind::Sniper => SoundKind::Sniper,
         Kind::Heavy => SoundKind::Lmg,
         Kind::Medic | Kind::Scout => SoundKind::Pistol,
+        Kind::General => SoundKind::Sniper,
         Kind::Swordsman => SoundKind::Clash,
         Kind::Infantry => SoundKind::Rifle,
         Kind::Tank => SoundKind::Cannon,
@@ -668,6 +686,8 @@ pub struct World {
     report_occ: Vec<u8>,
     explore_occ: Vec<u8>,
     flag_occ: Vec<u8>,
+    /// What each side's commander makes of the battle.
+    brain: Brain,
 }
 
 struct Ctx<'a> {
@@ -703,6 +723,7 @@ struct Ctx<'a> {
     /// See `World::grain`.
     grain: f32,
     tick: u64,
+    brain: &'a Brain,
 }
 
 impl Default for World {
@@ -784,6 +805,7 @@ impl World {
             report_occ: Vec::new(),
             explore_occ: Vec::new(),
             flag_occ: Vec::new(),
+            brain: Brain::default(),
         };
         w.resize(NAV_W);
         w
@@ -886,6 +908,12 @@ impl World {
             heard: 0,
             aboard: 0,
             ride: NONE,
+            fear: 0.0,
+            role: ROLE_LINE,
+            mood: MOOD_STEADY,
+            lead: NONE,
+            spot: NO_SPOT,
+            nerve: 0.0,
             was: Look { pos, dir, hull: dir.to_angle(), flash: 0.0, hit: 0.0 },
         }
     }
@@ -1351,6 +1379,7 @@ impl World {
         self.tick = 0;
         self.flow_timer = 0.0;
         self.scouted.fill(f32::MIN);
+        self.brain = Brain::default();
         self.recount();
     }
 
@@ -1382,6 +1411,7 @@ impl World {
         self.barracks.clear();
         self.flags.clear();
         self.carriers.clear();
+        self.brain.generals.clear();
         // Scouts are summed apart: their army isn't where they are.
         let mut sums = [[Vec2::ZERO; 2]; MAX_TEAMS];
         // Nor are empty carriers anybody's army.
@@ -1401,6 +1431,9 @@ impl World {
             }
             if u.kind == Kind::Carrier {
                 self.carriers.push(i as u32);
+            }
+            if u.kind == Kind::General {
+                self.brain.generals.push(i as u32);
             }
         }
         self.present = 0;
@@ -1475,6 +1508,10 @@ impl World {
         self.stamp_barracks();
         self.count_attackers();
         self.find_rides();
+        self.rally();
+        if self.tick % 15 == 3 {
+            self.command(dt * 15.0);
+        }
         if self.tick % 15 == 1 {
             self.raise_alarms();
         }
@@ -1485,21 +1522,27 @@ impl World {
         self.flow.tick();
         self.flow_timer -= dt;
         let walls_changed = self.walls.version != self.flow_walls_version;
-        let want = self.tally_intel();
+        let want = self.tally_intel() | self.brain_fields();
         let lacks = self.flow.lacks(want, self.present);
         let due = self.flow_timer <= 0.0 || (walls_changed && self.flow_timer < 0.25);
         if lacks || (due && !self.flow.busy()) {
             self.mark_goals(want);
             self.mark_more_goals(want);
+            self.mark_brain_goals(want);
             let goals = Goals {
                 want,
                 present: self.present,
                 tiles: &self.walls.tile,
                 occ: &self.cgrid.occ,
+                here: &self.cgrid.here,
                 report: &self.report_occ,
                 explore: &self.explore_occ,
                 flags: &self.flag_occ,
                 sight: &self.sight_occ,
+                flank: &self.brain.flank_occ,
+                cost: &self.brain.cost,
+                cw: self.brain.cw,
+                near: &self.brain.near,
             };
             if lacks {
                 self.flow.fill(&goals);
@@ -1524,8 +1567,13 @@ impl World {
                 dt,
                 muster: self.tick == 1,
                 sight_from,
+                hold: std::array::from_fn(|t| self.brain.command[t].hold),
+                command: &self.brain.command,
             },
         );
+        if self.tick % 120 == 60 {
+            self.form_blocks();
+        }
 
         // Think + move, in parallel. Each unit writes only its own next state
         // and emits events that are applied serially afterwards.
@@ -1563,6 +1611,7 @@ impl World {
                 arena: self.arena,
                 grain: self.grain,
                 tick: self.tick,
+                brain: &self.brain,
             };
             const CHUNK: usize = 512;
             let events = self
@@ -1596,6 +1645,7 @@ impl World {
             }
             events
         };
+
         std::mem::swap(&mut self.units, &mut self.next);
 
         for evs in events {
@@ -2184,6 +2234,12 @@ impl World {
         }
 
         let mut p = st.accuracy * (1.0 - 0.5 * (d / st.range).min(1.0).powi(2));
+        // Hard to aim while keeping your head down.
+        p *= match su.mood {
+            MOOD_PINNED if su.flags & F_HOLD == 0 && su.flag == NONE => 0.6,
+            MOOD_BROKEN => 0.35,
+            _ => 1.0,
+        };
         if tu.vel.length_squared() > 1.0 {
             p *= 0.8;
         }
@@ -2967,6 +3023,9 @@ impl World {
                 let dir = (tr.to - tr.from).normalize_or_zero();
                 if tr.style < 3 && !tr.scout {
                     self.under_fire(tr.to, NEAR_MISS, tr.team);
+                    if tr.splash <= 0.0 {
+                        self.scare(tr.to, MISS_REACH, !(1u8 << tr.team), MISS_FEAR, MISS_MOST);
+                    }
                 }
                 if tr.style >= 3 {
                     // Lightning (speedster trail / thrown bolt): purely visual.
@@ -3056,6 +3115,7 @@ impl World {
     #[allow(clippy::too_many_arguments)]
     fn blast(&mut self, at: Vec2, radius: f32, dmg: f32, team: u8, pierce: f32, direct: u32, hit: Hit) {
         self.under_fire(at, radius + NEAR_MISS, team);
+        self.scare(at, radius + NEAR_MISS * 1.5, !(1u8 << team), BLAST_FEAR, MOST);
         // Troops: the collision grid still indexes this tick's units.
         let r2 = radius * radius;
         let (cx, cy) = Walls::cell_of(at);
@@ -3242,6 +3302,12 @@ impl World {
                 continue;
             }
             self.sound(u.pos, SoundKind::Splat);
+            // Friends around see it, and the place is one to keep away from.
+            self.scare(u.pos, DEATH_REACH, 1 << u.team, DEATH_FEAR, MOST);
+            self.mark_danger(u.pos, u.team);
+            if u.kind == Kind::General {
+                self.general_fell(u.pos, u.team);
+            }
             let tc = TEAM_COLORS[u.team as usize];
             let s = u.kind.stats();
             self.fx.decal(Decal {
@@ -3291,6 +3357,9 @@ impl World {
             }
             if u.ride != NONE {
                 u.ride = remap.get(u.ride as usize).copied().unwrap_or(NONE);
+            }
+            if u.lead != NONE {
+                u.lead = remap.get(u.lead as usize).copied().unwrap_or(NONE);
             }
             // Medics keep the unit they shadow in task_cell (see medic_follow).
             if u.kind == Kind::Medic && u.task_cell != NONE {
@@ -3885,7 +3954,7 @@ fn stands(u: &Unit) -> bool {
 const PLACED: f32 = 6.0;
 /// How hard it is to push out of the way. Whoever is on the move makes way for
 /// whoever isn't, and for formations; nobody shifts a tank.
-fn firmness(u: &Unit) -> f32 {
+pub(super) fn firmness(u: &Unit) -> f32 {
     let r = u.kind.stats().radius;
     let footing = if u.kind.is_static() {
         100.0
@@ -4122,6 +4191,11 @@ fn keep_slot(c: &Ctx, u: &Unit, q: &Squad) -> Vec2 {
 /// Move a step, `desired` being the velocity it wants: around and past everyone
 /// else (`marching`: without waiting for whoever is ahead), and never through
 /// buildings or walls. Returns the wall cell it ran into, if any.
+/// Sidestepping: only troops walking at least this fast, and only this many
+/// of the ones coming their way.
+const DODGE_PACE: f32 = 1.0;
+const DODGE_LOOKS: u32 = 4;
+
 fn travel(i: usize, c: &Ctx, n: &mut Unit, mut desired: Vec2, marching: bool, ev: &mut Vec<Ev>) -> Option<usize> {
     let u = &c.units[i];
     let s = u.kind.stats();
@@ -4146,12 +4220,23 @@ fn travel(i: usize, c: &Ctx, n: &mut Unit, mut desired: Vec2, marching: bool, ev
     let (near, most) = if drives { (2, 400) } else { (1, 100) };
     let footing = firmness(u);
     let mut checked = 0;
+    // Shooters in a firefight keep a little room from each other.
+    let pad = if u.flags & (F_ENGAGED | F_HOLD) == F_ENGAGED && u.flag == NONE && !s.melee && !drives { 1.0 } else { 0.0 };
+    // Sidestepping troops coming the other way, before bumping into them.
+    // Only walkers on their own (blocks steer their members), and only the
+    // first few coming nearly head on: a crowd shuffling about has plenty
+    // of troops moving every which way, and no need to plan around them.
+    let mut dodge = Vec2::ZERO;
+    let speed2 = u.vel.length_squared();
+    let mut looks = if heading.is_some() && n.squad == NONE && speed2 > DODGE_PACE * DODGE_PACE { DODGE_LOOKS } else { 0 };
+    let look2 = (s.radius * 2.0 + 3.5).powi(2);
     'outer: for yy in (cy - near)..=(cy + near) {
         for xx in (cx - near)..=(cx + near) {
             if !c.walls.in_bounds(xx, yy) {
                 continue;
             }
-            for &j in c.cgrid.cell(yy as usize * c.walls.w + xx as usize) {
+            for o in c.cgrid.bodies(yy as usize * c.walls.w + xx as usize) {
+                let j = o.index;
                 if j as usize == i {
                     continue;
                 }
@@ -4159,21 +4244,41 @@ fn travel(i: usize, c: &Ctx, n: &mut Unit, mut desired: Vec2, marching: bool, ev
                 if checked > most {
                     break 'outer;
                 }
-                let o = &c.units[j as usize];
-                let mut min = s.radius + o.kind.stats().radius;
+                let vehicle = o.bits & Body::VEHICLE != 0;
+                let mut min = s.radius + o.radius;
                 // (Nobody backs off from the player, who pushes on contact.)
-                if drives && o.kind.is_vehicle() && j != c.driven && i as u32 != c.driven {
+                if drives && vehicle && j != c.driven && i as u32 != c.driven {
                     min += TANK_GAP;
                 }
                 let dv = u.pos - o.pos;
                 let d2 = dv.length_squared();
-                if d2 >= (min + gap) * (min + gap) {
+                if d2 >= (min + gap + pad) * (min + gap + pad) {
+                    // Within about 45° of straight at each other.
+                    let facing = |f: f32| f < 0.0 && f * f > 0.5 * speed2 * o.vel.length_squared();
+                    if looks > 0 && d2 < look2 && facing(o.vel.dot(u.vel)) {
+                        looks -= 1;
+                        let rel = u.vel - o.vel;
+                        let rr = rel.length_squared();
+                        let t = if rr > 0.01 { -dv.dot(rel) / rr } else { -1.0 };
+                        if t > 0.0 && t < 1.2 {
+                            let miss = dv + rel * t;
+                            let m = miss.length();
+                            if m < min {
+                                let away = miss.try_normalize().unwrap_or_else(|| rel.perp().normalize_or_zero());
+                                dodge += away * (min - m) / (t + 0.3);
+                            }
+                        }
+                    }
                     continue;
+                }
+                if pad > 0.0 && o.team == u.team && d2 >= min * min && d2 < (min + pad) * (min + pad) {
+                    let l = d2.sqrt();
+                    push += dv / l * (min + pad - l) * 0.3;
                 }
                 if let Some(dir) = queues.filter(|_| o.team == u.team) {
                     let front = -dv.dot(dir);
                     if front > 0.0 && front * front > 0.5 * d2 {
-                        if stands(o) {
+                        if o.stands() {
                             post_ahead = Some(dv);
                         } else {
                             pace = pace.min(o.vel.dot(dir).max(0.0));
@@ -4181,13 +4286,13 @@ fn travel(i: usize, c: &Ctx, n: &mut Unit, mut desired: Vec2, marching: bool, ev
                     }
                 }
                 if d2 < min * min {
-                    if o.kind.is_static() && dv.dot(desired) < 0.0 {
+                    if o.bits & Body::FIXED != 0 && dv.dot(desired) < 0.0 {
                         post_ahead = Some(dv);
                     }
-                    let other = firmness(o);
+                    let other = o.firm;
                     // Tanks do nudge each other along, or the first to stop in
                     // a breach would keep the rest out.
-                    let w = if drives && o.kind.is_vehicle() { 1.0 } else { other / (footing + other) * 2.0 };
+                    let w = if drives && vehicle { 1.0 } else { other / (footing + other) * 2.0 };
                     if d2 > 1e-10 {
                         let l = d2.sqrt();
                         push += dv / l * (min - l) * w;
@@ -4198,6 +4303,9 @@ fn travel(i: usize, c: &Ctx, n: &mut Unit, mut desired: Vec2, marching: bool, ev
                 }
             }
         }
+    }
+    if dodge != Vec2::ZERO && i as u32 != c.driven {
+        desired += dodge.clamp_length_max(s.speed * 0.6);
     }
     // Wait behind friends instead of walking into their backs, but keep
     // edging forward: whoever isn't moving at all is there to stay.
@@ -4309,11 +4417,13 @@ fn think(i: usize, c: &Ctx, ev: &mut Vec<Ev>) -> Unit {
     n.hit = (n.hit - dt * 5.0).max(0.0);
     n.alert = (n.alert - dt * 1.2).max(0.0);
     n.flags &= !(F_ENGAGED | F_HEALING | F_CONTACT);
+    // ---- nerve
+    settle(c, u, &mut n);
 
     // ---- place in a marching block
     let mut squad = None;
-    if u.squad != NONE {
-        let q = &c.squads[u.squad as usize];
+    if n.squad != NONE {
+        let q = &c.squads[n.squad as usize];
         if q.broken || (q.pos + u.slot).distance_squared(u.pos) > squads::STRAGGLE.powi(2) {
             n.squad = NONE;
         } else {
@@ -4370,7 +4480,7 @@ fn think(i: usize, c: &Ctx, ev: &mut Vec<Ev>) -> Unit {
                 let switch = if j == cur { 0.0 } else { 2.0 };
                 (d2.sqrt() + 12.0 * o.hp / o.kind.stats().hp + lean as f32 / 64.0 + switch).powi(2)
             };
-            let (j, _) = c.tgrid.best_by(c.units, u.pos, 50.0, 1 << team, true, triage, |j, _| {
+            let patient = |j: u32| {
                 let o = &c.units[j as usize];
                 j as usize != i
                     && o.hp < o.kind.stats().hp * 0.97
@@ -4379,7 +4489,16 @@ fn think(i: usize, c: &Ctx, ev: &mut Vec<Ev>) -> Unit {
                     && post.is_none_or(|f| on_watch(u, f, o.pos))
                     // Nobody on the far side of a wall, unless within reach.
                     && (o.pos.distance_squared(u.pos) < HEAL_REACH * HEAL_REACH || squads::walkable(c.walls, u.pos, o.pos))
-            });
+            };
+            let (mut j, _) = c.tgrid.best_by(c.units, u.pos, 50.0, 1 << team, true, triage, |j, _| patient(j));
+            // The General first: the army can't do without him.
+            for &g in &c.brain.generals {
+                let o = &c.units[g as usize];
+                if o.team == u.team && o.pos.distance_squared(u.pos) < 50.0 * 50.0 && patient(g) {
+                    j = g;
+                    break;
+                }
+            }
             found = j;
             // Nobody to patch up: pick a friendly fighter to stay behind.
             // They stick with one for a second or so before looking again.
@@ -4453,10 +4572,11 @@ fn think(i: usize, c: &Ctx, ev: &mut Vec<Ev>) -> Unit {
                 eff * eff
             };
             let mut j = NONE;
+            let mut jc = f32::INFINITY;
+            let sight = post.map_or(s.acquire, |flag| s.acquire.max(GUARD_ANSWER).min(watch_reach(c, u, flag)));
             for &armored_only in passes {
                 let mut checks = 0;
-                let sight = post.map_or(s.acquire, |flag| s.acquire.max(GUARD_ANSWER).min(watch_reach(c, u, flag)));
-                let (jj, _) = c.tgrid.best_by(c.units, u.pos, sight, enemies, false, cost, |j, d2| {
+                let (jj, cc) = c.tgrid.best_by(c.units, u.pos, sight, enemies, false, cost, |j, d2| {
                     if d2 < min2 || !may_engage(c, u, post, j) || !worth_it(c, u, j, d2) {
                         return Verdict::No;
                     }
@@ -4476,10 +4596,22 @@ fn think(i: usize, c: &Ctx, ev: &mut Vec<Ev>) -> Unit {
                     c.walls.los(u.pos, c.units[j as usize].pos).into()
                 });
                 if jj != NONE {
-                    j = jj;
+                    (j, jc) = (jj, cc);
                     break;
                 }
             }
+            // Their General above all, and whoever is after ours.
+            top_targets(c, u, sight, enemies, |g, d2, gc| {
+                let told = known & (1 << c.units[g as usize].team) != 0;
+                if gc < jc
+                    && d2 >= min2
+                    && may_engage(c, u, post, g)
+                    && worth_it(c, u, g, d2)
+                    && ((!need_los && told) || d2 < 9.0 || c.walls.los(u.pos, c.units[g as usize].pos))
+                {
+                    (j, jc) = (g, gc);
+                }
+            });
             found = j;
             if j != NONE {
                 let los = !s.melee || c.walls.los(u.pos, c.units[j as usize].pos);
@@ -4520,6 +4652,11 @@ fn think(i: usize, c: &Ctx, ev: &mut Vec<Ev>) -> Unit {
             let known = n.known() & foes;
             tgt = engineer_plan(i, c, &mut n, tgt, known);
         }
+
+        // Cover or a medic.
+        let foe = c.units.get(tgt as usize).filter(|o| o.team != u.team);
+        let toward = foe.map(|o| o.pos).or_else(|| nearest_enemy_army(c.centroids, known, u.pos));
+        look_around(i, c, &mut n, toward);
     }
     n.target = tgt;
     if u.kind == Kind::Reaper && squad.is_none() && reaper_leap(i, c, &mut n, ev) {
@@ -4634,7 +4771,10 @@ fn think(i: usize, c: &Ctx, ev: &mut Vec<Ev>) -> Unit {
                 face = Some(dirv);
                 n.flags |= F_ENGAGED;
                 if s.melee {
-                    desired = dirv * 0.8;
+                    // Pressing in, round to its own side of the target.
+                    let round = surround(c, u, tu, dirv, d);
+                    let ok = round != dirv && squads::walkable(c.walls, u.pos, u.pos + round * 1.5);
+                    desired = if ok { round * s.speed * 0.6 } else { dirv * 0.8 };
                 } else if is_medic {
                     // Medics stay with their fighters while defending
                     // themselves, and back off from anyone who gets close.
@@ -4659,6 +4799,14 @@ fn think(i: usize, c: &Ctx, ev: &mut Vec<Ev>) -> Unit {
                 {
                     // The closer, the more pellets find their mark.
                     desired = dirv * s.speed * 0.7;
+                } else if u.kind == Kind::Sniper
+                    && post.is_none()
+                    && !holding
+                    && d < s.range * KITE
+                    && squads::walkable(c.walls, u.pos, u.pos - dirv * 3.0)
+                {
+                    // Too close for a long rifle: back off, still firing.
+                    desired = -dirv * s.speed * 0.8;
                 }
                 fire_at = tgt;
             } else if holding {
@@ -4699,7 +4847,9 @@ fn think(i: usize, c: &Ctx, ev: &mut Vec<Ev>) -> Unit {
                     && (blocks_move(c.walls.at(ahead))
                         || (u.kind != Kind::Bomber && !squads::walkable(c.walls, u.pos, u.pos + dirv * d.min(BARRED))));
                 let dir = if ((n.flags & F_LOS != 0 || d < 4.0) && !blocked) || u.kind == Kind::Shardbearer {
-                    dirv
+                    // Blades come at it from all around, not in a queue.
+                    let round = if s.melee { surround(c, u, tu, dirv, d) } else { dirv };
+                    if round != dirv && squads::walkable(c.walls, u.pos, u.pos + round * 3.0) { round } else { dirv }
                 } else {
                     route(u.pos).unwrap_or(dirv)
                 };
@@ -4748,13 +4898,32 @@ fn think(i: usize, c: &Ctx, ev: &mut Vec<Ev>) -> Unit {
                 }
             }
         } else if !(is_support && fd <= 26) {
-            if let Some(dir) = route(u.pos) {
-                desired = dir * s.speed;
+            if waits(c, u, fd) || ahead_of_infantry(c, u, fd) {
+                // The rest of the army isn't up yet.
+                face = route(u.pos);
+            } else if let Some(v) = flanking(c, u, &mut n) {
+                desired = v * s.speed;
+            } else if let Some(dir) = route(u.pos) {
+                desired = lane(c, u, dir, fd) * s.speed;
             }
         }
     } else if let Some(dir) = sight.and_then(|w| c.flow.dir(w, u.pos, c.walls)) {
         desired = dir * s.speed;
     }
+
+    // ---- the General, his guards, and troops who've had enough
+    if u.kind == Kind::General {
+        desired = general_move(c, u, tgt, route(u.pos), fd);
+    } else if let Some(v) = guard_move(c, u).filter(|_| squad.is_none() && to_ride.is_none()) {
+        desired = v;
+    } else if let Some((v, shoots)) = if squad.is_none() && to_ride.is_none() { shaken(c, u, &mut n, way, fd) } else { None } {
+        desired = v;
+        if !shoots {
+            fire_at = NONE;
+            face = None;
+        }
+    }
+    desired *= pace(&n);
 
     if u.kind.is_truck() {
         if squad.is_none() && post.is_none() && has_enemy_target {
@@ -4768,7 +4937,11 @@ fn think(i: usize, c: &Ctx, ev: &mut Vec<Ev>) -> Unit {
     let mut breach = None;
     if u.kind.is_static() {
         n.vel = Vec2::ZERO;
-    } else if let Some(cell) = travel(i, c, &mut n, desired, squad.is_some(), ev) {
+    } else if let Some(cell) = {
+        let hit = travel(i, c, &mut n, desired, squad.is_some(), ev);
+        running(c, u, &mut n, desired);
+        hit
+    } {
         let into = (cell_center(cell, c.walls.w) - n.pos).normalize_or_zero();
         if desired == Vec2::ZERO {
             // Just leaning on it.
@@ -4999,7 +5172,8 @@ mod tests {
         run(&mut w, 4.0);
         assert!(w.units.iter().all(|u| u.kind != Kind::Bomber), "should have blown up");
         let left = w.units.iter().filter(|u| u.team == 1).count();
-        assert!(left <= 3, "one bomber should wreck a tight squad ({left} of 10 left)");
+        // (Shooters in a firefight keep a little room, so not all of them.)
+        assert!(left <= 4, "one bomber should wreck a tight squad ({left} of 10 left)");
         assert_eq!(w.kills[0] as usize, 10 - left);
         assert_eq!((w.losses[0], w.losses[1] as usize, w.kills[1]), (1, 10 - left, 0));
         assert!(w.units.iter().any(|u| u.kind == Kind::Medic), "own side is spared");
@@ -5066,7 +5240,8 @@ mod tests {
         }
         let worst = *hits.iter().max().unwrap();
         let distinct = hits.iter().filter(|&&h| h > 0).count();
-        assert!(worst <= 6 && distinct >= 12, "targets bunched: max {worst} on one, {distinct} distinct");
+        // (A few from all sides of a man is fine: they surround him.)
+        assert!(worst <= 7 && distinct >= 12, "targets bunched: max {worst} on one, {distinct} distinct");
     }
 
     #[test]
@@ -6054,7 +6229,9 @@ mod tests {
         crate::scenarios::siege_test(&mut w);
         run(&mut w, 60.0);
         let inside = w.units.iter().filter(|u| u.team == 2 && u.pos.x < 510.0).count();
-        assert!(inside > 800, "{inside} got in");
+        // Defenders hold the gap longer since they take cover and steady each
+        // other, so the flood comes later and slower than it used to.
+        assert!(inside > 600, "{inside} got in");
         assert!(w.team_total(0) < 10, "{} left", w.team_total(0));
         assert!(w.team_total(2) > 2100, "{} left", w.team_total(2));
     }

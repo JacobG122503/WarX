@@ -306,6 +306,7 @@ fn paint_foot_icon(d: &Pen, kind: Kind, tm: &dyn Fn(f32) -> Color32, tmix: &dyn 
         Kind::Shardbearer => lin(0.50, 0.53, 0.58),
         Kind::Zeus => lin(0.80, 0.78, 0.72),
         Kind::Reaper => tmix(1.0, [0.10, 0.10, 0.12], 0.55),
+        Kind::General => tmix(1.0, [0.11, 0.11, 0.08], 0.35),
         _ => tm(1.0),
     };
     d.disc(0.0, 0.0, 1.0, body);
@@ -339,6 +340,28 @@ fn paint_foot_icon(d: &Pen, kind: Kind, tm: &dyn Fn(f32) -> Color32, tmix: &dyn 
             d.bx(0.5, 0.55, 0.23, 0.18, 0.03, lin(0.14, 0.15, 0.08));
             d.disc(-0.05, 0.0, 0.58, lin(0.07, 0.07, 0.075));
             d.ring(-0.05, 0.0, 0.42, 0.1, tm(0.8));
+        }
+        Kind::General => {
+            let gold = lin(0.9, 0.68, 0.18);
+            for s in [-1.0, 1.0] {
+                d.bx(-0.08, 0.7 * s, 0.22, 0.18, 0.05, gold);
+            }
+            d.bx(0.74, 0.3, 0.36, 0.12, 0.025, lin(0.40, 0.41, 0.44));
+            d.ell(0.3, 0.0, 0.24, 0.4, lin(0.03, 0.03, 0.03));
+            d.disc(-0.05, 0.0, 0.5, tmix(0.4, [0.08, 0.08, 0.06], 0.5));
+            d.ring(-0.05, 0.0, 0.43, 0.1, gold);
+            // A star on the cap, point forward.
+            let star: Vec<(f32, f32)> = (0..10)
+                .map(|k| {
+                    let a = k as f32 * std::f32::consts::PI / 5.0;
+                    let r = if k % 2 == 0 { 0.26 } else { 0.11 };
+                    (-0.05 + a.cos() * r, a.sin() * r)
+                })
+                .collect();
+            for k in 0..5 {
+                let (p, l, n) = (star[2 * k], star[(2 * k + 9) % 10], star[2 * k + 1]);
+                d.poly(&[(-0.05, 0.0), l, p, n], lin(1.0, 0.8, 0.25));
+            }
         }
         Kind::Medic => {
             d.bx(0.65, 0.28, 0.27, 0.085, 0.02, gunmetal);
@@ -1241,7 +1264,10 @@ fn tool_options(ctx: &egui::Context, game: &mut Game) {
                     } else {
                         ui.horizontal(|ui| {
                             visible_checkboxes(ui);
-                            ui.checkbox(&mut game.intel, "Intel");
+                            // Objects hand theirs to the troops inside.
+                            if kind != Kind::Carrier {
+                                ui.checkbox(&mut game.intel, "Intel");
+                            }
                             if !kind.is_static() && kind != Kind::Carrier {
                                 ui.checkbox(&mut game.defend, "Defend");
                             }
@@ -1328,7 +1354,7 @@ fn edit_options(ui: &mut egui::Ui, game: &mut Game) {
         };
         ui.horizontal(|ui| {
             visible_checkboxes(ui);
-            tick(ui, "Intel", &|u| (u.kind != Kind::Scout && u.kind != Kind::Flag).then_some(u.omni), Change::Intel);
+            tick(ui, "Intel", &|u| (!matches!(u.kind, Kind::Scout | Kind::Flag | Kind::Carrier | Kind::Barracks)).then_some(u.omni), Change::Intel);
             tick(ui, "Defend", &|u| (!u.kind.is_static() && u.kind != Kind::Carrier).then_some(u.defend), Change::Defend);
             tick(ui, "Realistic", &|u| (u.kind == Kind::Scout).then_some(u.last_seen), Change::Realistic);
         });

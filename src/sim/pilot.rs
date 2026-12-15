@@ -77,6 +77,7 @@ pub fn abilities(kind: Kind) -> &'static [(Button, &'static str)] {
         Kind::Flamer => &[(Fire, "Flamethrower")],
         Kind::Carrier => &[(Fire, "Let them out")],
         Kind::Medic => &[(Fire, "Pistol"), (Alt, "Heal")],
+        Kind::General => &[(Fire, ".50 pistol")],
         Kind::Scout => &[(Fire, "Pistol"), (Alt, "Binoculars")],
         Kind::Rocket => &[(Fire, "Rocket")],
         Kind::Engineer => &[(Fire, "Pistol"), (Alt, "Repair"), (Q, "Sandbags"), (F, "Wall")],

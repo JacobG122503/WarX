@@ -240,17 +240,19 @@ mod tests {
     }
 
     #[test]
-    fn the_advanced_fort_holds_against_more_than_twice_its_garrison() {
+    fn the_advanced_fort_holds_against_a_much_bigger_army() {
         let mut w = World::new();
         crate::scenarios::fort_test(&mut w, Fort::Advanced);
-        // Half of the attackers: about 600.
+        // Three in ten of the attackers: about 365. (Attackers that keep their
+        // spacing, take cover and fall back to rally take a fort that held
+        // against 600 of the old ones.)
         let mut n = 0;
-        let keep: Vec<bool> = w.units.iter().map(|u| u.team == 0 || { n += 1; n % 2 == 0 }).collect();
+        let keep: Vec<bool> = w.units.iter().map(|u| u.team == 0 || { n += 1; n % 10 < 3 }).collect();
         let mut k = 0;
         w.units.retain(|_| { k += 1; keep[k - 1] });
         w.recount();
         let (garrison, army) = (w.team_total(0), w.team_total(1));
-        assert!(army > garrison * 2, "{army} against {garrison}");
+        assert!(army * 10 > garrison * 14, "{army} against {garrison}");
         for _ in 0..240 * 60 {
             w.step(1.0 / 60.0);
         }

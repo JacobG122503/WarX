@@ -27,6 +27,7 @@ pub enum Kind {
     MortarTruck = 20,
     Flamer = 21,
     Carrier = 22,
+    General = 23,
 }
 
 pub struct Stats {
@@ -73,7 +74,7 @@ pub struct Stats {
     pub regen: f32,
 }
 
-pub const KIND_COUNT: usize = 23;
+pub const KIND_COUNT: usize = 24;
 
 pub static STATS: [Stats; KIND_COUNT] = [
     Stats {
@@ -680,6 +681,32 @@ pub static STATS: [Stats; KIND_COUNT] = [
         repair: 0.0,
         regen: 0.0,
     },
+    // Steadies the troops around him; his army keeps him out of harm's way.
+    Stats {
+        name: "General",
+        blurb: "Steadies the troops around him. His .50 pistol kills in one shot.",
+        hp: 400.0,
+        speed: 3.4,
+        radius: 0.5,
+        range: 30.0,
+        acquire: 45.0,
+        damage: 120.0,
+        cooldown: 1.5,
+        burst: 1,
+        burst_interval: 0.0,
+        accuracy: 0.7,
+        armor: 0.1,
+        bullet_speed: 320.0,
+        melee: false,
+        heal: 0.0,
+        wall_damage: 10.0,
+        splash: 0.0,
+        pierce: 0.2,
+        min_range: 0.0,
+        indirect: false,
+        repair: 0.0,
+        regen: 0.0,
+    },
 ];
 
 impl Kind {
@@ -724,6 +751,7 @@ impl Kind {
         Kind::Rocket,
         Kind::Engineer,
         Kind::Bomber,
+        Kind::General,
         Kind::Tank,
         Kind::MgTruck,
         Kind::MortarTruck,
@@ -799,7 +827,7 @@ impl Kind {
     /// Troops that fight on the front line, for support troops to stay behind.
     #[inline]
     pub fn is_fighter(self) -> bool {
-        !self.is_static() && !matches!(self, Kind::Medic | Kind::Engineer | Kind::Flash | Kind::Bomber | Kind::Scout | Kind::MortarTruck | Kind::Carrier)
+        !self.is_static() && !matches!(self, Kind::Medic | Kind::Engineer | Kind::Flash | Kind::Bomber | Kind::Scout | Kind::MortarTruck | Kind::Carrier | Kind::General)
     }
 
     /// Armor against blades and fists. Most armor only half-stops a blade;
