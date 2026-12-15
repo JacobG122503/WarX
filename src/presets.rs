@@ -257,6 +257,9 @@ pub fn load(name: &str, world: &mut World) -> io::Result<usize> {
             u.last_seen = orders & 4 != 0;
             if let Some(&(rate, cap)) = barracks.get(&i) {
                 (u.rate, u.cap) = (rate, cap);
+                if kind == Kind::Carrier {
+                    u.cap = cap.min(crate::sim::world::HOLDS);
+                }
             }
             if let Some(q) = world.squads.get_mut(squad as usize) {
                 u.squad = squad;

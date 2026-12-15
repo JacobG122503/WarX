@@ -339,7 +339,7 @@ impl App {
             KeyCode::KeyN => game.select(Tool::Troop(Kind::Scout)),
             KeyCode::KeyK => game.select(Tool::Troop(Kind::Bomber)),
             KeyCode::KeyX => game.select(Tool::Erase),
-            KeyCode::KeyT => game.select(Tool::Convert),
+            KeyCode::KeyT => game.select(Tool::Edit),
             KeyCode::Escape => {
                 if game.tool == Tool::None {
                     game.stop_following();
@@ -645,6 +645,7 @@ fn screenshot(args: &[String]) {
             game.world.units[1].hp = 1e7;
         }
         "carriers" => scenarios::carriers_test(&mut game.world),
+        "rides" => scenarios::rides_test(&mut game.world),
         "terrain" => {
             let seed = arg_value(args, "--seed").and_then(|v| v.parse().ok()).unwrap_or(7);
             let size = arg_value(args, "--size").and_then(|v| v.parse().ok()).unwrap_or(760.0);
@@ -668,7 +669,6 @@ fn screenshot(args: &[String]) {
             game.cam.center = Vec2::new(v[0], v[1]);
         }
     }
-    game.world.view = Some((game.cam.screen_to_world(Vec2::ZERO), game.cam.screen_to_world(game.cam.viewport)));
     let mut decals = Vec::new();
     if secs > 0.0 {
         game.start_or_toggle();
@@ -723,6 +723,14 @@ fn screenshot(args: &[String]) {
     }
     if arg_value(args, "--formation").is_some() {
         game.place_mode = PlaceMode::Formation;
+    }
+    // The Edit tool with what's in a box picked: `--select x0,y0,x1,y1`.
+    if let Some(v) = arg_value(args, "--select") {
+        let v: Vec<f32> = v.split(',').filter_map(|s| s.parse().ok()).collect();
+        if v.len() == 4 {
+            game.tool = Tool::Edit;
+            game.world.select_rect(Vec2::new(v[0], v[1]), Vec2::new(v[2], v[3]));
+        }
     }
     if let Some(m) = arg_value(args, "--mouse") {
         let v: Vec<f32> = m.split(',').filter_map(|s| s.parse().ok()).collect();

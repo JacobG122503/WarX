@@ -2,20 +2,22 @@
 
 #[path = "carrier.rs"]
 mod carrier;
+#[path = "edit.rs"]
+pub mod edit;
 #[path = "hazards.rs"]
 mod hazards;
 #[path = "lastseen.rs"]
 mod lastseen;
 #[path = "pilot.rs"]
 pub mod pilot;
-pub use carrier::TASK_UNLOAD;
+pub use carrier::{HOLDS, TASK_UNLOAD};
 pub use hazards::Mine;
 #[path = "trucks.rs"]
 mod trucks;
 #[path = "zeus.rs"]
 mod zeus;
 
-use super::flow::{FlowFields, Goals, TO_EDGE, TO_EXPLORE, TO_FLAG, TO_REPORT, TO_SIGHT, TO_TEAM, UNREACHABLE};
+use super::flow::{FlowFields, Goals, TO_EXPLORE, TO_FLAG, TO_REPORT, TO_SIGHT, TO_TEAM, UNREACHABLE};
 use super::fx::{Decal, Fx, PKind, Particle, Tracer, MAX_TRACERS};
 use super::grid::{CollisionGrid, TargetGrid, Verdict};
 use super::kinds::{Kind, KIND_COUNT};
@@ -114,6 +116,13 @@ pub struct Unit {
     pub alert: f32,
     /// The team that mark is about, whose color it takes.
     pub alert_team: u8,
+    /// The latest word from its Realistic scouts it has heard (see
+    /// `World::news`), 0 for none.
+    pub heard: u16,
+    /// Carriers: troops in it that got in on the field (see `World::riders`).
+    pub aboard: u8,
+    /// The carrier it's on its way to get into (a unit index), or NONE.
+    pub ride: u32,
     /// How it looked before the last update, to draw frames in between.
     pub was: Look,
 }
@@ -456,9 +465,9 @@ enum Ev {
     Ride { from: Vec2, to: Vec2, team: u8 },
     /// A scout that only tells what it saw saw `enemy` at `pos`.
     Sighted { team: u8, enemy: u8, pos: Vec2, by: u16 },
-    /// Troops out of a carrier, and the carrier off the battlefield.
+    /// Troops out of a carrier, and a troop into one.
     Unload { carrier: u32, count: u32 },
-    Depart { carrier: u32 },
+    Board { carrier: u32, troop: u32 },
 }
 
 /// Reaper grav-boot leap tuning.
@@ -530,6 +539,7 @@ pub struct Snapshot {
     squads: Vec<Squad>,
     walls: Walls,
     mines: Vec<Mine>,
+    riders: Vec<carrier::Rider>,
     arena: f32,
     land: Option<super::terrain::Settings>,
 }
@@ -576,6 +586,10 @@ pub struct World {
     pub rev: u64,
     /// The unit the camera follows (kept valid across compaction), or NONE.
     pub follow: u32,
+    /// Troops picked with the Edit tool (kept valid across compaction), and
+    /// where the mines picked with them are.
+    pub selected: Vec<u32>,
+    pub selected_mines: Vec<Vec2>,
     /// What the player has the followed unit do, while they control it, and
     /// how it's going.
     pub hands: Option<pilot::Hands>,
@@ -603,15 +617,17 @@ pub struct World {
     pub land: Option<super::terrain::Settings>,
     pub mines: Vec<Mine>,
     fires: Vec<hazards::Fire>,
-    /// Troop carriers on their way off the battlefield, no longer part of the
-    /// battle. Each goes once it's out of sight.
-    pub leaving: Vec<Unit>,
-    /// The part of the map on the screen, if there is a screen.
-    pub view: Option<(Vec2, Vec2)>,
+    /// Troops inside carriers, who got in on the field.
+    pub riders: Vec<carrier::Rider>,
     /// Where scouts that only tell what they saw last saw the enemy.
     sightings: Vec<lastseen::Sighting>,
+    /// Per team: how many times its Realistic scouts have brought word, and
+    /// the enemy the latest was about.
+    news: [u16; MAX_TEAMS],
+    news_about: [u8; MAX_TEAMS],
+    /// Teams with troops that haven't heard the latest word yet.
+    unheard: u8,
     sight_occ: Vec<u8>,
-    edge_occ: Vec<u8>,
     /// Per nav cell: the barracks whose footprint covers it, or NONE.
     bmap: Vec<u32>,
     bmap_cells: Vec<u32>,
@@ -674,9 +690,13 @@ struct Ctx<'a> {
     sectors: usize,
     /// The unit the player controls, or NONE.
     driven: u32,
-    /// Teams whose scouts have told them where they last saw the enemy.
-    sighted: u8,
     sightings: &'a [lastseen::Sighting],
+    /// Per team: the word its troops must have heard to go where its scouts
+    /// saw the enemy (u16::MAX: nowhere to go); the latest word, and whom about.
+    sight_from: [u16; MAX_TEAMS],
+    news: [u16; MAX_TEAMS],
+    news_about: [u8; MAX_TEAMS],
+    unheard: u8,
     arena: f32,
     /// See `World::grain`.
     grain: f32,
@@ -718,6 +738,8 @@ impl World {
             sounds: Vec::new(),
             rev: 0,
             follow: NONE,
+            selected: Vec::new(),
+            selected_mines: Vec::new(),
             hands: None,
             score: Default::default(),
             immortal: false,
@@ -732,11 +754,12 @@ impl World {
             land: None,
             mines: Vec::new(),
             fires: Vec::new(),
-            leaving: Vec::new(),
-            view: None,
+            riders: Vec::new(),
             sightings: Vec::new(),
+            news: [0; MAX_TEAMS],
+            news_about: [0; MAX_TEAMS],
+            unheard: 0,
             sight_occ: Vec::new(),
-            edge_occ: Vec::new(),
             bmap: Vec::new(),
             bmap_cells: Vec::new(),
             attackers: Vec::new(),
@@ -786,7 +809,7 @@ impl World {
         self.bmap_cells.clear();
         self.sectors = (self.walls.size() / SECTOR).ceil() as usize;
         self.scouted = vec![f32::MIN; self.sectors * self.sectors * MAX_TEAMS];
-        for v in [&mut self.report_occ, &mut self.explore_occ, &mut self.flag_occ, &mut self.sight_occ, &mut self.edge_occ] {
+        for v in [&mut self.report_occ, &mut self.explore_occ, &mut self.flag_occ, &mut self.sight_occ] {
             *v = Vec::new();
         }
     }
@@ -805,8 +828,25 @@ impl World {
         if blocks_move(self.walls.at(pos)) || super::terrain::outside(self.arena, pos) {
             return false;
         }
+        let u = self.make_unit(kind, team, pos, facing);
+        self.units.push(u);
+        if kind == Kind::Barracks {
+            self.barracks.push(self.units.len() as u32 - 1);
+        }
+        if kind == Kind::Flag {
+            self.flags.push(self.units.len() as u32 - 1);
+        }
+        if kind == Kind::Carrier {
+            self.carriers.push(self.units.len() as u32 - 1);
+        }
+        true
+    }
+
+    /// A troop as it is when first placed.
+    fn make_unit(&mut self, kind: Kind, team: u8, pos: Vec2, facing: Vec2) -> Unit {
+        let s = kind.stats();
         let dir = facing.try_normalize().unwrap_or(Vec2::X);
-        self.units.push(Unit {
+        Unit {
             pos,
             vel: Vec2::ZERO,
             dir,
@@ -828,7 +868,7 @@ impl World {
             special: 0.0,
             garrison: EMPTY_GARRISON,
             rate: if kind == Kind::Barracks { self.place_rate } else { 0.0 },
-            cap: if kind == Kind::Carrier { self.place_load } else { self.place_cap },
+            cap: if kind == Kind::Carrier { self.place_load.min(carrier::HOLDS) } else { self.place_cap },
             home: NONE,
             squad: NONE,
             slot: Vec2::ZERO,
@@ -840,18 +880,11 @@ impl World {
             intel: 0,
             alert: 0.0,
             alert_team: 0,
+            heard: 0,
+            aboard: 0,
+            ride: NONE,
             was: Look { pos, dir, hull: dir.to_angle(), flash: 0.0, hit: 0.0 },
-        });
-        if kind == Kind::Barracks {
-            self.barracks.push(self.units.len() as u32 - 1);
         }
-        if kind == Kind::Flag {
-            self.flags.push(self.units.len() as u32 - 1);
-        }
-        if kind == Kind::Carrier {
-            self.carriers.push(self.units.len() as u32 - 1);
-        }
-        true
     }
 
     /// Give every defender without a flag the nearest one of its color. Ones
@@ -1104,8 +1137,8 @@ impl World {
         if kind == Kind::Carrier {
             if let Some(c) = self.carrier_at(pos) {
                 let u = &mut self.units[c];
-                if u.cap != self.place_load {
-                    u.cap = self.place_load;
+                if u.cap != self.place_load.min(carrier::HOLDS) {
+                    u.cap = self.place_load.min(carrier::HOLDS);
                     self.rev += 1;
                 }
                 return false;
@@ -1194,19 +1227,12 @@ impl World {
         }
     }
 
-    /// Move every unit inside the box to `team`. Returns how many changed.
-    pub fn convert_rect(&mut self, a: Vec2, b: Vec2, team: u8) -> usize {
-        let mn = a.min(b);
-        let mx = a.max(b);
+    /// Troops `which` change sides to `team`; returns how many weren't on it.
+    fn convert(&mut self, which: &[usize], team: u8) -> usize {
         let mut n = 0;
-        for m in &mut self.mines {
-            if m.team != team && m.pos.cmpge(mn).all() && m.pos.cmple(mx).all() {
-                m.team = team;
-                self.rev += 1;
-            }
-        }
-        for u in &mut self.units {
-            if u.team != team && u.pos.x >= mn.x && u.pos.y >= mn.y && u.pos.x <= mx.x && u.pos.y <= mx.y {
+        for &i in which {
+            let u = &mut self.units[i];
+            if u.team != team {
                 u.team = team;
                 // Old target may now be a friend; old jobs may be for the old side.
                 u.target = NONE;
@@ -1214,6 +1240,7 @@ impl World {
                 u.task = TASK_NONE;
                 u.flags &= !(F_HOLD | F_AIR);
                 u.intel = 0;
+                u.heard = 0;
                 n += 1;
             }
         }
@@ -1259,6 +1286,8 @@ impl World {
 
     pub fn clear_all(&mut self) {
         self.follow = NONE;
+        self.selected.clear();
+        self.selected_mines.clear();
         self.hands = None;
         self.immortal = false;
         self.units.clear();
@@ -1310,8 +1339,9 @@ impl World {
         self.fx.clear();
         self.storms.clear();
         self.fires.clear();
-        self.leaving.clear();
+        self.riders.clear();
         self.sightings.clear();
+        self.news = [0; MAX_TEAMS];
         self.kills = [0; MAX_TEAMS];
         self.losses = [0; MAX_TEAMS];
         self.time = 0.0;
@@ -1322,7 +1352,7 @@ impl World {
     }
 
     pub fn snapshot(&self) -> Snapshot {
-        Snapshot { units: self.units.clone(), squads: self.squads.clone(), walls: self.walls.clone(), mines: self.mines.clone(), arena: self.arena, land: self.land }
+        Snapshot { units: self.units.clone(), squads: self.squads.clone(), walls: self.walls.clone(), mines: self.mines.clone(), riders: self.riders.clone(), arena: self.arena, land: self.land }
     }
 
     pub fn restore(&mut self, s: &Snapshot) {
@@ -1331,6 +1361,8 @@ impl World {
         self.hands = None;
         self.immortal = false;
         self.units = s.units.clone();
+        let n = self.units.len() as u32;
+        self.selected.retain(|&i| i < n);
         self.squads = s.squads.clone();
         self.walls = s.walls.clone();
         self.walls.version = v + 1;
@@ -1339,6 +1371,7 @@ impl World {
         self.arena = s.arena;
         self.land = s.land;
         self.reset_battle_state();
+        self.riders = s.riders.clone();
     }
 
     pub fn recount(&mut self) {
@@ -1348,9 +1381,15 @@ impl World {
         self.carriers.clear();
         // Scouts are summed apart: their army isn't where they are.
         let mut sums = [[Vec2::ZERO; 2]; MAX_TEAMS];
+        // Nor are empty carriers anybody's army.
+        let mut parked = [0u32; MAX_TEAMS];
         for (i, u) in self.units.iter().enumerate() {
             self.counts[u.team as usize][u.kind as usize] += 1;
-            sums[u.team as usize][(u.kind == Kind::Scout) as usize] += u.pos;
+            if u.empty_carrier() {
+                parked[u.team as usize] += 1;
+            } else {
+                sums[u.team as usize][(u.kind == Kind::Scout) as usize] += u.pos;
+            }
             if u.kind == Kind::Barracks {
                 self.barracks.push(i as u32);
             }
@@ -1365,7 +1404,7 @@ impl World {
         let mut armies = 0u8;
         for t in 0..MAX_TEAMS {
             let scouts = self.counts[t][Kind::Scout as usize];
-            let others = self.counts[t].iter().sum::<u32>() - scouts;
+            let others = self.counts[t].iter().sum::<u32>() - scouts - parked[t];
             self.present |= ((scouts + others > 0) as u8) << t;
             armies |= ((others > 0) as u8) << t;
             self.centroids[t] = match (others, scouts) {
@@ -1401,7 +1440,6 @@ impl World {
     /// next one blend from how things were to how they are now (see `lag`).
     pub fn update(&mut self, dt: f32, steps: usize) {
         self.units.par_iter_mut().for_each(|u| u.was = u.look(0.0));
-        self.leaving.iter_mut().for_each(|u| u.was = u.look(0.0));
         self.batch = 0.0;
         let t0 = Instant::now();
         for _ in 0..steps {
@@ -1433,6 +1471,7 @@ impl World {
         self.tgrid.build(&self.units);
         self.stamp_barracks();
         self.count_attackers();
+        self.find_rides();
         if self.tick % 15 == 1 {
             self.raise_alarms();
         }
@@ -1458,7 +1497,6 @@ impl World {
                 explore: &self.explore_occ,
                 flags: &self.flag_occ,
                 sight: &self.sight_occ,
-                edge: &self.edge_occ,
             };
             if lacks {
                 self.flow.fill(&goals);
@@ -1470,7 +1508,7 @@ impl World {
             }
         }
 
-        let sighted = self.sighted();
+        let sight_from = self.sight_from();
         squads::update(
             &mut self.squads,
             &squads::Field {
@@ -1482,7 +1520,7 @@ impl World {
                 foes: self.foes,
                 dt,
                 muster: self.tick == 1,
-                sighted,
+                sight_from,
             },
         );
 
@@ -1514,8 +1552,11 @@ impl World {
                 scouted: &self.scouted,
                 sectors: self.sectors,
                 driven,
-                sighted: self.sighted(),
                 sightings: &self.sightings,
+                sight_from: self.sight_from(),
+                news: self.news,
+                news_about: self.news_about,
+                unheard: self.unheard,
                 arena: self.arena,
                 grain: self.grain,
                 tick: self.tick,
@@ -1567,7 +1608,6 @@ impl World {
         self.run_mines();
         self.run_fires(dt);
         self.tell_sightings();
-        self.see_off_carriers(dt);
         self.run_storms(dt);
         self.update_tracers(dt);
         self.fx.update(dt);
@@ -1581,6 +1621,7 @@ impl World {
     fn tally_intel(&mut self) -> u64 {
         self.ignorant = [0; MAX_TEAMS];
         self.learned = [0; MAX_TEAMS];
+        self.unheard = 0;
         let mut want = 0u64;
         self.scouts.clear();
         for (i, u) in self.units.iter().enumerate() {
@@ -1591,9 +1632,6 @@ impl World {
             if !u.last_seen {
                 self.learned[t] |= intel;
             }
-            if u.kind == Kind::Carrier && u.task == carrier::TASK_LEAVE {
-                want |= 1 << TO_EDGE;
-            }
             if u.flag != NONE && (u.target != NONE || u.slot.distance_squared(u.pos) > 36.0) {
                 want |= 1 << (TO_FLAG + t);
             }
@@ -1601,6 +1639,9 @@ impl World {
                 continue;
             }
             if u.kind != Kind::Scout {
+                if !u.kind.is_static() && u.heard < self.news[t] {
+                    self.unheard |= 1 << t;
+                }
                 self.ignorant[t] |= enemies & !intel;
                 if intel != enemies {
                     want |= (intel as u64) << TO_TEAM;
@@ -1645,7 +1686,8 @@ impl World {
             let untold = self.untold();
             for u in self.units.iter().filter(|u| u.kind != Kind::Scout && report & (1 << u.team) != 0) {
                 let news = carried[u.team as usize] & self.present & !(1 << u.team);
-                if news & !u.known() != 0 || untold & (1 << u.team) != 0 {
+                let unheard = !u.omni && !u.kind.is_static() && u.heard < self.news[u.team as usize];
+                if news & !u.known() != 0 || untold & (1 << u.team) != 0 || unheard {
                     self.report_occ[self.cgrid.cell_index(u.pos)] |= 1 << u.team;
                 }
             }
@@ -1675,29 +1717,13 @@ impl World {
         }
     }
 
-    /// Where the sighting and way-out fields lead.
+    /// Where the sighting field leads.
     fn mark_more_goals(&mut self, want: u64) {
         if (want >> TO_SIGHT) & 0xFF != 0 {
             self.sight_occ.clear();
             self.sight_occ.resize(self.walls.w * self.walls.w, 0);
             for s in self.sightings.iter().filter(|s| s.told) {
                 self.sight_occ[self.cgrid.cell_index(s.pos)] |= 1 << s.team;
-            }
-        }
-        if want & (1 << TO_EDGE) != 0 && self.edge_occ.is_empty() {
-            self.edge_occ.resize(self.walls.w * self.walls.w, 0);
-        }
-        if want & (1 << TO_EDGE) != 0 {
-            // Every open cell along the edge of the battlefield.
-            self.edge_occ.fill(0);
-            let (mn, mx) = super::terrain::arena(self.arena);
-            let (a, b) = (Walls::cell_of(mn + CELL * 0.5), Walls::cell_of(mx - CELL * 0.5));
-            for y in a.1..=b.1 {
-                for x in a.0..=b.0 {
-                    if (x == a.0 || x == b.0 || y == a.1 || y == b.1) && !blocks_move(self.walls.get(x, y)) {
-                        self.edge_occ[y as usize * self.walls.w + x as usize] = 1;
-                    }
-                }
             }
         }
     }
@@ -1956,7 +1982,7 @@ impl World {
             Ev::Ride { from, to, team } => self.ride(from, to, team),
             Ev::Sighted { team, enemy, pos, by } => self.note_sighting(team, enemy, pos, by),
             Ev::Unload { carrier, count } => self.unload(carrier as usize, count),
-            Ev::Depart { carrier } => self.depart(carrier as usize),
+            Ev::Board { carrier, troop } => self.board(carrier as usize, troop as usize),
             Ev::Slam { pos, team } => {
                 self.sound(pos, SoundKind::Slam);
                 self.blast(pos, SLAM_RADIUS, SLAM_DMG, team, 0.2, NONE, Hit::Ranged);
@@ -3196,8 +3222,8 @@ impl World {
                 }
                 continue;
             }
-            if u.kind == Kind::Carrier && u.garrison != EMPTY_GARRISON {
-                self.losses[u.team as usize] += u.cap;
+            if u.kind == Kind::Carrier {
+                self.losses[u.team as usize] += u.load();
             }
             if u.kind.is_vehicle() {
                 self.blast_fx(u.pos, u.kind.stats().radius * 2.2, false);
@@ -3260,6 +3286,9 @@ impl World {
             if u.home != NONE {
                 u.home = remap.get(u.home as usize).copied().unwrap_or(NONE);
             }
+            if u.ride != NONE {
+                u.ride = remap.get(u.ride as usize).copied().unwrap_or(NONE);
+            }
             // Medics keep the unit they shadow in task_cell (see medic_follow).
             if u.kind == Kind::Medic && u.task_cell != NONE {
                 u.task_cell = remap.get(u.task_cell as usize).copied().unwrap_or(NONE);
@@ -3272,6 +3301,19 @@ impl World {
         }
         if self.follow != NONE {
             self.follow = remap.get(self.follow as usize).copied().unwrap_or(NONE);
+        }
+        // Gone with their carrier.
+        let units = &self.units;
+        self.riders.retain_mut(|r| {
+            r.carrier = remap.get(r.carrier as usize).copied().unwrap_or(NONE);
+            if r.unit.home != NONE {
+                r.unit.home = remap.get(r.unit.home as usize).copied().unwrap_or(NONE);
+            }
+            units.get(r.carrier as usize).is_some_and(|c| c.kind == Kind::Carrier)
+        });
+        if !self.selected.is_empty() {
+            let picked = std::mem::take(&mut self.selected);
+            self.selected = picked.into_iter().filter_map(|i| remap.get(i as usize).copied()).filter(|&i| i != NONE).collect();
         }
         self.recount();
     }
@@ -3583,6 +3625,7 @@ fn think_flash(i: usize, c: &Ctx, ev: &mut Vec<Ev>) -> Unit {
     if (tgt == NONE && n.idle == 0.0 || n.retarget <= 0.0) && enemies != 0 {
         n.retarget = 0.15;
         hear(i, c, &mut n);
+        lastseen::hear_news(i, c, &mut n);
         let known = n.known();
         let mut checks = 0;
         // On guard there's no point looking past the ground he looks after.
@@ -3935,7 +3978,9 @@ fn scout_look(c: &Ctx, n: &mut Unit, enemies: u8, ev: &mut Vec<Ev>) -> u32 {
         if let Some(o) = c.units.get(army as usize) {
             ev.push(Ev::Sighted { team: n.team, enemy: o.team, pos: o.pos, by: n.seed });
         }
-        if lastseen::untold_by(c, n) {
+        // Back with news, and among its own until they've all heard it.
+        let spreading = n.heard > 0 && n.heard == c.news[n.team as usize] && c.unheard & (1 << n.team) != 0;
+        if lastseen::untold_by(c, n) || spreading {
             n.task = TASK_REPORT;
         } else if n.task == TASK_REPORT {
             n.task = TASK_NONE;
@@ -3979,7 +4024,9 @@ fn scout_move(i: usize, c: &Ctx, n: &mut Unit) -> Vec2 {
     let into_enemy = threat.is_some_and(|t| t.length() < SCOUT_KEEP_OFF && t.dot(heading) > 0.0);
     let last_seen = |x: i32, y: i32| c.scouted[team * c.sectors * c.sectors + y as usize * c.sectors + x as usize];
     let seen_already = n.task != TASK_DETOUR && c.time - last_seen((n.slot.x / SECTOR) as i32, (n.slot.y / SECTOR) as i32) < 5.0;
-    if n.special <= 0.0 || heading.length() < 8.0 || into_enemy || seen_already {
+    // Two picked the same place at once: the one placed later picks again.
+    let doubled = c.scouts.iter().any(|&j| (j as usize) < i && c.units[j as usize].team == u.team && c.units[j as usize].slot.distance(n.slot) < SECTOR * 2.0);
+    if n.special <= 0.0 || heading.length() < 8.0 || into_enemy || seen_already || doubled {
         // Where there's most ground not scouted lately, not too far, and away
         // from the enemy.
         let mut rng = fastrand::Rng::with_seed(((u.seed as u64) << 32) ^ (c.time * 60.0) as u64 ^ ((i as u64) << 48));
@@ -4006,6 +4053,14 @@ fn scout_move(i: usize, c: &Ctx, n: &mut Unit) -> Vec2 {
             }
             if threat.is_some_and(|t| t.dot(to) > 0.0) {
                 score -= 200.0;
+            }
+            // Split up: never where another of its scouts is or is going.
+            for &j in c.scouts.iter().filter(|&&j| j as usize != i) {
+                let o = &c.units[j as usize];
+                if o.team == u.team {
+                    let near = o.slot.distance(p).min(o.pos.distance(p));
+                    score -= (1.0 - near / (SECTOR * 3.0)).max(0.0) * 400.0;
+                }
             }
             if score > best {
                 best = score;
@@ -4035,7 +4090,7 @@ fn scout_move(i: usize, c: &Ctx, n: &mut Unit) -> Vec2 {
 /// no enemy itself.
 fn sight_way(c: &Ctx, u: &Unit, known: u8) -> Option<usize> {
     let w = TO_SIGHT + u.team as usize;
-    let ok = known == 0 && !u.omni && u.kind != Kind::Scout && c.sighted & (1 << u.team) != 0 && c.flow.ready & (1 << w) != 0;
+    let ok = known == 0 && !u.omni && u.kind != Kind::Scout && u.heard >= c.sight_from[u.team as usize] && c.flow.ready & (1 << w) != 0;
     ok.then_some(w)
 }
 
@@ -4291,6 +4346,7 @@ fn think(i: usize, c: &Ctx, ev: &mut Vec<Ev>) -> Unit {
     if n.retarget <= 0.0 {
         n.retarget = 0.22 + (u.seed % 64) as f32 * 0.0025;
         hear(i, c, &mut n);
+        lastseen::hear_news(i, c, &mut n);
         n.flags &= !F_CLEAR;
         if post.is_some() && u.slot != NO_POST && squads::walkable(c.walls, u.pos, u.slot) {
             n.flags |= F_CLEAR;
@@ -4484,6 +4540,8 @@ fn think(i: usize, c: &Ctx, ev: &mut Vec<Ev>) -> Unit {
         n.idle += dt;
     }
     let holding = n.flags & F_HOLD != 0;
+    // On the way to get into a carrier.
+    let to_ride = if u.ride != NONE { carrier::to_ride(i, c, &mut n, tgt, ev) } else { None };
 
     // ---- decide desired velocity
     let mut desired = Vec2::ZERO;
@@ -4522,6 +4580,8 @@ fn think(i: usize, c: &Ctx, ev: &mut Vec<Ev>) -> Unit {
         }
     } else if is_engineer && n.task != TASK_NONE {
         engineer_work(c, u, &mut n, &mut desired, &mut face, ev);
+    } else if let Some(v) = to_ride {
+        desired = v;
     } else if let (Some(q), true) = (squad, tgt == NONE || has_enemy_target) {
         // In formation: keep the slot, shooting at whatever comes in range.
         desired = keep_slot(c, u, q);
@@ -5274,12 +5334,13 @@ mod tests {
     }
 
     #[test]
-    fn convert_rect_switches_team_inside_box_only() {
+    fn converting_switches_team_inside_box_only() {
         let mut w = World::new();
         assert!(w.spawn(Kind::Infantry, 1, Vec2::new(100.0, 100.0), Vec2::X));
         assert!(w.spawn(Kind::Tank, 2, Vec2::new(105.0, 102.0), Vec2::X));
         assert!(w.spawn(Kind::Infantry, 1, Vec2::new(200.0, 200.0), Vec2::X));
-        let n = w.convert_rect(Vec2::new(90.0, 90.0), Vec2::new(110.0, 110.0), 4);
+        w.select_rect(Vec2::new(90.0, 90.0), Vec2::new(110.0, 110.0));
+        let n = w.edit(edit::Change::Team(4));
         assert_eq!(n, 2);
         assert_eq!(w.units[0].team, 4);
         assert_eq!(w.units[1].team, 4);

@@ -18,9 +18,7 @@ pub const TO_EXPLORE: usize = MAX_TEAMS * 3;
 pub const TO_FLAG: usize = MAX_TEAMS * 4;
 /// To where a team's scouts last saw the enemy.
 pub const TO_SIGHT: usize = MAX_TEAMS * 5;
-/// Out of the battlefield, for everyone (one field, not one per team).
-pub const TO_EDGE: usize = MAX_TEAMS * 6;
-const FIELDS: usize = MAX_TEAMS * 6 + 1;
+const FIELDS: usize = MAX_TEAMS * 6;
 
 pub struct FlowFields {
     /// Nav cells along a side of the map.
@@ -52,8 +50,6 @@ pub struct Goals<'a> {
     pub flags: &'a [u8],
     /// Per nav cell: teams whose scouts last saw the enemy there.
     pub sight: &'a [u8],
-    /// Per nav cell: 1 along the edge of the battlefield.
-    pub edge: &'a [u8],
 }
 
 /// A background job's own copy of the maps in `Goals`.
@@ -65,7 +61,6 @@ struct Map {
     explore: Vec<u8>,
     flags: Vec<u8>,
     sight: Vec<u8>,
-    edge: Vec<u8>,
 }
 
 /// Fields being computed on other threads while the battle goes on.
@@ -154,7 +149,6 @@ impl FlowFields {
             (&mut map.explore, g.explore, (g.want >> TO_EXPLORE) & 0xFF != 0),
             (&mut map.flags, g.flags, (g.want >> TO_FLAG) & 0xFF != 0),
             (&mut map.sight, g.sight, (g.want >> TO_SIGHT) & 0xFF != 0),
-            (&mut map.edge, g.edge, (g.want >> TO_EDGE) & 1 != 0),
         ];
         for (to, from, _) in copies.into_iter().filter(|c| c.2) {
             to.clear();
@@ -173,7 +167,6 @@ impl FlowFields {
                 explore: &m.explore,
                 flags: &m.flags,
                 sight: &m.sight,
-                edge: &m.edge,
             };
             dist.par_iter_mut().enumerate().filter(|(i, _)| fields & (1 << i) != 0).for_each(|(i, d)| field(i, d, &g));
             // Nobody is waiting if the battle was thrown away meanwhile.
@@ -282,8 +275,7 @@ fn field(i: usize, d: &mut Vec<u16>, g: &Goals) {
         TO_REPORT => (g.report, bit),
         TO_EXPLORE => (g.explore, bit),
         TO_FLAG => (g.flags, bit),
-        TO_SIGHT => (g.sight, bit),
-        _ => (g.edge, 1),
+        _ => (g.sight, bit),
     };
     dial(d, g.tiles, to, teams);
 }

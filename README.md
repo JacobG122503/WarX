@@ -31,7 +31,7 @@ The first build takes a minute or two. After that it's fast.
 | B | Barracks |
 | L | Flag |
 | O | Fort |
-| T | Convert Team: drag a box over troops to switch them to the selected team |
+| T | Edit: click a troop or drag a box over several to select them, then change them |
 | (click only) | Flamethrower, Troop Carrier, Land Mine, Terrain Editor |
 | ⌘Z / Shift+⌘Z (Ctrl+Z / Ctrl+Y) | Undo / redo edits made before the battle |
 | Q / E | Box / Brush placement |
@@ -121,19 +121,31 @@ Troops placed without it stay where they are until they see an enemy, come under
 landing within 4 m tell them where that team is, even from out of sight. Scouts
 always start without intel and go looking. When one spots an enemy army, an exclamation mark in
 that army's color appears over its head and it runs back to tell its own troops. Everyone within 12 m hears it, and troops who
-know pass it on to others within 7 m, so the news spreads through a big army in seconds. They then
+know pass it on to others within 7 m, so the news spreads through a big army in seconds. Each troop
+gets the exclamation mark when the news reaches it. They then
 attack the team that was found, and only that team. If the scout dies on the way back, the news is lost.
 Seeing an enemy scout doesn't reveal where its army is.
 
 Scouts placed with **Realistic** checked (in the Scout's placement options) only report where they saw an
 enemy army, not where it is now. They run back with it, and their army marches to that spot to look for
-itself. Once troops get there, that report is dropped, whatever they find: if the enemy has moved
+itself; troops the word hasn't reached yet keep doing what they were doing. Until a scout gets back, the
+army goes by the last report it was given. Realistic scouts split up to look in different places. Once troops get there, that report is dropped, whatever they find: if the enemy has moved
 on, they need another scout to find it. An army seen again more than 20 m
 from where it was is news again. Without Realistic, a scout's news keeps its army up to date on where that
 team is from then on.
 
 Armies march on the enemy's troops, defenses and flags, never on its scouts. They shoot scouts that come
 within range but don't chase them, unless the enemy has nothing but scouts left.
+
+## Editing placed troops
+
+**Edit** (T) selects troops already on the field: click one, or drag a box over several, and mines in
+the box come too. The selected troops get a ring, and the window at the top left shows what you'd set
+when placing them, as they are now: team, troop type, Intel, Defend, Realistic for scouts, the spawn
+rate and limit for barracks, and how many a carrier takes. A box is partly ticked when only some of them
+have it. Whatever you change applies to all of them, and a troop made into another type is made afresh
+where it stands, at full health. Undo takes back a run of changes of one sort at a time. Edit works during
+a battle too.
 
 ## Presets
 
@@ -174,18 +186,21 @@ Presets are stored in `~/Library/Application Support/WarX/presets/`.
 - **Tank**: heavily armored cannon. Shells explode on impact, hurting every enemy nearby and smashing defenses.
   With no way around a wall, it shells and grinds its way through.
   Drives over barbed wire and grinds through sandbags and walls.
-- **MG Truck**: a pickup with a machine gun on the back. The fastest vehicle, at 15 m/s (54 km/h). It circles the enemy, firing as
+- **MG Truck**: a pickup with a machine gun on the back. The fastest vehicle, at 11 m/s (40 km/h). It circles the enemy, firing as
   it goes, and parks to shoot when friends are in the way.
-- **Mortar Truck**: a pickup with a mortar on the back, 13 m/s. Parks to lob shells over walls from up to 130 m, and
+- **Mortar Truck**: a pickup with a mortar on the back, 9.5 m/s. Parks to lob shells over walls from up to 130 m, and
   drives off when anyone gets within 30 m, since it can't hit anything closer than 25 m.
 
-- **Troop Carrier**: a covered truck with no gun, 14 m/s. It's empty when placed: pick any troop on foot,
-  specials included (not a vehicle or emplacement), and drop it on the carrier to load it with that troop. **Carries** in
-  its placement options sets how many, and dropping a carrier on a carrier changes that. It drives toward
-  the enemy, stops short, drops the ramp and lets them out the back, then drives off the battlefield.
-  Once it's out of sight it's gone; if you're watching, it keeps driving until it's off the screen. If it's
-  shot up before it gets there, it lets them out where it is. Troops lost in a destroyed carrier
-  count as losses.
+- **Troop Carrier**: a covered truck with no gun, 10 m/s. It holds up to 10 troops, the driver included,
+  and always belongs to a team. It's empty when placed: pick any troop on foot, specials included (not a
+  vehicle or emplacement), and drop it on the carrier to load it with that troop. **Carries** in its
+  placement options sets how many, and dropping a carrier on a carrier changes that. An empty carrier
+  also fills up on the field: troops with a walk of 150 m or more to the enemy and a carrier within
+  50 m on their way get in, up to 10, and it sets off once they're all in. It drives toward the enemy,
+  stops short and lets everyone out the back, then stays there, empty, for its side to use again. If
+  it's shot up before it gets there, it lets them out where it is. Nobody aims at an empty carrier
+  (blasts still hurt it), and it doesn't keep its side in the battle. An enemy who gets into one takes
+  it for their own side. Troops lost in a destroyed carrier count as losses.
 
 Trucks have light armor, can't break through walls and are slowed by barbed wire. Engineers can repair them.
 
@@ -285,8 +300,8 @@ old map back with all of it. Clear keeps the land and removes the rest, and pres
 - **Barbed wire**: slows troops to a crawl.
 - **Land Mine**: click to lay one, or drag to lay a row of them 4 m apart. A mine belongs to the team that
   was selected and goes off under the first enemy to step or drive on it, hurting everyone within 4 m and
-  crippling a vehicle on top. Friends walk over their own mines. The eraser picks them up and Convert
-  Team turns them over.
+  crippling a vehicle on top. Friends walk over their own mines. The eraser picks them up, and Edit can
+  hand them to another team.
 
 Troops that are fully walled off wait at the wall facing the enemy. They never break out on their own.
 

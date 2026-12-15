@@ -223,7 +223,7 @@ pub fn flamers_test(world: &mut World) {
 pub fn carriers_test(world: &mut World) {
     world.clear_all();
     let m = MAP_SIZE * 0.5;
-    world.place_load = 12;
+    world.place_load = 10;
     for (k, y) in [-14.0, 14.0].into_iter().enumerate() {
         let at = Vec2::new(m - 120.0 - k as f32 * 6.0, m + y);
         world.place(Kind::Carrier, 0, at, Vec2::X);
@@ -233,6 +233,21 @@ pub fn carriers_test(world: &mut World) {
     for k in 0..12 {
         world.place_mine(Vec2::new(m + 14.0 + (k % 2) as f32 * 3.0, m - 22.0 + k as f32 * 4.0), 1);
     }
+}
+
+/// An army a long way from the enemy, with empty carriers of its own and one
+/// of the enemy's beside it.
+pub fn rides_test(world: &mut World) {
+    world.clear_all();
+    let m = MAP_SIZE * 0.5;
+    world.place_load = 0;
+    for (k, team) in [0u8, 0, 1].into_iter().enumerate() {
+        world.place(Kind::Carrier, team, Vec2::new(m - 330.0, m - 30.0 + k as f32 * 30.0), Vec2::X);
+    }
+    world.place_intel = true;
+    fill_rect(world, Kind::Infantry, 0, Vec2::new(m - 380.0, m - 40.0), Vec2::new(m - 360.0, m + 40.0), 2.5, Vec2::X);
+    world.place_intel = false;
+    fill_rect(world, Kind::Infantry, 1, Vec2::new(m + 300.0, m - 20.0), Vec2::new(m + 308.0, m + 20.0), 2.0, -Vec2::X);
 }
 
 /// Generated land with an army on each side of it.

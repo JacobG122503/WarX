@@ -581,7 +581,7 @@ pub static STATS: [Stats; KIND_COUNT] = [
         name: "MG Truck",
         blurb: "Pickup with a machine gun on the back. Fast; circles the enemy and fires on the move.",
         hp: 700.0,
-        speed: 15.0,
+        speed: 11.0,
         radius: 1.3,
         range: 58.0,
         acquire: 75.0,
@@ -606,7 +606,7 @@ pub static STATS: [Stats; KIND_COUNT] = [
         name: "Mortar Truck",
         blurb: "Pickup with a mortar on the back. Stops to lob shells over walls, and drives off when anyone gets close.",
         hp: 600.0,
-        speed: 13.0,
+        speed: 9.5,
         radius: 1.3,
         range: 130.0,
         acquire: 140.0,
@@ -653,13 +653,13 @@ pub static STATS: [Stats; KIND_COUNT] = [
         repair: 0.0,
         regen: 0.0,
     },
-    // No gun: placed empty like a barracks, then filled by dropping troops on
-    // it. What it does is in sim/carrier.rs.
+    // No gun: placed empty, then filled by dropping troops on it, or by
+    // troops on the field. What it does is in sim/carrier.rs.
     Stats {
         name: "Troop Carrier",
-        blurb: "Armored truck. Drives its troops up to the enemy, lets them out, and leaves.",
+        blurb: "Armored truck. Drives up to ten troops to the enemy and lets them out.",
         hp: 1100.0,
-        speed: 14.0,
+        speed: 10.0,
         radius: 1.4,
         range: 0.0,
         acquire: 60.0,

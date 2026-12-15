@@ -17,8 +17,8 @@ pub enum Tool {
     Defense(Tile),
     Fort,
     Erase,
-    /// Drag a box: troops inside switch to the selected team.
-    Convert,
+    /// Click or drag a box to pick troops, then change them as if placing them anew.
+    Edit,
     /// A click lays one, a drag a row of them.
     Mine,
 }
@@ -193,6 +193,9 @@ pub struct Game {
     /// (troop count, walls version, world rev) when the current mouse edit
     /// began, to drop history entries for clicks that changed nothing.
     edit_start: Option<(usize, u64, u64)>,
+    /// The last change made to the troops picked with the Edit tool: more of
+    /// the same sort go in the same history entry.
+    last_change: Option<crate::sim::world::edit::Change>,
     rng: fastrand::Rng,
 }
 
@@ -256,6 +259,7 @@ impl Game {
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
             edit_start: None,
+            last_change: None,
             rng: fastrand::Rng::new(),
         }
     }
@@ -298,6 +302,24 @@ impl Game {
         self.drag = None;
     }
 
+    /// Change every troop picked with the Edit tool.
+    pub fn edit(&mut self, change: crate::sim::world::edit::Change) {
+        let more = self.last_change.is_some_and(|c| c.same_sort(change));
+        let before = (self.phase == Phase::Setup && !more).then(|| self.world.snapshot());
+        let n = self.world.edit(change);
+        if n == 0 {
+            return;
+        }
+        if let Some(s) = before {
+            self.push_undo(s);
+            self.redo_stack.clear();
+        }
+        self.last_change = Some(change);
+        if let crate::sim::world::edit::Change::Team(t) = change {
+            self.toast(format!("{} → {}", fmt_num(n), crate::sim::TEAM_NAMES[t as usize]));
+        }
+    }
+
     /// After a placement: back to "nothing selected" unless Shift is held.
     fn placed(&mut self) {
         if self.keep_tool {
@@ -321,7 +343,7 @@ impl Game {
     /// The eraser box being dragged right now, if any.
     pub fn erase_preview(&self) -> Option<(Vec2, Vec2)> {
         let d = self.drag?;
-        matches!(self.tool, Tool::Erase | Tool::Convert).then_some((d.start, self.mouse_world))
+        matches!(self.tool, Tool::Erase | Tool::Edit).then_some((d.start, self.mouse_world))
     }
 
     pub fn toast(&mut self, msg: impl Into<String>) {
@@ -796,16 +818,17 @@ impl Game {
                     self.world.place_mine(q, self.team);
                 }
             }
-            Tool::Convert => {
+            Tool::Edit => {
                 let (a, b) = if d.start.distance(end) < 0.5 {
                     (end - Vec2::splat(1.5), end + Vec2::splat(1.5))
                 } else {
                     (d.start, end)
                 };
-                let n = self.world.convert_rect(a, b, self.team);
-                if n > 0 {
-                    self.toast(format!("{} → {}", fmt_num(n), crate::sim::TEAM_NAMES[self.team as usize]));
-                }
+                self.world.select_rect(a, b);
+                self.last_change = None;
+                // It stays out, for what's picked to be changed.
+                self.finish_edit();
+                return;
             }
             _ => {}
         }
@@ -896,8 +919,10 @@ impl Game {
 
     pub fn update(&mut self, dt: f32) {
         self.cam.map = self.world.size();
-        // Carriers drive off out of sight of this.
-        self.world.view = Some((self.cam.screen_to_world(Vec2::ZERO), self.cam.screen_to_world(self.cam.viewport)));
+        if self.tool != Tool::Edit && !self.world.selected.is_empty() {
+            self.world.selected.clear();
+            self.world.selected_mines.clear();
+        }
         if self.phase == Phase::Running {
             self.bend_time(dt);
         }
@@ -1140,7 +1165,7 @@ mod tests {
         g.carrier_load = 25;
         drag(&mut g, A, A);
         let c = g.world.units[0];
-        assert_eq!((c.garrison, c.cap), (crate::sim::world::EMPTY_GARRISON, 25));
+        assert_eq!((c.garrison, c.cap), (crate::sim::world::EMPTY_GARRISON, crate::sim::world::HOLDS), "ten at most");
         g.tool = Tool::Troop(Kind::Shotgunner);
         drag(&mut g, A, A);
         assert_eq!(g.world.units.len(), 1, "it goes in, it isn't placed");
@@ -1213,10 +1238,22 @@ mod tests {
         }
         let mut g = game(Tool::Troop(Kind::Infantry), PlaceMode::Box);
         drag(&mut g, A, B);
-        g.team = 3;
-        g.tool = Tool::Convert;
+        g.tool = Tool::Edit;
         drag(&mut g, A - 2.0, B + 2.0);
-        assert!(g.world.units.iter().all(|u| u.team == 3));
+        assert_eq!(g.tool, Tool::Edit);
+        assert_eq!(g.world.selected.len(), g.world.units.len());
+        g.edit(crate::sim::world::edit::Change::Team(3));
+        g.edit(crate::sim::world::edit::Change::Team(4));
+        g.edit(crate::sim::world::edit::Change::Kind(Kind::Sniper));
+        assert!(g.world.units.iter().all(|u| u.team == 4 && u.kind == Kind::Sniper));
+        // Team changes in a row are one step back; the type change another.
+        g.undo();
+        assert!(g.world.units.iter().all(|u| u.team == 4 && u.kind == Kind::Infantry));
+        g.undo();
+        assert!(g.world.units.iter().all(|u| u.team == 0));
+        g.redo();
+        g.redo();
+        assert!(g.world.units.iter().all(|u| u.kind == Kind::Sniper));
         g.tool = Tool::Erase;
         drag(&mut g, A - 2.0, B + 2.0);
         assert!(g.world.units.is_empty());

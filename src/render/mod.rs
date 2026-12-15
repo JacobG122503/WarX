@@ -914,8 +914,6 @@ impl Renderer {
             })
         };
         self.units_scratch.par_extend(world.units.par_iter().filter_map(instance));
-        // Carriers on their way off the map, out of the battle already.
-        self.units_scratch.extend(world.leaving.iter().filter_map(instance));
         // Anything in view that moves by itself, even with the battle paused?
         self.animated = world.flags().any(|u| u.pos.cmpge(view_min).all() && u.pos.cmple(view_max).all())
             || self.units_scratch.iter().any(|u| u.radius * cam.zoom > 1.0 && moves_by_itself(u.kind_flags, u.hp));

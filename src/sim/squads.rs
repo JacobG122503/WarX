@@ -96,6 +96,8 @@ struct Tally {
     holding: u32,
     in_place: u32,
     known: u8,
+    /// Someone in it has heard where scouts saw the enemy.
+    heard: bool,
 }
 
 #[derive(Default)]
@@ -119,8 +121,9 @@ pub struct Field<'a> {
     pub dt: f32,
     /// First tick of the battle: whoever is here now is full strength.
     pub muster: bool,
-    /// Teams whose scouts have told them where they last saw the enemy.
-    pub sighted: u8,
+    /// Per team: the word from its scouts its troops must have heard to go
+    /// where they saw the enemy (u16::MAX: nowhere to go).
+    pub sight_from: [u16; MAX_TEAMS],
 }
 
 /// Block lookup by position, so a block only checks the ones near it.
@@ -169,6 +172,7 @@ pub fn update(squads: &mut Vec<Squad>, f: &Field) {
         let t = &mut tally[u.squad as usize];
         t.count += 1;
         t.known |= u.known();
+        t.heard |= u.heard >= f.sight_from[u.team as usize];
         t.contact += (u.flags & F_CONTACT != 0) as u32;
         t.engaged += (u.flags & F_ENGAGED != 0) as u32;
         t.healing += (u.flags & F_HEALING != 0) as u32;
@@ -187,7 +191,7 @@ pub fn update(squads: &mut Vec<Squad>, f: &Field) {
         q.way = f.flow.way(q.team as usize, q.known, enemies, q.pos);
         // Knowing of no enemy: to where scouts last saw one, if they did.
         let sight = TO_SIGHT + q.team as usize;
-        if q.way.is_none() && f.sighted & (1 << q.team) != 0 && f.flow.ready & (1 << sight) != 0 {
+        if q.way.is_none() && t.heard && f.flow.ready & (1 << sight) != 0 {
             q.way = Some(sight);
         }
         q.fd = f.flow.dist_at(q.way.unwrap_or(q.team as usize), q.pos);

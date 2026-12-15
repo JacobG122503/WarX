@@ -18,6 +18,9 @@ struct Buckets {
     used: Vec<u32>,
 }
 
+/// The key of a unit in no bucket.
+const LEFT_OUT: u32 = u32::MAX;
+
 impl Buckets {
     fn new(keys: usize) -> Self {
         Self { slot: vec![0; keys], spans: vec![[0; 2]], items: Vec::new(), used: Vec::new() }
@@ -45,15 +48,19 @@ impl Buckets {
         self.spans[*slot as usize][1] += 1;
     }
 
-    /// Puts unit `i` in the bucket for `keys[i]`, in order, once all are counted.
+    /// Puts unit `i` in the bucket for `keys[i]`, in order, once all are
+    /// counted. Leaves out the ones with key `LEFT_OUT`.
     fn fill(&mut self, keys: &[u32]) {
         let mut end = 0;
         for s in &mut self.spans[1..] {
             end += s[1];
             s[0] = end;
         }
-        self.items.resize(keys.len(), 0);
+        self.items.resize(end as usize, 0);
         for (i, &k) in keys.iter().enumerate().rev() {
+            if k == LEFT_OUT {
+                continue;
+            }
             let s = &mut self.spans[self.slot[k as usize] as usize][0];
             *s -= 1;
             self.items[*s as usize] = i as u32;
@@ -100,7 +107,8 @@ impl CollisionGrid {
             let k = self.cell_index(u.pos) as u32;
             self.keys.push(k);
             self.buckets.count(k);
-            if scouts || u.kind != Kind::Scout {
+            // Nor is an empty carrier anywhere to march on.
+            if (scouts || u.kind != Kind::Scout) && !u.empty_carrier() {
                 self.occ[k as usize] |= 1 << u.team;
             }
         }
@@ -178,6 +186,11 @@ impl TargetGrid {
         });
         self.keys.clear();
         for u in units {
+            // Nobody's after an empty carrier, nor hears anything from it.
+            if u.empty_carrier() {
+                self.keys.push(LEFT_OUT);
+                continue;
+            }
             let (cx, cy) = self.cell_xy(u.pos);
             let k = ((cy as usize * self.tw + cx as usize) * MAX_TEAMS + u.team as usize) as u32;
             self.keys.push(k);

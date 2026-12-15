@@ -443,10 +443,10 @@ pub(super) fn think(i: usize, c: &Ctx, hands: &Hands, ev: &mut Vec<Ev>) -> Unit 
             }
         }
         Kind::Carrier => {
-            let loaded = u.garrison != EMPTY_GARRISON && u.cap > 0;
+            let loaded = u.load() > 0;
             if hands.on(Button::Fire) && loaded && n.task != carrier::TASK_UNLOAD {
                 n.task = carrier::TASK_UNLOAD;
-                n.rate = (u.cap as f32 / 2.0).max(6.0);
+                n.rate = (u.load() as f32 / 2.0).max(6.0);
                 n.special = 1.0;
             }
             if n.task == carrier::TASK_UNLOAD && loaded {

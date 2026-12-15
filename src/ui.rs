@@ -868,12 +868,12 @@ fn left_panel(ctx: &egui::Context, game: &mut Game) {
                 }
                 ui.add_space(1.0);
             }
-            let conv = game.tool == Tool::Convert;
+            let editing = game.tool == Tool::Edit;
             let tc = team_color32(game.team as usize);
-            if tool_card(ui, conv, "Convert Team", "T", "Recruit troops to this color", |p, r| paint_convert_icon(p, r, tc))
+            if tool_card(ui, editing, "Edit", "T", "Team, type and orders of placed troops", |p, r| paint_convert_icon(p, r, tc))
                 .clicked()
             {
-                game.select(Tool::Convert);
+                game.select(Tool::Edit);
             }
 
             section(ui, "MAP");
@@ -979,7 +979,8 @@ fn troop_subtitle(kind: Kind) -> String {
 /// Placement options for the selected tool, in a small window at the top left
 /// of the map, under the title bar. It goes away with the tool once something is placed.
 fn tool_options(ctx: &egui::Context, game: &mut Game) {
-    if !matches!(game.tool, Tool::Troop(k) if k != Kind::Flag) && !matches!(game.tool, Tool::Defense(_) | Tool::Fort) {
+    let editing = game.tool == Tool::Edit && (!game.world.selected.is_empty() || !game.world.selected_mines.is_empty());
+    if !editing && !matches!(game.tool, Tool::Troop(k) if k != Kind::Flag) && !matches!(game.tool, Tool::Defense(_) | Tool::Fort) {
         return;
     }
     let free = ctx.available_rect().shrink(10.0);
@@ -1009,6 +1010,10 @@ fn tool_options(ctx: &egui::Context, game: &mut Game) {
                     if let Tool::Defense(_) = game.tool {
                         segmented(ui, &mut game.wall_line, &[(true, "Line"), (false, "Paint")]);
                         slider_row(ui, "Thickness", egui::Slider::new(&mut game.wall_radius, 1.0..=8.0).suffix(" m"));
+                        return;
+                    }
+                    if editing {
+                        edit_options(ui, game);
                         return;
                     }
                     if game.tool == Tool::Fort {
@@ -1046,7 +1051,7 @@ fn tool_options(ctx: &egui::Context, game: &mut Game) {
                             ui.spacing_mut().item_spacing.x = 6.0;
                             let load = game.carrier_load.to_string();
                             if let Some(v) = text_box_row(ui, "Carries", &load, "").and_then(|t| read_number(&t)) {
-                                game.carrier_load = v.min(u32::MAX as f64) as u32;
+                                game.carrier_load = v.min(crate::sim::world::HOLDS as f64) as u32;
                             }
                             ui.label("troops");
                         });
@@ -1089,6 +1094,111 @@ fn tool_options(ctx: &egui::Context, game: &mut Game) {
                     }
                 });
         });
+}
+
+/// What the troops picked with the Edit tool are, to change as if placing them.
+fn edit_options(ui: &mut egui::Ui, game: &mut Game) {
+    use crate::sim::world::edit::Change;
+    let picked: Vec<crate::sim::world::Unit> = game.world.selection().copied().collect();
+    let n = picked.len() + game.world.selected_mines.len();
+    ui.label(RichText::new(format!("{} selected", fmt_num(n))).size(12.0).family(semi()).color(TEXT));
+    let mut change = None;
+    // The same for all of them, if it is.
+    fn all<T: PartialEq + Copy>(v: impl Iterator<Item = T>) -> Option<T> {
+        let mut v = v.peekable();
+        let first = *v.peek()?;
+        v.all(|x| x == first).then_some(first)
+    }
+    let mine_teams = game.world.mines.iter().filter(|m| game.world.selected_mines.contains(&m.pos)).map(|m| m.team);
+    let team = all(picked.iter().map(|u| u.team).chain(mine_teams));
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 2.0;
+        for t in 0..MAX_TEAMS {
+            let (rect, resp) = ui.allocate_exact_size(Vec2::splat(22.0), Sense::click());
+            let p = ui.painter();
+            let on = team == Some(t as u8);
+            p.circle_filled(rect.center(), if on { 8.5 } else { 7.0 }, team_color32(t));
+            if on {
+                p.circle_stroke(rect.center(), 10.5, Stroke::new(1.5_f32, Color32::WHITE));
+            } else if resp.hovered() {
+                p.circle_stroke(rect.center(), 9.5, Stroke::new(1.0_f32, Color32::from_gray(150)));
+            }
+            if resp.on_hover_text(TEAM_NAMES[t]).clicked() {
+                change = Some(Change::Team(t as u8));
+            }
+        }
+    });
+    if !picked.is_empty() {
+        let kind = all(picked.iter().map(|u| u.kind));
+        egui::ComboBox::from_id_salt("edit kind")
+            .width(150.0)
+            .selected_text(kind.map_or("Mixed", |k| k.name()))
+            .show_ui(ui, |ui| {
+                for k in Kind::ALL {
+                    if ui.selectable_label(kind == Some(k), k.name()).clicked() {
+                        change = Some(Change::Kind(k));
+                    }
+                }
+            });
+        // A box for each order any of them takes; partly ticked when only some have it.
+        let mut tick = |ui: &mut egui::Ui, label: &str, of: &dyn Fn(&crate::sim::world::Unit) -> Option<bool>, make: fn(bool) -> Change| {
+            let v: Vec<bool> = picked.iter().filter_map(of).collect();
+            if v.is_empty() {
+                return;
+            }
+            let (some, every) = (v.iter().any(|&b| b), v.iter().all(|&b| b));
+            let mut on = every;
+            if ui.add(egui::Checkbox::new(&mut on, label).indeterminate(some && !every)).clicked() {
+                change = Some(make(on));
+            }
+        };
+        ui.horizontal(|ui| {
+            visible_checkboxes(ui);
+            tick(ui, "Intel", &|u| (u.kind != Kind::Scout && u.kind != Kind::Flag).then_some(u.omni), Change::Intel);
+            tick(ui, "Defend", &|u| (!u.kind.is_static() && u.kind != Kind::Carrier).then_some(u.defend), Change::Defend);
+            tick(ui, "Realistic", &|u| (u.kind == Kind::Scout).then_some(u.last_seen), Change::Realistic);
+        });
+        let barracks: Vec<_> = picked.iter().filter(|u| u.kind == Kind::Barracks).collect();
+        if !barracks.is_empty() {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                let every = all(barracks.iter().map(|u| 1.0 / u.rate.max(1e-6))).map_or(String::new(), |v| format!("{}", (v * 100.0).round() / 100.0));
+                if let Some(v) = text_box_row(ui, "Spawn every", &every, "Mixed").and_then(|t| read_number(&t)) {
+                    change = Some(Change::Rate(1.0 / (v as f32).max(1e-3)));
+                }
+                ui.label("s");
+            });
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                let cap = match all(barracks.iter().map(|u| u.cap)) {
+                    Some(crate::sim::NONE) => String::new(),
+                    Some(c) => c.to_string(),
+                    None => "Mixed".into(),
+                };
+                if let Some(t) = text_box_row(ui, "Limit", &cap, "Unlimited") {
+                    if t.trim().is_empty() {
+                        change = Some(Change::Cap(crate::sim::NONE));
+                    } else if let Some(v) = read_number(&t) {
+                        change = Some(Change::Cap(v.min(u32::MAX as f64 - 1.0) as u32));
+                    }
+                }
+            });
+        }
+        let carriers: Vec<_> = picked.iter().filter(|u| u.kind == Kind::Carrier).collect();
+        if !carriers.is_empty() {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                let load = all(carriers.iter().map(|u| u.cap)).map_or(String::new(), |c| c.to_string());
+                if let Some(v) = text_box_row(ui, "Carries", &load, "Mixed").and_then(|t| read_number(&t)) {
+                    change = Some(Change::Load(v.min(u32::MAX as f64) as u32));
+                }
+                ui.label("troops");
+            });
+        }
+    }
+    if let Some(c) = change {
+        game.edit(c);
+    }
 }
 
 /// Ground colors for the terrain preview, by tile.
@@ -1428,6 +1538,18 @@ fn overlays(ctx: &egui::Context, game: &mut Game) {
     let team_c = team_color32(game.team as usize);
     let zoom_pt = game.cam.zoom / ppp;
 
+    if game.tool == Tool::Edit {
+        // What's picked, ringed.
+        let (lo, hi) = (game.cam.screen_to_world(glam::Vec2::ZERO), game.cam.screen_to_world(game.cam.viewport));
+        let ring = Stroke::new(1.5_f32, Color32::from_rgba_unmultiplied(240, 242, 248, 200));
+        for u in game.world.selection().filter(|u| u.pos.cmpge(lo - 4.0).all() && u.pos.cmple(hi + 4.0).all()).take(20_000) {
+            let r = (u.kind.stats().radius * zoom_pt + 2.5).max(4.0);
+            painter.circle_stroke(to_pt(game.cam.world_to_screen(u.pos)), r, ring);
+        }
+        for &m in &game.world.selected_mines {
+            painter.circle_stroke(to_pt(game.cam.world_to_screen(m)), (0.45 * zoom_pt + 2.5).max(4.0), ring);
+        }
+    }
     if !game.pointer_over_ui || game.drag.is_some() {
         let mw = game.mouse_world;
         let mp = to_pt(game.cam.world_to_screen(mw));
@@ -1480,8 +1602,8 @@ fn overlays(ctx: &egui::Context, game: &mut Game) {
                     painter.rect_filled(r, 0.0, col);
                 }
             }
-            Tool::Erase | Tool::Convert => {
-                let red = if game.tool == Tool::Convert { team_color32(game.team as usize) } else { Color32::from_rgb(235, 90, 80) };
+            Tool::Erase | Tool::Edit => {
+                let red = if game.tool == Tool::Edit { Color32::from_rgb(225, 228, 235) } else { Color32::from_rgb(235, 90, 80) };
                 if let Some((a, _)) = game.erase_preview() {
                     let a = to_pt(game.cam.world_to_screen(a));
                     let r = Rect::from_two_pos(a, mp);
