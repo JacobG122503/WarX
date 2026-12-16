@@ -279,6 +279,13 @@ impl TargetGrid {
         self.buckets.fill(&self.keys);
     }
 
+    /// The teams with anyone in the cell at `p`.
+    #[inline]
+    pub fn teams_at(&self, p: Vec2) -> u8 {
+        let (x, y) = self.cell_xy(p);
+        self.mask[y as usize * self.tw + x as usize]
+    }
+
     #[inline]
     pub fn slice(&self, cell: usize, team: usize) -> &[u32] {
         self.buckets.get(cell * MAX_TEAMS + team)

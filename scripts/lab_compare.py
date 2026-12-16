@@ -3,7 +3,7 @@
 (target/lab/head.tsv and now.tsv by default). Lists the measures that moved
 by more than the noise, worse first."""
 import sys
-FLOOR = {"idle%": 2.0, "walled": 10.0, "turns/min": 0.05, "buzz%": 0.3, "ditherers": 3.0, "spin": 2.0, "quiet": 10.0, "left": 0.05, "foes_left": 0.05}
+FLOOR = {"idle%": 2.0, "walled%": 0.5, "turns/min": 0.05, "buzz%": 0.3, "ditherers%": 0.5, "spin%": 0.3, "quiet": 10.0, "left": 0.05, "foes_left": 0.05}
 UP_IS_WORSE = {"left": False, "foes_left": False}
 def load(p):
     d = {}

@@ -1678,9 +1678,9 @@ pub(super) fn breaks_through(c: &Ctx, u: &Unit, fd: u16, known: u8) -> bool {
 
 /// A way around this many times as long as straight there, and this much
 /// longer, is a long one; and a wall this close ahead is worth going through.
-const LONG_WAY: f32 = 1.6;
-const LONG_WAY_MORE: f32 = 40.0;
-const BREACH_LOOK: f32 = 60.0;
+pub(crate) const LONG_WAY: f32 = 1.25;
+pub(crate) const LONG_WAY_MORE: f32 = 40.0;
+pub(crate) const BREACH_LOOK: f32 = 60.0;
 
 /// A flanker's way around, if it's still on it.
 pub(super) fn flanking(c: &Ctx, u: &Unit, n: &mut Unit) -> Option<Vec2> {

@@ -262,7 +262,7 @@ pub fn update(squads: &mut Vec<Squad>, f: &Field) {
                 || n < q.full as f32 * MIN_STRENGTH
                 || t.contact as f32 >= (n * limit).max(1.0)
                 || q.stalled > PATIENCE
-                || (q.kind.breaks_walls() && q.fd == UNREACHABLE && at_wall(q, f))
+                || (q.kind.breaks_walls() && goes_through(q, f) && at_wall(q, f))
                 // Bombers go one by one to blow a way in.
                 || (q.kind == Kind::Bomber && q.fd == UNREACHABLE && f.command[q.team as usize].siege)
                 || (!q.halted && (q.fd as f32) < s.range + STORM && q.way.is_some_and(|w| narrow_ahead(q, w, f)))
@@ -321,6 +321,21 @@ pub fn update(squads: &mut Vec<Squad>, f: &Field) {
     }
 }
 
+/// Tanks (and Shardbearers) go through the wall in the way when there's no
+/// way round, or it's a long one, or in a siege: the same as on their own.
+/// (In a block, they used to drive all the way round to the gate.)
+fn goes_through(q: &Squad, f: &Field) -> bool {
+    use super::world::command::{BREACH_LOOK, LONG_WAY, LONG_WAY_MORE};
+    if q.fd == UNREACHABLE {
+        return true;
+    }
+    let Some(at) = nearest_enemy_army(f.centroids, q.known, q.pos) else { return false };
+    let d = at.distance(q.pos);
+    let dir = (at - q.pos) / d.max(1e-3);
+    let siege = f.command[q.team as usize].siege && q.kind == Kind::Tank;
+    (siege || q.fd as f32 > d * LONG_WAY + LONG_WAY_MORE) && !walkable(f.walls, q.pos, q.pos + dir * d.min(BREACH_LOOK))
+}
+
 /// Up against a wall between it and the enemy?
 fn at_wall(q: &Squad, f: &Field) -> bool {
     nearest_enemy_army(f.centroids, q.known, q.pos)
@@ -376,7 +391,7 @@ fn march(i: usize, q: &Squad, t: &Tally, g: &Group, squads: &[Squad], near: &Nea
         // Slow down for troops that fell behind, but never stop for them.
         let in_place = t.in_place as f32 / t.count.max(1) as f32;
         let pace = speed * PACE * (0.35 + 0.65 * (in_place / 0.7).min(1.0)) * block_pace(q);
-        let own = if q.fd == UNREACHABLE && q.kind.breaks_walls() {
+        let own = if q.kind.breaks_walls() && goes_through(q, f) {
             // Through walls: up to the one in the way, where it breaks up
             // to go through.
             toward.filter(|d| clear_ahead(q, *d, f.walls, 1.5))

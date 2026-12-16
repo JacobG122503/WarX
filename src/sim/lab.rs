@@ -65,8 +65,10 @@ pub struct Report {
     pub turns_block: u32,
     pub turns_fighting: u32,
     pub turns_loose: u32,
-    /// Troops seen turning round at least 6 times in a minute.
+    /// Troops seen turning round at least 6 times in a minute, of so many
+    /// watched.
     pub ditherers: usize,
+    pub tracked: usize,
     /// Buzzing: troop-seconds a troop covered over 2.5 m in the last 2 s
     /// but ended up less than a quarter of that from where it started:
     /// going back and forth, up and down, on the spot. By kind, and by what
@@ -95,9 +97,10 @@ const NEAR_ARMIES: f32 = 150.0;
 pub const ALL: u8 = 255;
 
 /// The scoreboard's measures, in `Report::score` order.
-pub const MEASURES: [&str; 9] = ["idle%", "walled", "turns/min", "buzz%", "ditherers", "spin", "quiet", "left", "foes_left"];
+/// (Shares are of the troop-time watched; ditherers, of the troops.)
+pub const MEASURES: [&str; 9] = ["idle%", "walled%", "turns/min", "buzz%", "ditherers%", "spin%", "quiet", "left", "foes_left"];
 /// For each, a change smaller than this is never news (below it, it's noise).
-const FLOOR: [f32; 9] = [2.0, 10.0, 0.05, 0.3, 3.0, 2.0, 10.0, 0.05, 0.05];
+const FLOOR: [f32; 9] = [2.0, 0.5, 0.05, 0.3, 0.5, 0.3, 10.0, 0.05, 0.05];
 /// For each: is more worse?
 const WORSE_UP: [bool; 9] = [true, true, true, true, true, true, true, false, false];
 
@@ -106,11 +109,11 @@ impl Report {
         let per = |x: f32| if self.watched > 0.0 { x / self.watched } else { 0.0 };
         [
             self.idle_share() * 100.0,
-            self.walled,
+            per(self.walled * 100.0),
             per(self.turns as f32 * 60.0),
             per(self.buzz * 100.0),
-            self.ditherers as f32,
-            self.spin,
+            100.0 * self.ditherers as f32 / self.tracked.max(1) as f32,
+            per(self.spin * 100.0),
             self.quiet,
             self.left,
             self.foes_left,
@@ -384,8 +387,8 @@ pub fn play_jittered(w: &mut World, side: u8, secs: f32, every: f32, jitter: u32
                         }
                     }
                     println!(
-                        "   [unit] t={:.2} pos ({:.1},{:.1}) vel ({:.1},{:.1}) tgt {:?} flags {:#010b} mood {} role {} spot {} fd {} way {:?} route {:?} in_fire {} flank fd {}",
-                        w.time, u.pos.x, u.pos.y, u.vel.x, u.vel.y, tgt, u.flags, u.mood, u.role, u.spot, fd, way, route.map(|d| ((d.x * 10.0).round() / 10.0, (d.y * 10.0).round() / 10.0)), w.brain.in_fire(u.pos, u.team), w.flow.dist_at(crate::sim::flow::TO_FLANK + u.team as usize, u.pos)
+                        "   [unit] t={:.2} pos ({:.1},{:.1}) vel ({:.1},{:.1}) tgt {:?} task {} cell {} flags {:#010b} mood {} role {} spot {} fd {} way {:?} route {:?} in_fire {} flank fd {}",
+                        w.time, u.pos.x, u.pos.y, u.vel.x, u.vel.y, tgt, u.task, u.task_cell, u.flags, u.mood, u.role, u.spot, fd, way, route.map(|d| ((d.x * 10.0).round() / 10.0, (d.y * 10.0).round() / 10.0)), w.brain.in_fire(u.pos, u.team), w.flow.dist_at(crate::sim::flow::TO_FLANK + u.team as usize, u.pos)
                     );
                 }
             }
@@ -437,6 +440,7 @@ pub fn play_jittered(w: &mut World, side: u8, secs: f32, every: f32, jitter: u32
     r.left = count(w, &mine) / side_start.max(1.0);
     r.foes_left = count(w, &|t| !mine(t)) / foes_start.max(1.0);
     r.ditherers = trail.values().filter(|e| e.2.windows(6).any(|k| k[5] - k[0] <= 60.0)).count();
+    r.tracked = trail.len();
     r
 }
 
@@ -735,6 +739,62 @@ mod tests {
     }
 
     #[test]
+    fn engineers_on_the_move_dont_stop_to_dig_in() {
+        // A crowd of engineers marching on an enemy: they used to stop and
+        // put up sandbags for the first half minute, walk on, stop again,
+        // and leave the bags in their own way.
+        let mut w = fresh();
+        crowd(&mut w, Kind::Engineer, 0, Vec2::new(280.0, 470.0), Vec2::new(310.0, 530.0), Vec2::X);
+        crowd(&mut w, Kind::Infantry, 1, Vec2::new(760.0, 480.0), Vec2::new(770.0, 520.0), -Vec2::X);
+        let bags = |w: &World| w.walls.tile.iter().filter(|&&t| t == Tile::Sandbag as u8).count();
+        let r = play(&mut w, 0, 20.0, 20.0);
+        assert!(!w.brain.command[0].gathering(), "the army waits, so this proves nothing");
+        assert_eq!(bags(&w), 0, "dug in on the move");
+        assert!(r.turns as f32 * 60.0 / r.watched < 0.2, "{} turns", r.turns);
+    }
+
+    #[test]
+    fn scouts_by_the_hundred_go_about_without_spinning_or_dodging_scouts() {
+        // Far more scouts than places to split up to, and the enemy's own
+        // scouts all about: each picked a new place every tick (spinning on
+        // the spot) and ran from every enemy scout into the next.
+        let mut w = fresh();
+        crowd(&mut w, Kind::Scout, 0, Vec2::new(420.0, 240.0), Vec2::new(480.0, 280.0), Vec2::Y);
+        crowd(&mut w, Kind::Scout, 1, Vec2::new(420.0, 740.0), Vec2::new(480.0, 780.0), -Vec2::Y);
+        crowd(&mut w, Kind::Infantry, 1, Vec2::new(150.0, 880.0), Vec2::new(170.0, 900.0), -Vec2::Y);
+        crowd(&mut w, Kind::Infantry, 0, Vec2::new(850.0, 120.0), Vec2::new(870.0, 140.0), Vec2::Y);
+        let r = play(&mut w, 0, 40.0, 40.0);
+        let per_min = r.turns as f32 * 60.0 / r.watched;
+        assert!(r.spin / r.watched < 0.01, "spinning {:.1}% of the time", r.spin / r.watched * 100.0);
+        assert!(per_min < 0.3, "{per_min:.2} turns a minute");
+    }
+
+    #[test]
+    fn tank_blocks_go_through_a_long_wall_rather_than_round_to_its_gate() {
+        // The only gate is 380 m down the wall: a long way round. Loose
+        // tanks went through; in blocks they drove round to the gate.
+        let mut w = fresh();
+        w.walls.paint_line(Vec2::new(360.0, 0.0), Vec2::new(360.0, 1024.0), 1.0, Tile::Wall);
+        w.walls.paint_line(Vec2::new(360.0, 880.0), Vec2::new(360.0, 900.0), 1.0, Tile::Empty);
+        crowd(&mut w, Kind::Infantry, 0, Vec2::new(300.0, 480.0), Vec2::new(310.0, 520.0), Vec2::X);
+        blocks(&mut w, Kind::Tank, 1, Vec2::new(430.0, 440.0), Vec2::new(470.0, 560.0), 3, -Vec2::X);
+        // Blue knows the wall all the way along (it only goes by what it
+        // has seen).
+        w.recount();
+        w.step(1.0 / 60.0);
+        for (i, &t) in w.walls.tile.iter().enumerate() {
+            if t != 0 {
+                w.beliefs.seen[i] |= 1 << 1;
+            }
+        }
+        w.beliefs.version += 1;
+        let r = play(&mut w, 1, 90.0, 90.0);
+        assert!(r.walls_lost > 0, "drove round");
+        let through = w.units.iter().filter(|u| u.kind == Kind::Tank && u.pos.x < 355.0 && u.pos.y < 700.0).count();
+        assert!(through > 0, "no tank through the wall");
+    }
+
+    #[test]
     fn walled_off_troops_wait_back_from_the_wall_out_of_the_fire() {
         // Snipers behind half walls with no way in: swordsmen can do nothing
         // there but die. They keep out of the reach they've felt.
@@ -914,8 +974,8 @@ mod tests {
         }));
         // Tanks against a long wall with a gate at its far end.
         v.push(battle("tanks at a long wall", 1, 90.0, |w| {
-            w.walls.paint_line(Vec2::new(360.0, 300.0), Vec2::new(360.0, 700.0), 1.0, Tile::Wall);
-            w.walls.paint_line(Vec2::new(360.0, 680.0), Vec2::new(360.0, 700.0), 1.0, Tile::Empty);
+            w.walls.paint_line(Vec2::new(360.0, 0.0), Vec2::new(360.0, 1024.0), 1.0, Tile::Wall);
+            w.walls.paint_line(Vec2::new(360.0, 880.0), Vec2::new(360.0, 900.0), 1.0, Tile::Empty);
             crowd(w, Kind::Infantry, 0, Vec2::new(280.0, 450.0), Vec2::new(320.0, 550.0), Vec2::X);
             blocks(w, Kind::Tank, 1, Vec2::new(430.0, 440.0), Vec2::new(470.0, 560.0), 3, -Vec2::X);
         }));
@@ -1176,7 +1236,7 @@ mod tests {
     }
 
     /// What no battle should show: past these, a fuzz battle is a bug to look at.
-    const BAD: [f32; 9] = [15.0, 120.0, 0.5, 3.0, 25.0, 15.0, 60.0, -1.0, -1.0];
+    const BAD: [f32; 9] = [10.0, 5.0, 0.5, 2.5, 2.0, 5.0, 30.0, -1.0, -1.0];
 
     /// Random battles, flagged where they break a rule.
     /// `cargo test --release lab_fuzz -- --ignored --nocapture`

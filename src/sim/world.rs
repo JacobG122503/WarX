@@ -312,6 +312,14 @@ const YELL: f32 = 12.0;
 const PASS_ON: f32 = 7.0;
 /// Scouts don't go nearer than this to enemies they've seen.
 const SCOUT_KEEP_OFF: f32 = 90.0;
+/// Seconds a scout keeps to where it picked before thinking again about
+/// anything but getting there (the time, in quarter seconds, in `task_cell`),
+/// and how much better the new place must look.
+const SCOUT_COMMIT: f32 = 2.0;
+const SCOUT_BETTER: f32 = 60.0;
+/// How much its way may lie toward the enemy about it (see `danger` in
+/// `scout_move`).
+const SCOUT_INTO: f32 = 0.3;
 /// Side of the squares scouts divide the map into, in meters.
 const SECTOR: f32 = 64.0;
 /// Scouted ground counts as unscouted again after this many seconds.
@@ -696,6 +704,10 @@ pub struct World {
     scouts: Vec<u32>,
     /// Per team and map sector: when its scouts last saw it.
     scouted: Vec<f32>,
+    /// Per team and map sector: its scouts there or making for it.
+    scout_claims: Vec<u16>,
+    /// Scouts per team.
+    scout_count: [u32; MAX_TEAMS],
     /// Sectors along a side of the map.
     sectors: usize,
     report_occ: Vec<u8>,
@@ -727,6 +739,8 @@ struct Ctx<'a> {
     learned: [u8; MAX_TEAMS],
     scouts: &'a [u32],
     scouted: &'a [f32],
+    scout_claims: &'a [u16],
+    scout_count: [u32; MAX_TEAMS],
     sectors: usize,
     /// The unit the player controls, or NONE.
     driven: u32,
@@ -839,6 +853,8 @@ impl World {
             learned: [0; MAX_TEAMS],
             scouts: Vec::new(),
             scouted: Vec::new(),
+            scout_claims: Vec::new(),
+            scout_count: [0; MAX_TEAMS],
             sectors: 0,
             report_occ: Vec::new(),
             explore_occ: Vec::new(),
@@ -1660,6 +1676,8 @@ impl World {
                 learned: self.learned,
                 scouts: &self.scouts,
                 scouted: &self.scouted,
+                scout_claims: &self.scout_claims,
+                scout_count: self.scout_count,
                 sectors: self.sectors,
                 driven,
                 sightings: &self.sightings,
@@ -1737,6 +1755,9 @@ impl World {
         self.unheard = 0;
         let mut want = 0u64;
         self.scouts.clear();
+        self.scout_count = [0; MAX_TEAMS];
+        self.scout_claims.clear();
+        self.scout_claims.resize(self.sectors * self.sectors * MAX_TEAMS, 0);
         for (i, u) in self.units.iter().enumerate() {
             let t = u.team as usize;
             let enemies = self.present & !(1u8 << t);
@@ -1762,6 +1783,15 @@ impl World {
                 continue;
             }
             self.scouts.push(i as u32);
+            self.scout_count[t] += 1;
+            if u.task != TASK_REPORT {
+                let (a, b) = (sector_of(u.pos, self.sectors), sector_of(u.slot, self.sectors));
+                let base = t * self.sectors * self.sectors;
+                self.scout_claims[base + a] = self.scout_claims[base + a].saturating_add(1);
+                if b != a {
+                    self.scout_claims[base + b] = self.scout_claims[base + b].saturating_add(1);
+                }
+            }
             match u.task {
                 TASK_REPORT => want |= 1 << (TO_REPORT + t),
                 TASK_DETOUR => want |= 1 << (TO_EXPLORE + t),
@@ -3592,6 +3622,9 @@ fn engineer_plan(i: usize, c: &Ctx, n: &mut Unit, enemy: u32, known: u8) -> u32 
         if o.flags & F_ENGAGED != 0 {
             score += 0.5;
         }
+        if u.task == TASK_REPAIR_UNIT && u.target == j {
+            score += STICK_TO_JOB;
+        }
         if score > best {
             best = score;
             task = TASK_REPAIR_UNIT;
@@ -3623,9 +3656,12 @@ fn engineer_plan(i: usize, c: &Ctx, n: &mut Unit, enemy: u32, known: u8) -> u32 
                 continue;
             }
             let mut score = 0.6 + 2.0 * (1.0 - frac) - d / if guard { 24.0 } else { 12.0 };
-            if guard {
-                // Several of them share out the work.
-                score += ((idx as u32).wrapping_mul(0x9E37_79B1) ^ (u.seed as u32).wrapping_mul(0x85EB_CA6B)).wrapping_mul(0xC2B2_AE35) as f32 / u32::MAX as f32 * 0.3;
+            // Several of them share out the work.
+            score += ((idx as u32).wrapping_mul(0x9E37_79B1) ^ (u.seed as u32).wrapping_mul(0x85EB_CA6B)).wrapping_mul(0xC2B2_AE35) as f32 / u32::MAX as f32 * 0.3;
+            // And keep to the one they're on: walking to it, the others came
+            // nearer, scored higher, and they turned for those, to and fro.
+            if matches!(u.task, TASK_REPAIR_CELL | TASK_REBUILD) && u.task_cell == idx as u32 {
+                score += STICK_TO_JOB;
             }
             if score > best && handy(p, if guard { THICK_WALL - 0.1 } else { 2.3 }) {
                 best = score;
@@ -3655,8 +3691,11 @@ fn engineer_plan(i: usize, c: &Ctx, n: &mut Unit, enemy: u32, known: u8) -> u32 
                     }
                 }
             }
-            // Early on, or while the army waits for the rest of it.
-            if (c.time < 30.0 || c.command()[team].gathering()) && best < 1.2 {
+            // While the army waits for the rest of it. (Not just early on:
+            // an army of engineers on the move stopped, built, walked on,
+            // and stopped again, all of them, and left the sandbags in its
+            // own way.)
+            if c.command()[team].gathering() && best < 1.2 {
                 if let Some(d) = (ep - u.pos).try_normalize() {
                     if !c.walls.sandbag_cover(u.pos, d) {
                         if let Some(idx) = free_build_cell(c, u.pos + d * 2.2, d, 1) {
@@ -3697,6 +3736,9 @@ fn free_build_cell(c: &Ctx, center: Vec2, dir: Vec2, half: i32) -> Option<u32> {
     }
     None
 }
+
+/// What an engineer's current job counts for over another of the same worth.
+const STICK_TO_JOB: f32 = 0.5;
 
 /// Carry out the engineer's current job for this tick.
 fn engineer_work(c: &Ctx, u: &Unit, n: &mut Unit, desired: &mut Vec2, face: &mut Option<Vec2>, ev: &mut Vec<Ev>) {
@@ -3972,6 +4014,13 @@ fn outside_buildings(i: usize, c: &Ctx, p: Vec2, radius: f32) -> Vec2 {
     if dv.length_squared() < rr * rr { bu.pos + dv.try_normalize().unwrap_or(bu.dir) * rr } else { p }
 }
 
+/// The sector a point is in (clamped to the map).
+fn sector_of(p: Vec2, sectors: usize) -> usize {
+    let x = ((p.x / SECTOR).max(0.0) as usize).min(sectors - 1);
+    let y = ((p.y / SECTOR).max(0.0) as usize).min(sectors - 1);
+    y * sectors + x
+}
+
 fn sector_center(k: usize, sectors: usize) -> Vec2 {
     Vec2::new(((k % sectors) as f32 + 0.5) * SECTOR, ((k / sectors) as f32 + 0.5) * SECTOR)
 }
@@ -4215,24 +4264,61 @@ fn scout_move(i: usize, c: &Ctx, n: &mut Unit) -> Vec2 {
     }
 
     let roam = speed * 0.85;
-    let threat = c.units.get(n.target as usize).filter(|t| n.target != NONE && t.team != u.team).map(|t| t.pos - u.pos);
+    // (Their scouts are no worry: scouts pass each other by, shooting.)
+    let threat = c.units.get(n.target as usize).filter(|t| n.target != NONE && t.team != u.team && t.kind != Kind::Scout).map(|t| t.pos - u.pos);
+    // Which way the enemy about it mostly is (nothing much when it's on all
+    // sides): from the one it has its eye on alone, it would run from one
+    // into the next and back.
+    let danger = threat.filter(|t| t.length() < SCOUT_KEEP_OFF).map(|t| {
+        let enemies = c.present & !(1u8 << team);
+        let (mut sum, mut all) = (t.normalize_or_zero(), 1.0);
+        for (r, w, turn) in [(30.0, 1.0, 0.0), (55.0, 0.6, 0.5), (80.0, 0.35, 0.0)] {
+            for k in 0..12 {
+                let d = Vec2::from_angle(std::f32::consts::TAU * (k as f32 + turn) / 12.0);
+                if c.tgrid.teams_at(u.pos + d * r) & enemies != 0 {
+                    sum += d * w;
+                    all += w;
+                }
+            }
+        }
+        // As long as 1 when they're all one way, 0 when all round.
+        sum / all
+    });
     n.special -= c.dt;
     let heading = n.slot - u.pos;
-    let into_enemy = threat.is_some_and(|t| t.length() < SCOUT_KEEP_OFF && t.dot(heading) > 0.0);
+    let into_enemy = danger.is_some_and(|d| d.dot(heading.normalize_or_zero()) > SCOUT_INTO);
     let last_seen = |x: i32, y: i32| c.scouted[team * c.sectors * c.sectors + y as usize * c.sectors + x as usize];
     let seen_already = n.task != TASK_DETOUR && c.time - last_seen((n.slot.x / SECTOR) as i32, (n.slot.y / SECTOR) as i32) < 5.0;
-    // Two picked the same place at once: the one placed later picks again.
-    let doubled = c.scouts.iter().any(|&j| (j as usize) < i && c.units[j as usize].team == u.team && c.units[j as usize].slot.distance(n.slot) < SECTOR * 2.0);
-    if n.special <= 0.0 || heading.length() < 8.0 || into_enemy || seen_already || doubled {
+    // More of them than places to split up to: they go about in packs.
+    let quota = (c.sectors * c.sectors / 9).max(1) as f32;
+    let crowd = (quota / c.scout_count[team].max(1) as f32).min(1.0);
+    let claims = &c.scout_claims[team * c.sectors * c.sectors..(team + 1) * c.sectors * c.sectors];
+    let (here, going) = (sector_of(u.pos, c.sectors), sector_of(n.slot, c.sectors));
+    // Others there or making for it, not counting this one.
+    let others = |k: usize| claims[k].saturating_sub((k == here) as u16 + (k == going && going != here) as u16);
+    // A fresh pick holds a while, and is given up only for one plainly
+    // better: picked again every tick (a pack of them crowding the few good
+    // places, or enemies on every side) they'd only spin on the spot.
+    let picked_at = |o: &Unit| if o.task_cell == NONE { -1 } else { o.task_cell as i64 };
+    let picked = picked_at(&n) as f32 * 0.25;
+    let due = n.special <= 0.0 || heading.length() < 8.0;
+    // Going the same place as another: the one that picked it later gives
+    // way (and that's no new pick, so it can't go on and on).
+    let doubled = crowd >= 1.0
+        && c.scouts.iter().any(|&j| {
+            let o = &c.units[j as usize];
+            j as usize != i && o.team == u.team && o.slot.distance(n.slot) < SECTOR * 2.0 && (picked_at(o), j as usize) < (picked_at(&n), i)
+        });
+    // Seen by another meanwhile: somewhere else (but in a pack the ones in
+    // front always see it first).
+    let stale = seen_already && crowd >= 1.0 && c.time - picked >= SCOUT_COMMIT;
+    let fled = into_enemy && c.time - picked >= SCOUT_COMMIT * 0.5;
+    if due || fled || doubled || stale {
         // Where there's most ground not scouted lately, not too far, and away
         // from the enemy.
-        let mut rng = fastrand::Rng::with_seed(((u.seed as u64) << 32) ^ (c.time * 60.0) as u64 ^ ((i as u64) << 48));
-        let mut best = f32::MIN;
-        for _ in 0..24 {
-            let k = rng.usize(..c.sectors * c.sectors);
-            let p = sector_center(k, c.sectors) + Vec2::new(rng.f32() - 0.5, rng.f32() - 0.5) * SECTOR * 0.8;
+        let score = |p: Vec2| {
             let to = p - u.pos;
-            let (kx, ky) = ((k % c.sectors) as i32, (k / c.sectors) as i32);
+            let (kx, ky) = (((p.x / SECTOR) as i32).clamp(0, c.sectors as i32 - 1), ((p.y / SECTOR) as i32).clamp(0, c.sectors as i32 - 1));
             let mut fresh = 0.0;
             for y in (ky - 2).max(0)..=(ky + 2).min(c.sectors as i32 - 1) {
                 for x in (kx - 2).max(0)..=(kx + 2).min(c.sectors as i32 - 1) {
@@ -4241,31 +4327,51 @@ fn scout_move(i: usize, c: &Ctx, n: &mut Unit) -> Vec2 {
             }
             // Outward from its own army rather than back through it.
             let out = c.centroids[team].map_or(0.0, |h| h.distance(p).min(500.0)) * 0.2;
-            let mut score = fresh / 25.0 + out - to.length() * 0.12 + rng.f32() * 25.0;
-            if to.length() < SECTOR * 0.5 {
-                score -= 100.0;
-            }
+            let mut score = fresh / 25.0 + out - to.length() * 0.12;
             if super::terrain::outside(c.arena, p) {
                 score -= 1000.0;
             }
-            if threat.is_some_and(|t| t.dot(to) > 0.0) {
-                score -= 200.0;
+            if let Some(d) = danger {
+                let toward = d.dot(to.normalize_or_zero());
+                score -= toward.max(0.0) * 400.0 + if toward > SCOUT_INTO { 1000.0 } else { 0.0 };
+            }
+            if c.time - last_seen(kx, ky) < 5.0 {
+                score -= 150.0;
             }
             // Split up: never where another of its scouts is or is going.
-            for &j in c.scouts.iter().filter(|&&j| j as usize != i) {
-                let o = &c.units[j as usize];
-                if o.team == u.team {
-                    let near = o.slot.distance(p).min(o.pos.distance(p));
-                    score -= (1.0 - near / (SECTOR * 3.0)).max(0.0) * 400.0;
+            let mut busy = 0.0;
+            for y in (ky - 2).max(0)..=(ky + 2).min(c.sectors as i32 - 1) {
+                for x in (kx - 2).max(0)..=(kx + 2).min(c.sectors as i32 - 1) {
+                    let k = y as usize * c.sectors + x as usize;
+                    let off = (sector_center(k, c.sectors) - p).length();
+                    busy += others(k) as f32 * (1.0 - off / (SECTOR * 3.0)).max(0.0);
                 }
             }
-            if score > best {
-                best = score;
-                n.slot = p;
+            score - busy * crowd * 400.0
+        };
+        let mut rng = fastrand::Rng::with_seed(((u.seed as u64) << 32) ^ (c.time * 60.0) as u64 ^ ((i as u64) << 48));
+        let mut best = if due { f32::MIN } else { score(n.slot) + SCOUT_BETTER };
+        let mut to = n.slot;
+        for _ in 0..24 {
+            let k = rng.usize(..c.sectors * c.sectors);
+            let p = sector_center(k, c.sectors) + Vec2::new(rng.f32() - 0.5, rng.f32() - 0.5) * SECTOR * 0.8;
+            let mut v = score(p) + rng.f32() * 25.0;
+            if p.distance(u.pos) < SECTOR * 0.5 {
+                v -= 100.0;
+            }
+            if v > best {
+                best = v;
+                to = p;
             }
         }
-        n.task = TASK_NONE;
-        n.special = n.slot.distance(u.pos) / roam + 3.0;
+        if to != n.slot || due {
+            n.slot = to;
+            n.task = TASK_NONE;
+            n.special = n.slot.distance(u.pos) / roam + 3.0;
+        }
+        if due || fled || stale {
+            n.task_cell = (c.time * 4.0) as u32;
+        }
     }
     let mut dir = (n.slot - u.pos).normalize_or_zero();
     if n.task != TASK_DETOUR && !squads::walkable(c.walls, u.pos, u.pos + dir * 5.0) {
@@ -4277,8 +4383,15 @@ fn scout_move(i: usize, c: &Ctx, n: &mut Unit) -> Vec2 {
         let way = TO_EXPLORE + team;
         dir = if c.flow.ready & (1 << way) != 0 { c.flow.dir(way, u.pos, c.walls).unwrap_or(dir) } else { Vec2::ZERO };
     }
-    if let Some(t) = threat.filter(|t| t.length() < SCOUT_KEEP_OFF * 0.75) {
-        dir = (dir - t.normalize_or_zero() * 1.5).normalize_or_zero();
+    if let (Some(t), Some(d)) = (threat, danger) {
+        // Shies off the enemy in the way, the more the closer and the more
+        // ahead (not at a line it'd keep crossing, nor from one it's leaving
+        // behind).
+        let ahead = d.length().min(1.0) * (d.normalize_or_zero().dot(dir) + 0.25).clamp(0.0, 1.0);
+        let shy = ((SCOUT_KEEP_OFF - t.length()) / (SCOUT_KEEP_OFF * 0.4)).clamp(0.0, 1.0) * 1.5 * ahead;
+        if shy > 0.0 {
+            dir = (dir - d.normalize_or_zero() * shy).normalize_or_zero();
+        }
     }
     dir * roam
 }
@@ -4297,6 +4410,12 @@ fn keep_slot(c: &Ctx, u: &Unit, q: &Squad) -> Vec2 {
     let slot = q.pos + u.slot;
     let to = slot - u.pos;
     if u.kind.is_truck() && q.vel.length_squared() < 0.25 && trucks::parks(u, to.length()) {
+        return Vec2::ZERO;
+    }
+    // The block standing and this one about in its place: no fussing over
+    // a nudge from the next man (all pulling at once, a packed block
+    // jostled on the spot).
+    if q.vel.length_squared() < 0.04 && to.length_squared() < 0.6 * 0.6 && u.vel.length_squared() < 0.25 {
         return Vec2::ZERO;
     }
     let direct = (q.vel + to * 2.5).clamp_length_max(speed);
