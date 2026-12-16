@@ -109,6 +109,27 @@ pub fn place_formation(world: &mut World, pv: &FormationPreview) -> usize {
     count
 }
 
+/// Blocks of `kind` for `team` filling the box from `a` to `b`, `block` to a
+/// side, facing `facing`.
+pub fn blocks(world: &mut World, kind: Kind, team: u8, a: Vec2, b: Vec2, block: u32, facing: Vec2) -> usize {
+    let spacing = if kind.is_vehicle() { 0.0 } else { 1.6 };
+    place_formation(world, &FormationPreview { kind, team, a, b, spacing, block, facing })
+}
+
+/// Blue attacks Red from the east: bombers and swordsmen up front, then
+/// infantry, then heavies, in blocks, the way a player lays out an assault.
+pub fn attack_east(world: &mut World) {
+    let red: Vec<Vec2> = world.units.iter().filter(|u| u.team == 0).map(|u| u.pos).collect();
+    let mid = red.iter().fold(Vec2::ZERO, |a, p| a + *p) / red.len().max(1) as f32;
+    let size = world.size();
+    let at = |x: f32, y: f32| Vec2::new((mid.x + x).min(size - 10.0), (mid.y + y).clamp(10.0, size - 10.0));
+    let west = -Vec2::X;
+    blocks(world, Kind::Bomber, 1, at(140.0, -100.0), at(180.0, 0.0), 10, west);
+    blocks(world, Kind::Swordsman, 1, at(140.0, 10.0), at(180.0, 90.0), 10, west);
+    blocks(world, Kind::Infantry, 1, at(200.0, -120.0), at(260.0, 100.0), 10, west);
+    blocks(world, Kind::Heavy, 1, at(280.0, -60.0), at(310.0, 60.0), 10, west);
+}
+
 /// Closest two troops of a kind are packed in a formation.
 fn min_spacing(kind: Kind) -> f32 {
     let r = kind.stats().radius;

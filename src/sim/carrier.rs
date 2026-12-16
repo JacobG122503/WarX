@@ -32,9 +32,14 @@ const UNLOAD_TIME: f32 = 2.0;
 const UNLOAD_GAP: f32 = 0.15;
 
 /// Troops get in when the walk to the enemy is at least this long, m, and a
-/// carrier is this close.
+/// carrier is this close; and, in an army, when it's this much longer than
+/// the walk from where the carrier would let them out, behind its front.
 const FAR: u16 = 150;
 const GATHER: f32 = 50.0;
+const RIDE_GAIN: u16 = 60;
+/// Once it has let everyone out, it takes nobody for this long, s: those it
+/// brought don't climb back in.
+const REST: f32 = 45.0;
 /// Filled on the field, it sets off once nobody else is on the way, this long
 /// after the last got in, s; or this long after, whoever is still coming.
 const LINGER: f32 = 1.0;
@@ -71,9 +76,15 @@ impl Unit {
 }
 
 /// Can a troop of `team` still get into `o`? Only into one that's waiting,
-/// with room, and not packed before the battle; an enemy's only if empty.
+/// with room, and not packed before the battle; its own side's only if it's
+/// fit to drive and not resting, an enemy's only if empty.
 fn open_to(o: &Unit, team: u8) -> bool {
-    o.kind == Kind::Carrier && o.hp > 0.0 && o.task == TASK_NONE && o.packed() == 0 && o.load() < HOLDS && (o.team == team || o.aboard == 0)
+    o.kind == Kind::Carrier
+        && o.hp > 0.0
+        && o.task == TASK_NONE
+        && o.packed() == 0
+        && o.load() < HOLDS
+        && if o.team == team { o.idle <= 0.0 && o.hp >= o.kind.stats().hp * BAIL } else { o.aboard == 0 }
 }
 
 pub(super) fn think(i: usize, c: &Ctx, ev: &mut Vec<Ev>) -> Unit {
@@ -88,6 +99,8 @@ pub(super) fn think(i: usize, c: &Ctx, ev: &mut Vec<Ev>) -> Unit {
     n.squad = NONE;
     n.target = NONE;
     n.retarget -= dt;
+    // (`idle`: seconds still resting.)
+    n.idle = (n.idle - dt).max(0.0);
     let foes = c.foes[team];
     let load = u.load();
     if n.retarget <= 0.0 && load > 0 {
@@ -112,7 +125,7 @@ pub(super) fn think(i: usize, c: &Ctx, ev: &mut Vec<Ev>) -> Unit {
         }
         TASK_DRIVE if load > 0 && foes != 0 => desired = drive(c, u, &mut n),
         // Everyone's out, or there's nobody left to fight: it stays here.
-        TASK_UNLOAD | TASK_DRIVE => (n.task, n.rate, n.special) = (TASK_NONE, 0.0, 0.0),
+        TASK_UNLOAD | TASK_DRIVE => (n.task, n.rate, n.special, n.idle) = (TASK_NONE, 0.0, 0.0, REST),
         _ if load > 0 && foes != 0 => {
             // Packed before the battle: off at once. Filled on the field: once
             // everyone on the way is in. `special` counts from the last one in.
@@ -280,7 +293,16 @@ impl World {
             let Some(w) = self.flow.way(t, known, self.foes[t], u.pos).or(heard.then_some(sight)) else { continue };
             let at = self.units[open[k].0].pos;
             let (fd, cd) = (self.flow.dist_at(w, u.pos), self.flow.dist_at(w, at));
-            if fd != UNREACHABLE && fd >= FAR && cd <= fd + 10 && squads::walkable(&self.walls, u.pos, at) {
+            // Not if it would let them out about where they are now: behind
+            // the front of their army, or where the enemy's fire reaches.
+            let cmd = &self.brain.command[t];
+            let drop = if cmd.led { cmd.front.saturating_add(BEHIND_FRONT + RIDE_GAIN) } else { 0 };
+            if fd != UNREACHABLE
+                && fd >= FAR.max(drop)
+                && cd <= fd + 10
+                && !self.brain.in_fire(at, u.team)
+                && squads::walkable(&self.walls, u.pos, at)
+            {
                 picks.push((bd, i as u32, k));
             }
         }

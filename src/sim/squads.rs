@@ -4,13 +4,14 @@
 //! for its own slot relative to the anchor. Blocks from one placement march as
 //! one army; a block breaks up only once it charges, is overrun, has lost most
 //! of its troops, has to storm a gap it can't fit through, or is kept out of a
-//! fight by the blocks in front.
+//! fight by the blocks in front. A block that is being shot never stands and
+//! waits: whatever it was waiting for, it goes in.
 
 use super::flow::{FlowFields, TO_SIGHT, UNREACHABLE};
 use super::grid::TargetGrid;
 use super::kinds::Kind;
 use super::walls::{blocks_move, Walls};
-use super::world::command::{bend, block_pace, Command, BLOCK_BREAKS, RESERVE_BACK};
+use super::world::command::{bend, block_pace, Brain, Command, BLOCK_BREAKS, RESERVE_BACK, STAND_OFF, UNDER_FIRE};
 use super::world::{nearest_enemy_army, Unit, F_CONTACT, F_ENGAGED, F_HEALING, F_HOLD};
 use super::{MAX_TEAMS, NONE};
 use glam::Vec2;
@@ -73,6 +74,9 @@ pub struct Squad {
     pub routed: bool,
     /// Kept back in its army's reserve.
     pub reserve: bool,
+    /// Seconds it still counts as under fire: since any of its troops was
+    /// last hit, counting down from `UNDER_FIRE`.
+    pub fire: f32,
 }
 
 /// How near an enemy gets before the troops go for them.
@@ -102,6 +106,7 @@ struct Tally {
     healing: u32,
     holding: u32,
     in_place: u32,
+    hit: u32,
     fear: f32,
     known: u8,
     /// Someone in it has heard where scouts saw the enemy.
@@ -116,6 +121,7 @@ impl Tally {
         self.healing += o.healing;
         self.holding += o.holding;
         self.in_place += o.in_place;
+        self.hit += o.hit;
         self.fear += o.fear;
         self.known |= o.known;
         self.heard |= o.heard;
@@ -150,6 +156,7 @@ pub struct Field<'a> {
     /// enemy wait for the rest (0: go on).
     pub hold: [u16; MAX_TEAMS],
     pub command: &'a [Command; MAX_TEAMS],
+    pub brain: &'a Brain,
 }
 
 /// Block lookup by position, so a block only checks the ones near it.
@@ -206,6 +213,7 @@ pub fn update(squads: &mut Vec<Squad>, f: &Field) {
                 t.engaged += (u.flags & F_ENGAGED != 0) as u32;
                 t.healing += (u.flags & F_HEALING != 0) as u32;
                 t.holding += (u.flags & F_HOLD != 0) as u32;
+                t.hit += (u.hit > 0.0) as u32;
                 t.in_place += ((q.pos + u.slot).distance_squared(u.pos) < (q.spacing * 1.5).powi(2)) as u32;
             }
             tally
@@ -247,11 +255,14 @@ pub fn update(squads: &mut Vec<Squad>, f: &Field) {
                 || t.contact as f32 >= (n * limit).max(1.0)
                 || q.stalled > PATIENCE
                 || (q.kind.breaks_walls() && q.fd == UNREACHABLE && at_wall(q, f))
+                // Bombers go one by one to blow a way in.
+                || (q.kind == Kind::Bomber && q.fd == UNREACHABLE && f.command[q.team as usize].siege)
                 || (!q.halted && (q.fd as f32) < s.range + STORM && q.way.is_some_and(|w| narrow_ahead(q, w, f)))
                 || (q.kind == Kind::Medic
                     && (t.healing as f32 > n * 0.2 || (q.way.is_some() && (q.fd as f32) < MEDIC_FAN_OUT)));
         }
         q.engaged = t.engaged > 0;
+        q.fire = if t.hit > 0 { UNDER_FIRE } else { (q.fire - f.dt).max(0.0) };
         let engaged = t.engaged as f32;
         let firing = if q.halted { engaged > n * 0.25 } else { engaged >= n * 0.5 };
         // With more of the army waiting behind, close in so they can fire too.
@@ -335,9 +346,15 @@ fn march(i: usize, q: &Squad, t: &Tally, g: &Group, squads: &[Squad], near: &Nea
     let mut want = Vec2::ZERO;
     let hold = f.hold[q.team as usize];
     let cmd = &f.command[q.team as usize];
+    // Shot at, with nobody to shoot back at: standing still only gets it
+    // killed. A reserve under fire is in the fight.
+    let shot_at = q.fire > 0.0 && !q.engaged;
+    if shot_at {
+        n.reserve = false;
+    }
     // In reserve: this far behind the front, until sent in.
-    let kept = q.reserve && cmd.reserve && q.fd != UNREACHABLE && q.fd < cmd.front.saturating_add(RESERVE_BACK);
-    let gathering = (hold > 0 && q.fd < hold && !q.engaged) || kept;
+    let kept = n.reserve && cmd.reserve && q.fd != UNREACHABLE && q.fd < cmd.front.saturating_add(RESERVE_BACK);
+    let gathering = (hold > 0 && q.fd < hold && !q.engaged && !shot_at) || kept;
     if let Some(way) = q.way.filter(|_| cmd.regroup && q.fd < hold) {
         // The army falls back to regroup: back the way it came.
         if let Some(d) = f.flow.dir(way, q.pos, f.walls) {
@@ -348,9 +365,24 @@ fn march(i: usize, q: &Squad, t: &Tally, g: &Group, squads: &[Squad], near: &Nea
         // Slow down for troops that fell behind, but never stop for them.
         let in_place = t.in_place as f32 / t.count.max(1) as f32;
         let pace = speed * PACE * (0.35 + 0.65 * (in_place / 0.7).min(1.0)) * block_pace(q);
-        let own = if q.fd == UNREACHABLE {
-            // Shut in: go up to the wall facing the enemy and stand there.
+        let own = if q.fd == UNREACHABLE && q.kind.breaks_walls() {
+            // Through walls: up to the one in the way, where it breaks up
+            // to go through.
             toward.filter(|d| clear_ahead(q, *d, f.walls, 1.5))
+        } else if q.fd == UNREACHABLE {
+            // Walled off: it waits for a way in, back from the wall, and out
+            // of the enemy's fire as far as it knows where that reaches.
+            toward.and_then(|d| {
+                // Its front rank, not just its middle, out of the fire.
+                let reach = d.abs().dot(q.half);
+                if f.brain.in_fire(q.pos + d * reach, q.team) || !clear_ahead(q, d, f.walls, STAND_OFF * 0.5) {
+                    Some(-d)
+                } else if f.brain.in_fire(q.pos + d * (reach + STAND_OFF), q.team) || !clear_ahead(q, d, f.walls, STAND_OFF) {
+                    None
+                } else {
+                    Some(d)
+                }
+            })
         } else {
             // Keeping its place across the army's line.
             f.flow.dir(way, q.pos, f.walls).map(|d| {

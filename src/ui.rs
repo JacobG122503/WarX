@@ -1740,7 +1740,7 @@ fn overlays(ctx: &egui::Context, game: &mut Game) {
     let zoom_pt = game.cam.zoom / ppp;
 
     if game.show_intel {
-        intel_overlay(&painter, game, &to_pt);
+        intel_overlay(&painter.with_clip_rect(ctx.available_rect()), game, &to_pt);
     }
 
     if game.tool == Tool::Edit {
@@ -1994,24 +1994,74 @@ fn intel_overlay(painter: &egui::Painter, game: &Game, to_pt: &dyn Fn(glam::Vec2
     use crate::sim::{CELL, NAV_W};
     let w = &game.world;
     let t = game.team as usize;
+    let bit = 1u8 << t;
     let (lo, hi) = (game.cam.screen_to_world(glam::Vec2::ZERO), game.cam.screen_to_world(game.cam.viewport));
     let rect = |a: glam::Vec2, b: glam::Vec2| Rect::from_min_max(to_pt(game.cam.world_to_screen(a)), to_pt(game.cam.world_to_screen(b)));
-    // The enemy, as this side knows it.
     let b = &w.brain;
     let cw = b.cw;
     let cells = cw * cw;
-    if cw > 0 && b.picture.len() >= cells * MAX_TEAMS {
+    if cw > 0 && b.picture.len() >= cells * MAX_TEAMS && b.sight().len() >= cells && b.fire_map().len() >= cells {
         let k = crate::sim::flow::COARSE as f32 * CELL;
         let span = |a: f32, b: f32| ((a / k).floor().max(0.0) as usize, ((b / k).ceil().max(0.0) as usize).min(cw));
         let ((x0, x1), (y0, y1)) = (span(lo.x, hi.x), span(lo.y, hi.y));
+        let cell = |x: usize, y: usize| glam::Vec2::new(x as f32, y as f32) * k;
+        // What it can't see from anywhere, darkened; where it knows the
+        // enemy's fire reaches, tinted red and edged. In runs along each row.
+        let fog = Color32::from_rgba_unmultiplied(4, 6, 12, 125);
+        let fire = Color32::from_rgba_unmultiplied(235, 50, 35, 20);
+        let edge = Stroke::new(1.5_f32, Color32::from_rgba_unmultiplied(240, 70, 50, 150));
+        let hot = |x: usize, y: usize| b.fire_map()[y * cw + x] & bit != 0;
+        for y in y0..y1 {
+            for x in x0..x1 {
+                if !hot(x, y) {
+                    continue;
+                }
+                let (a, z) = (cell(x, y), cell(x + 1, y + 1));
+                let line = |p: glam::Vec2, q: glam::Vec2| painter.line_segment([to_pt(game.cam.world_to_screen(p)), to_pt(game.cam.world_to_screen(q))], edge);
+                if x == 0 || !hot(x - 1, y) {
+                    line(a, glam::Vec2::new(a.x, z.y));
+                }
+                if x + 1 == cw || !hot(x + 1, y) {
+                    line(glam::Vec2::new(z.x, a.y), z);
+                }
+                if y == 0 || !hot(x, y - 1) {
+                    line(a, glam::Vec2::new(z.x, a.y));
+                }
+                if y + 1 == cw || !hot(x, y + 1) {
+                    line(glam::Vec2::new(a.x, z.y), z);
+                }
+            }
+        }
+        for y in y0..y1 {
+            for (map, color, unseen) in [(b.sight(), fog, true), (b.fire_map(), fire, false)] {
+                let mut from = None;
+                for x in x0..=x1 {
+                    let on = x < x1 && (map[y * cw + x] & bit != 0) != unseen;
+                    match (on, from) {
+                        (true, None) => from = Some(x),
+                        (false, Some(f)) => {
+                            painter.rect_filled(rect(cell(f, y), cell(x, y + 1)), 0.0, color);
+                            from = None;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        // The enemy it knows of: filled where it sees them now, outlined where
+        // it saw them last, fading.
         for y in y0..y1 {
             for x in x0..x1 {
                 let s = b.picture[t * cells + y * cw + x];
-                if s > 0.0 {
-                    let a = ((s / 8.0).min(1.0) * 70.0) as u8 + 18;
-                    let p = glam::Vec2::new(x as f32, y as f32) * k;
-                    painter.rect_filled(rect(p, p + k), 0.0, Color32::from_rgba_unmultiplied(235, 60, 50, a));
+                if s <= 0.0 {
+                    continue;
                 }
+                let a = ((s / 6.0).min(1.0) * 170.0) as u8 + 60;
+                let r = rect(cell(x, y), cell(x + 1, y + 1)).shrink(1.0);
+                if b.sight()[y * cw + x] & bit != 0 {
+                    painter.rect_filled(r, 2.0, Color32::from_rgba_unmultiplied(255, 190, 50, a / 3));
+                }
+                painter.rect_stroke(r, 2.0, Stroke::new(1.5_f32, Color32::from_rgba_unmultiplied(255, 200, 70, a)), egui::StrokeKind::Inside);
             }
         }
     }
@@ -2022,12 +2072,12 @@ fn intel_overlay(painter: &egui::Painter, game: &Game, to_pt: &dyn Fn(glam::Vec2
         let span = |a: f32, b: f32| ((a / CELL).floor().max(0.0) as usize, ((b / CELL).ceil().max(0.0) as usize).min(n));
         let ((x0, x1), (y0, y1)) = (span(lo.x, hi.x), span(lo.y, hi.y));
         // Washed out, as if in fog.
-        let dim = Color32::from_rgba_unmultiplied(205, 212, 224, 150);
+        let dim = Color32::from_rgba_unmultiplied(214, 222, 236, 175);
         let mut drawn = std::collections::HashSet::new();
         for &k in w.beliefs.unseen(t) {
             let i = k as usize;
             let (x, y) = (i % n, i / n);
-            if x < x0 || x >= x1 || y < y0 || y >= y1 || w.walls.tile[i] == 0 || w.beliefs.tile(&w.walls, i, 1 << t) != 0 {
+            if x < x0 || x >= x1 || y < y0 || y >= y1 || w.walls.tile[i] == 0 || w.beliefs.tile(&w.walls, i, bit) != 0 {
                 continue;
             }
             let (bx, by) = (x / step * step, y / step * step);
@@ -2038,11 +2088,30 @@ fn intel_overlay(painter: &egui::Painter, game: &Game, to_pt: &dyn Fn(glam::Vec2
         }
     }
     // Where its flanking group goes.
-    if let Some(f) = b.command[t].flank {
-        let c = team_color32(t);
+    let cmd = &b.command[t];
+    let c = team_color32(t);
+    if let Some(f) = cmd.flank {
         painter.circle_stroke(to_pt(game.cam.world_to_screen(f)), 9.0, Stroke::new(2.0_f32, c));
         painter.circle_filled(to_pt(game.cam.world_to_screen(f)), 3.0, c);
     }
+    // Whose view this is, and what its commander is doing.
+    let mut says = vec![format!("{}'S VIEW", TEAM_NAMES[t].to_uppercase())];
+    let doing = [
+        (cmd.fire > 0.0, "UNDER FIRE"),
+        (cmd.siege, "SIEGE"),
+        (cmd.regroup, "REGROUPING"),
+        (cmd.gathering() && !cmd.regroup, "GATHERING"),
+        (cmd.reserve, "RESERVE HELD BACK"),
+        (cmd.flank.is_some(), "FLANKING"),
+    ];
+    says.extend(doing.iter().filter(|d| d.0).map(|d| d.1.to_string()));
+    let text = says.join("   ·   ");
+    let top = painter.clip_rect().center_top() + Vec2::new(0.0, 24.0);
+    let galley = painter.layout_no_wrap(text, FontId::new(14.0, semi()), c);
+    let r = Rect::from_center_size(top, galley.size() + Vec2::new(22.0, 10.0));
+    painter.rect_filled(r, 6.0, Color32::from_rgba_unmultiplied(12, 14, 20, 215));
+    painter.rect_stroke(r, 6.0, Stroke::new(1.0_f32, c.linear_multiply(0.7)), egui::StrokeKind::Inside);
+    painter.galley(r.center() - galley.size() * 0.5, galley, c);
 }
 
 fn key_name(b: Button) -> &'static str {

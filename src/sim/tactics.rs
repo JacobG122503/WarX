@@ -164,6 +164,20 @@ pub(super) fn to_workshop(c: &Ctx, u: &Unit, n: &Unit, route: impl FnOnce() -> O
     }
 }
 
+/// Walled off from the enemy: which way a troop goes while it waits for a
+/// way in (times its speed). Back from the wall in the way, and out of the
+/// enemy's fire as far as its side knows where that reaches.
+pub(super) fn stand_off(c: &Ctx, u: &Unit, toward: Vec2) -> Vec2 {
+    if c.brain.in_fire(u.pos, u.team) || !squads::walkable(c.walls, u.pos, u.pos + toward * STAND_OFF * 0.5) {
+        return -toward * 0.7;
+    }
+    let next = u.pos + toward * STAND_OFF;
+    if c.brain.in_fire(next, u.team) || !squads::walkable(c.walls, u.pos, next) {
+        return Vec2::ZERO;
+    }
+    toward
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -244,4 +258,3 @@ mod tests {
         assert!(tank.hp > tank.kind.stats().hp * 0.3, "not patched up: {}", tank.hp);
     }
 }
-

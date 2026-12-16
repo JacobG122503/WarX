@@ -660,6 +660,13 @@ fn screenshot(args: &[String]) {
         }
         _ => game.load_demo(),
     }
+    // `--preset NAME`: a saved layout instead; `--attack`: Blue assaults it from the east.
+    if let Some(name) = arg_value(args, "--preset") {
+        crate::presets::load(&name, &mut game.world).expect("load preset");
+    }
+    if arg_value(args, "--attack").is_some() {
+        scenarios::attack_east(&mut game.world);
+    }
     game.terrain_open = arg_value(args, "--editor").is_some();
     game.show_intel = arg_value(args, "--intel").is_some();
     if let Some(t) = arg_value(args, "--team").and_then(|v| v.parse().ok()) {

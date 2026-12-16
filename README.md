@@ -41,7 +41,7 @@ The first build takes a minute or two. After that it's fast.
 | F | Fit the whole map in view |
 | Tab | Next team color |
 | H / J | Hide or show the tools menu / armies bar |
-| Y | Show or hide what the selected team's side knows: the enemy it has seen (red, fading as the sighting gets old), walls it hasn't seen (pale) and where its flanking group is going (ring) |
+| Y | Show or hide what the selected team's side knows. Ground none of its troops can see right now is darkened. Enemies it sees are filled amber, and ones it only remembers are outlined, fading as the sighting gets old. Where it knows the enemy's fire reaches is tinted red inside a red edge. Walls it hasn't seen are pale, and a ring marks where its flanking group is going. A label at the top names the side and what its commander is doing: under fire, siege, regrouping, gathering, reserve held back, flanking |
 | M | Mute / unmute |
 
 The game opens zoomed in close enough to see individual soldiers. Press F to see the whole map.
@@ -77,9 +77,12 @@ Each team has an unseen commander who runs the army as a whole. It only knows wh
 - **The enemy.** The commander knows how strong the enemy is wherever its troops can see them. Elsewhere it goes by
   what it last saw there, which fades: half of it is forgotten in 40 seconds. A garrison behind walls
   stays unknown until someone sees in through a gate, a breach or over a low wall.
+- **Under fire.** Once the enemy hits any of its troops, from however far off, the army counts as in
+  contact for the next 4 seconds. Nobody gathers, waits in reserve or regroups while being shot: a block
+  that's being hit with nobody to shoot back at goes in rather than stand there.
 - **Gathering.** When the leading troops get far ahead of the rest, they stop and wait for the army
-  to come up level with them before going on. They go as soon as they make contact. Engineers dig in
-  behind sandbags while they wait.
+  to come up level with them before going on. They wait out of reach of the fire the army has felt,
+  and go as soon as they make contact. Engineers dig in behind sandbags while they wait.
 - **Lanes.** The army spreads across the width of the enemy line instead of funnelling into one spot.
 - **Flanking.** In an army of 40 or more, about one troop in five swings wide around the side of the
   enemy line while the rest hold it in front, then turns in. It goes around the end of the line the
@@ -90,10 +93,16 @@ Each team has an unseen commander who runs the army as a whole. It only knows wh
   size. After 30 quiet seconds it keeps a new reserve.
 - **Regrouping.** An attack that fails, with almost a third of the line running and no reserve left,
   falls back together out of reach, around killing grounds, to a line 45 m behind its old front. It
-  steadies there and goes in again together. It does this at most once every 50 seconds.
-- **Sieges.** Once the army sees the enemy is behind walls, its tanks go first and drive straight through
-  any wall ahead to make ways in for the infantry. Outside a siege, a tank goes through a wall when the
-  way around is much longer than straight there.
+  steadies there and goes in again together, at once if it's still being shot at there. It does this
+  at most once every 50 seconds.
+- **Sieges.** Once the army sees the enemy is behind walls or half walls, its tanks go first and drive
+  straight through any wall ahead to make ways in for the infantry, and its suicide bombers run at the
+  wall and blow holes in it. Outside a siege, a tank goes through a wall when the way around is much
+  longer than straight there.
+- **Shut out.** Troops with no way to the enemy and nothing to break in with wait 10 m back from the
+  wall, and out of the reach of the enemy's guns as far as their side knows it. A side knows its enemy's
+  guns reach as far as it has been hit from, around wherever it has seen the enemy or been fired on
+  from. A shell tells it more: troops know a mortar round when one lands, and how far mortars reach.
 - **Vehicles** keep pace with their infantry instead of driving ahead alone.
 - **Marching blocks.** Loose foot soldiers far from the enemy fall into square blocks, facing the enemy,
   and blocks that broke up form again.
@@ -279,7 +288,10 @@ Presets are stored in `~/Library/Application Support/WarX/presets/`.
   vehicle or emplacement), and drop it on the carrier to load it with that troop. **Carries** in its
   placement options sets how many, and dropping a carrier on a carrier changes that. An empty carrier
   also fills up on the field: troops with a walk of 150 m or more to the enemy and a carrier within
-  50 m on their way get in, up to 10, and it sets off once they're all in. It drives toward the enemy
+  50 m on their way get in, up to 10, and it sets off once they're all in. In an army, they only get in
+  if their walk is at least 60 m longer than the walk from where the carrier would let them out, so
+  troops it has just let out don't climb back in. A carrier takes nobody where its side knows the
+  enemy's fire reaches, nor for 45 seconds after letting a load out. It drives toward the enemy
   and stops to let everyone out the back 15 m before it would come within reach of the longest-ranged
   gun the enemy has (snipers and mortars aside), or 20 m behind the front of its own army, whichever
   comes first. Then it stays there, empty, for its side to use again. If it comes under fire before
@@ -388,8 +400,9 @@ old map back with all of it. Clear keeps the land and removes the rest, and pres
   crippling a vehicle on top. Friends walk over their own mines. The eraser picks them up, and Edit can
   hand them to another team.
 
-Troops that are fully walled off wait at the wall facing the enemy. They never break out on their own,
-but tanks and Shardbearers go through the wall.
+Troops that are fully walled off wait 10 m back from the wall, out of the enemy's fire as far as they
+know it. They never break out on their own, but tanks and Shardbearers go through the wall, and in a
+siege suicide bombers blow holes in it.
 
 ## Dev tools
 
@@ -399,13 +412,22 @@ cargo run --release -- --shot out.png --scenario demo --seconds 30 --paused 1
 cargo run --release -- --shot out.png --bench-draw 40          # time drawing a frame, and each part of it
 cargo run --release -- --shot out.png --scenario demo --control 1 --aim 30,0 --press 0 --for 2     # play as a Sniper
 cargo run --release -- --shot out.png --scenario terrain --seed 7 --size 760 --fit 1 --editor 1   # generated land, editor open
+cargo run --release -- --shot out.png --scenario empty --preset "Red Fort" --attack 1 --seconds 45 --intel 1 --team 1   # Blue assaults a saved layout, seen with Y
 cargo run --release -- --export-sounds sounds/                # write every sound as a WAV
+cargo test --release lab_report -- --ignored --nocapture      # play the AI's test battles and report what held troops still
 ```
+
+The test battles live in `src/sim/lab.rs`. The report counts, for each battle, the seconds troops spent
+standing still while being hit and standing against a wall, what held them, and how the battle went.
+`LAB=name` runs only the battles whose name has that in it, `LAB_WHY=s` prints troops standing still
+from `s` seconds in, `LAB_BLOCKS=kind` prints that kind's blocks every 5 seconds, and
+`LAB_MAP=x0,y0,x1,y1,t1,t2` prints that part of the map at those times.
 
 ## Layout
 
 - `src/sim/`: simulation. Uses rayon for multithreading, spatial grids, and per-team flow fields.
-  `terrain.rs` makes the land, `carrier.rs` drives troop carriers, `hazards.rs` has fire and mines.
+  `terrain.rs` makes the land, `carrier.rs` drives troop carriers, `hazards.rs` has fire and mines,
+  `command.rs` is each side's commander, `squads.rs` moves marching blocks, `lab.rs` has test battles.
 - `src/render/`: wgpu renderer and WGSL shaders. Covers terrain, decals, troops, effects and bloom.
 - `src/ui.rs`: egui interface.
 - `src/game.rs`: tools, battle phases, input handling.

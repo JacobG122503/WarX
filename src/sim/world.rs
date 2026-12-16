@@ -10,6 +10,9 @@ pub mod command;
 pub mod edit;
 #[path = "hazards.rs"]
 mod hazards;
+#[cfg(test)]
+#[path = "lab.rs"]
+mod lab;
 #[path = "lastseen.rs"]
 mod lastseen;
 #[path = "pilot.rs"]
@@ -1609,6 +1612,7 @@ impl World {
                 sight_from,
                 hold: std::array::from_fn(|t| self.brain.command[t].hold),
                 command: &self.brain.command,
+                brain: &self.brain,
             },
         );
         if self.tick % 120 == 60 {
@@ -2314,6 +2318,13 @@ impl World {
             let over = dir * rr(&mut self.rng, 0.5, 9.0);
             (aim + side + over, NONE, 0.0, NONE)
         };
+        // Whoever is hit, or has a shell land among them, learns how far
+        // off the enemy's guns reach them, and from where. Shells come from
+        // guns that reach a lot further than where they happen to land.
+        if target != NONE || st.splash > 0.0 {
+            let reach = if st.indirect { st.range } else { d };
+            self.brain.fired_on(tu.team, su.pos, reach, st.indirect, self.time);
+        }
         // Shells deal their damage through the explosion, wherever they land.
         let dmg = if st.splash > 0.0 { st.damage * rr(&mut self.rng, 0.9, 1.1) } else { dmg };
         self.launch(&su, muzzle, Shot { to, target, dmg, wall, live: false });
@@ -4746,6 +4757,9 @@ fn think(i: usize, c: &Ctx, ev: &mut Vec<Ev>) -> Unit {
     let mut desired = Vec2::ZERO;
     let mut face: Option<Vec2> = None;
     let mut fire_at = NONE;
+    // In a siege, bombers blow open the walls that keep them out.
+    let sapper = u.kind == Kind::Bomber && c.command()[team].siege;
+    let mut sapping = false;
     // Everything from here on goes by what this troop knows.
     let known = n.known() & foes;
     let way = c.flow.way(team, known, foes, u.pos);
@@ -4916,10 +4930,16 @@ fn think(i: usize, c: &Ctx, ev: &mut Vec<Ev>) -> Unit {
                 };
                 desired = dir * if lunging { LUNGE_SPEED } else { s.speed };
                 if fd == UNREACHABLE && blocked {
-                    // Sealed in with no route out: wait at the wall, facing
-                    // the enemy (troops never hack their way out).
-                    desired = Vec2::ZERO;
-                    face = Some(dirv);
+                    if sapper {
+                        sapping = true;
+                    } else {
+                        // Sealed in with no route out: wait, facing the enemy
+                        // (troops never hack their way out). Those who can't
+                        // shoot over the wall don't stand at it to be shot.
+                        let shoots = !s.melee && n.flags & F_LOS != 0;
+                        desired = if shoots { Vec2::ZERO } else { tactics::stand_off(c, u, dirv) * s.speed };
+                        face = Some(dirv);
+                    }
                 }
             }
         }
@@ -4935,8 +4955,9 @@ fn think(i: usize, c: &Ctx, ev: &mut Vec<Ev>) -> Unit {
     } else if known != 0 && way.is_some() {
         if fd == UNREACHABLE || breaks_through(c, u, fd, known) {
             // No route at all: close up toward the nearest enemy army and wait
-            // at the wall in the way. Tanks and Shardbearers go through it,
-            // and through any wall it's a long way round.
+            // for a way in. Tanks and Shardbearers go through the wall in the
+            // way, and through any wall it's a long way round; in a siege,
+            // bombers blow it open.
             let mut best: Option<Vec2> = None;
             let mut bd = f32::MAX;
             for t in 0..MAX_TEAMS {
@@ -4952,11 +4973,14 @@ fn think(i: usize, c: &Ctx, ev: &mut Vec<Ev>) -> Unit {
             }
             if let Some(cp) = best {
                 let dirv = (cp - u.pos).normalize_or_zero();
-                let ahead = u.pos + dirv * (s.radius + 1.2);
-                if blocks_move(c.walls.at(ahead)) && !u.kind.breaks_walls() {
-                    face = Some(dirv);
-                } else {
+                if u.kind.breaks_walls() || sapper {
                     desired = dirv * s.speed;
+                    sapping = sapper;
+                } else {
+                    // Back from the wall, and out of the enemy's fire as far
+                    // as its side knows where that reaches.
+                    face = Some(dirv);
+                    desired = tactics::stand_off(c, u, dirv) * s.speed;
                 }
             }
         } else if !(is_support && fd <= 26) {
@@ -5010,8 +5034,10 @@ fn think(i: usize, c: &Ctx, ev: &mut Vec<Ev>) -> Unit {
         face = face.or(Some(trucks::hull_dir(&n)));
     }
 
-    // The wall a tank is up against, if it has nobody to shoot at.
+    // The wall a tank is up against, if it has nobody to shoot at; and a
+    // bomber at the wall it came to blow open.
     let mut breach = None;
+    let mut blow = false;
     if u.kind.is_static() {
         n.vel = Vec2::ZERO;
     } else if let Some(cell) = {
@@ -5026,6 +5052,8 @@ fn think(i: usize, c: &Ctx, ev: &mut Vec<Ev>) -> Unit {
             if fire_at == NONE && n.dir.dot(into) > 0.6 {
                 breach = Some(cell as u32);
             }
+        } else if sapping {
+            blow = true;
         } else if u.kind == Kind::Shardbearer && n.cooldown <= 0.0 {
             // Shardbearers just cut through whatever wall is in the way.
             ev.push(Ev::Wall { cell: cell as u32, dmg: s.wall_damage, pos: (cell_center(cell, c.walls.w) + n.pos) * 0.5 });
@@ -5058,7 +5086,7 @@ fn think(i: usize, c: &Ctx, ev: &mut Vec<Ev>) -> Unit {
         // Contact sets off the vest, and so does being stuck within the blast.
         let close = has_enemy_target && c.units[tgt as usize].pos.distance(u.pos) < s.splash * 0.65;
         n.special = if close { n.special + dt } else { 0.0 };
-        if fire_at != NONE || n.special >= BOMBER_STALL {
+        if fire_at != NONE || n.special >= BOMBER_STALL || blow {
             n.task = TASK_DETONATE;
         }
         return n;
