@@ -3965,7 +3965,16 @@ fn medic_follow(c: &Ctx, u: &Unit, n: &Unit, way: Option<usize>, enemies: u8) ->
         .dir_on(way, au.pos, c.walls, au.vel)
         .or_else(|| nearest_enemy_army(c.centroids, enemies, au.pos).and_then(|p| (p - au.pos).try_normalize()))
         .unwrap_or(Vec2::ZERO);
-    let spot = au.pos - fwd * MEDIC_TRAIL;
+    // Behind the block its man is in, level with him, rather than in
+    // among the ranks shoving everyone from their places.
+    let spot = match c.squads.get(au.squad as usize).filter(|q| au.squad != NONE && !q.broken && q.facing != Vec2::ZERO) {
+        Some(q) => {
+            let across = q.facing.perp();
+            let depth = q.half.x * q.facing.x.abs() + q.half.y * q.facing.y.abs();
+            q.pos + across * (au.pos - q.pos).dot(across) - q.facing * (depth + MEDIC_TRAIL)
+        }
+        None => au.pos - fwd * MEDIC_TRAIL,
+    };
     let to = spot - u.pos;
     let d = to.length();
     if d < 1.0 {
@@ -4467,8 +4476,10 @@ fn travel(i: usize, c: &Ctx, n: &mut Unit, mut desired: Vec2, marching: bool, ev
     let (near, most) = if drives { (2, 400) } else { (1, 100) };
     let footing = firmness(u);
     let mut checked = 0;
-    // Shooters in a firefight keep a little room from each other.
-    let pad = if u.flags & (F_ENGAGED | F_HOLD) == F_ENGAGED && u.flag == NONE && !s.melee && !drives { 1.0 } else { 0.0 };
+    // Shooters in a firefight keep a little room from each other (not in a
+    // block: its ranks are as close as they are, and every man pushing the
+    // next out of his place had them all shuffling on the spot).
+    let pad = if u.flags & (F_ENGAGED | F_HOLD) == F_ENGAGED && u.flag == NONE && u.squad == NONE && !s.melee && !drives { 1.0 } else { 0.0 };
     // Sidestepping troops coming the other way, before bumping into them.
     // Only walkers on their own (blocks steer their members), and only the
     // first few coming nearly head on: a crowd shuffling about has plenty

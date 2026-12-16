@@ -44,7 +44,11 @@ The existing rules still hold:
   - scouts: no spinning in big packs, no running from enemy scouts (they run from where most of the enemy is);
   - troops keep to the enemy they're after unless another is clearly nearer (the target search used to give up before reaching it, so they flicked between targets and spun);
   - facing: a block on the march faces the way it goes, a slow drift doesn't turn anyone, a medic faces the way its fighter does.
+  - shooters in a block no longer keep a pace of room from each other as they fire (wider than the ranks, so the whole block shuffled);
+  - a medic following a fighter in a block waits behind the block, not in among its ranks.
 - Phase 2 so far: troops that break and run show a white flag over their heads until they rally.
+- Tried and dropped (measured, no gain): a last stand for a beaten army (lopsided fights are over before it would start); pushing overlapping standing blocks apart (it made them drift); ending the gather early (the long "stand-offs" in the sweeps are just blocks walking the last 100 m).
+- Known measuring quirk: after a kill, troops have no target until their next look round (up to 0.4 s), which counts as idle under fire. Looking again at once made sniper blocks turn about more, so it stays.
 - Found and left for Phase 2: in the big Red Fort, blocks queue along the wall to the gate (not under fire). The cure is a siege that uses more than one way in.
 
 ## Phase 0: measure first (the harness)

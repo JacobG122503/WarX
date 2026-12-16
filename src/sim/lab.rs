@@ -282,6 +282,20 @@ pub fn play_jittered(w: &mut World, side: u8, secs: f32, every: f32, jitter: u32
             let near = (0..MAX_TEAMS).any(|a| (a + 1..MAX_TEAMS).any(|b| w.centroids[a].zip(w.centroids[b]).is_some_and(|(p, q)| p.distance(q) < NEAR_ARMIES)));
             quiet = if !hurt && near && w.present.count_ones() >= 2 { quiet + 0.1 } else { 0.0 };
             r.quiet = r.quiet.max(quiet);
+            if (quiet - 10.0).abs() < 0.05 && std::env::var("LAB_QUIET").is_ok() {
+                let alive: Vec<usize> = (0..MAX_TEAMS).map(|t| w.team_total(t) as usize).filter(|&n| n > 0).collect();
+                println!("   [quiet] t={:.0} sides {:?} centroids {:?}", w.time, alive, w.centroids.iter().flatten().map(|p| (p.x as i32, p.y as i32)).collect::<Vec<_>>());
+                for t in 0..2 {
+                    let c = &w.brain.command[t];
+                    println!("     cmd {t}: hold {} front {} body {} reserve {} regroup {} fire {:.1} led {}", c.hold, c.front, c.body, c.reserve, c.regroup, c.fire, c.led);
+                }
+                for q in w.squads.iter().take(40).step_by(4) {
+                    println!("     block team {} pos ({:.0},{:.0}) v {:.1} fd {} halted {} engaged {} reserve {}", q.team, q.pos.x, q.pos.y, q.vel.length(), q.fd, q.halted, q.engaged, q.reserve);
+                }
+                for u in w.units.iter().filter(|u| u.hp > 0.0).take(400).filter(|u| !mine(u.team)).take(5) {
+                    println!("     foe {} at ({:.0},{:.0}) mood {} vel ({:.1},{:.1}) tgt {}", u.kind.name(), u.pos.x, u.pos.y, u.mood, u.vel.x, u.vel.y, u.target != NONE);
+                }
+            }
             for u in w.units.iter().filter(|u| mine(u.team) && u.hp > 0.0 && !u.kind.is_static() && u.ride == NONE) {
                 let e = turning.entry((u.team, u.kind as u8, u.seed)).or_insert((u.dir, Default::default()));
                 let a = e.0.angle_to(u.dir).abs();
@@ -454,7 +468,7 @@ fn buzz_sample(w: &World, u: &Unit, path: f32, net: f32) {
     }
     let tgt = w.units.get(u.target as usize).map(|o| (o.kind.name(), o.pos.distance(u.pos) as i32, o.team));
     let block = w.squads.get(u.squad as usize).map(|q| {
-        format!(" block {} (pos ({:.0},{:.0}) v ({:.1},{:.1}) fd {} halted {} broken {} engaged {} way {:?})", u.squad, q.pos.x, q.pos.y, q.vel.x, q.vel.y, q.fd, q.halted, q.broken, q.engaged, q.way)
+        format!(" block {} (pos ({:.0},{:.0}) v ({:.1},{:.1}) fd {} halted {} broken {} engaged {} way {:?} half {:?} count {}) slot off ({:.1},{:.1})", u.squad, q.pos.x, q.pos.y, q.vel.x, q.vel.y, q.fd, q.halted, q.broken, q.engaged, q.way, q.half, q.count, q.pos.x + u.slot.x - u.pos.x, q.pos.y + u.slot.y - u.pos.y)
     });
     println!(
         "   [buzz] t={:.1} {} at ({:.0},{:.0}) path {path:.1} net {net:.1} vel ({:.1},{:.1}) tgt {:?} mood {} role {} task {} flags {:#010b} fear {:.2} hp {:.0}{}",
@@ -529,6 +543,7 @@ fn look(w: &World, side: u8, dt: f32, r: &mut Report) {
         r.idle_by[k] += dt;
         if u.squad != NONE {
             block_hit[u.squad as usize] = true;
+            sample(w, u, "block", w.flow.dist_at(t, u.pos));
             continue;
         }
         let fd = w.flow.dist_at(t, u.pos);
@@ -586,8 +601,9 @@ fn sample(w: &World, u: &Unit, why: &str, fd: u16) {
         return;
     }
     let tgt = w.units.get(u.target as usize).map(|o| (o.kind.name(), o.pos.distance(u.pos) as i32, o.team));
+    let foe = w.units.iter().filter(|o| o.team != u.team && o.hp > 0.0).map(|o| o.pos.distance(u.pos) as i32).min();
     let block = w.squads.get(u.squad as usize).map(|q| {
-        format!(" block {} (v {:.1} fd {} halted {} broken {} engaged {} fire {:.1} way {:?})", u.squad, q.vel.length(), q.fd, q.halted, q.broken, q.engaged, q.fire, q.way)
+        format!(" #{} nearest foe {:?} block {} (v {:.1} fd {} halted {} broken {} engaged {} fire {:.1} way {:?})", u.seed, foe, u.squad, q.vel.length(), q.fd, q.halted, q.broken, q.engaged, q.fire, q.way)
     });
     println!(
         "   [{why}] t={:.1} {} at ({:.0},{:.0}) fd {fd} tgt {:?} mood {} role {} task {} flags {:#010b} fear {:.2} known {:#x} hp {:.0}{}",
@@ -767,6 +783,19 @@ mod tests {
         let per_min = r.turns as f32 * 60.0 / r.watched;
         assert!(r.spin / r.watched < 0.01, "spinning {:.1}% of the time", r.spin / r.watched * 100.0);
         assert!(per_min < 0.3, "{per_min:.2} turns a minute");
+    }
+
+    #[test]
+    fn a_block_of_shooters_in_a_firefight_stands_still_in_its_ranks() {
+        // Each kept a pace of room from the next as it fired, wider than the
+        // ranks: every man pushed his neighbours out of their places and the
+        // whole block shuffled on the spot.
+        let mut w = fresh();
+        crowd(&mut w, Kind::Sniper, 0, Vec2::new(300.0, 440.0), Vec2::new(330.0, 560.0), Vec2::X);
+        crowd(&mut w, Kind::Infantry, 1, Vec2::new(560.0, 430.0), Vec2::new(600.0, 570.0), -Vec2::X);
+        let r = play(&mut w, 0, 50.0, 50.0);
+        let buzz = r.buzz_block / r.watched;
+        assert!(buzz < 0.01, "shuffling {:.1}% of the time", buzz * 100.0);
     }
 
     #[test]
