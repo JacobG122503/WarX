@@ -48,6 +48,7 @@ The existing rules still hold:
   - a medic following a fighter in a block waits behind the block, not in among its ranks.
 - Phase 2 so far: troops that break and run show a white flag over their heads until they rally.
 - Tried and dropped (measured, no gain): a last stand for a beaten army (lopsided fights are over before it would start); pushing overlapping standing blocks apart (it made them drift); ending the gather early (the long "stand-offs" in the sweeps are just blocks walking the last 100 m).
+- Phase 3 so far (all passing, no fixes needed): settings at extremes (spacing and block size 0, negative, huge; tiny and huge maps, 40 rivers), editing mid-battle (walls painted over troops, blocks' men erased, undo and redo), and a 30-minute run with barracks on both sides (`long_run`, ignored by default): step time and block count flat throughout.
 - Known measuring quirk: after a kill, troops have no target until their next look round (up to 0.4 s), which counts as idle under fire. Looking again at once made sniper blocks turn about more, so it stays.
 - Found and left for Phase 2: in the big Red Fort, blocks queue along the wall to the gate (not under fire). The cure is a siege that uses more than one way in.
 

@@ -799,6 +799,113 @@ mod tests {
     }
 
     #[test]
+    fn settings_at_any_extreme_dont_break_the_battle() {
+        // Settings take any value typed in: spacing and block sizes of 0,
+        // tiny, negative and huge; odd terrain. Nothing may panic, and every
+        // troop must stay somewhere real.
+        for (spacing, block) in [(0.0, 0), (0.0, 10), (-3.0, 5), (0.01, 1), (1e-6, 1000), (500.0, 3), (f32::MAX, 2), (2.0, u32::MAX)] {
+            let mut w = fresh();
+            for (team, x, face) in [(0u8, 380.0, Vec2::X), (1, 640.0, -Vec2::X)] {
+                let pv = FormationPreview { kind: Kind::Infantry, team, a: Vec2::new(x, 460.0), b: Vec2::new(x + 20.0, 540.0), spacing, block, facing: face };
+                place_formation(&mut w, &pv);
+            }
+            play(&mut w, ALL, 15.0, 15.0);
+            for u in &w.units {
+                assert!(u.pos.is_finite() && u.vel.is_finite() && u.dir.is_finite(), "spacing {spacing} block {block}: {:?} at {:?}", u.kind, u.pos);
+            }
+        }
+        for t in [
+            crate::sim::terrain::Settings { size: 0.0, ..Default::default() },
+            crate::sim::terrain::Settings { size: -100.0, ..Default::default() },
+            crate::sim::terrain::Settings { size: 20000.0, trees: 1.0, rivers: 6, bridges: 0, fords: 0, lakes: 10, ..Default::default() },
+            crate::sim::terrain::Settings { trees: 5.0, rivers: 40, bridges: 40, fords: 40, lakes: 60, ..Default::default() },
+        ] {
+            let mut w = fresh();
+            w.apply_terrain(Some(t));
+            let m = Vec2::splat(w.size() * 0.5);
+            crowd(&mut w, Kind::Infantry, 0, m - Vec2::new(120.0, 20.0), m - Vec2::new(100.0, -20.0), Vec2::X);
+            crowd(&mut w, Kind::Infantry, 1, m + Vec2::new(100.0, -20.0), m + Vec2::new(120.0, 20.0), -Vec2::X);
+            play(&mut w, ALL, 10.0, 10.0);
+            assert!(w.units.iter().all(|u| u.pos.is_finite()), "terrain {t:?}");
+        }
+    }
+
+    #[test]
+    fn editing_in_the_middle_of_a_battle_leaves_it_sound() {
+        // Walls painted on top of troops, a block's men wiped out from under
+        // it, undo and redo, all while the fight is on.
+        let mut w = fresh();
+        blocks(&mut w, Kind::Infantry, 0, Vec2::new(380.0, 440.0), Vec2::new(420.0, 560.0), 12, Vec2::X);
+        blocks(&mut w, Kind::Tank, 0, Vec2::new(340.0, 470.0), Vec2::new(360.0, 530.0), 3, Vec2::X);
+        crowd(&mut w, Kind::Infantry, 1, Vec2::new(600.0, 440.0), Vec2::new(620.0, 560.0), -Vec2::X);
+        crowd(&mut w, Kind::Engineer, 1, Vec2::new(640.0, 480.0), Vec2::new(650.0, 520.0), -Vec2::X);
+        w.recount();
+        let step = |w: &mut World, secs: f32| {
+            for _ in 0..(secs * 60.0) as usize {
+                w.step(1.0 / 60.0);
+            }
+        };
+        step(&mut w, 12.0);
+        let before = w.snapshot();
+        // A wall right through the middle of both armies' troops.
+        w.walls.paint_line(Vec2::new(300.0, 500.0), Vec2::new(700.0, 500.0), 3.0, Tile::Wall);
+        step(&mut w, 3.0);
+        // Every first man of a block gone, and a strip of troops erased.
+        let firsts: Vec<Vec2> = (0..w.squads.len() as u32).filter_map(|q| w.units.iter().find(|u| u.squad == q).map(|u| u.pos)).collect();
+        w.remove_units(|u| firsts.contains(&u.pos));
+        w.erase_rect(Vec2::new(380.0, 470.0), Vec2::new(700.0, 480.0));
+        step(&mut w, 3.0);
+        let after = w.snapshot();
+        // Undo, play on, redo, play on.
+        w.restore(&before);
+        step(&mut w, 3.0);
+        w.restore(&after);
+        step(&mut w, 20.0);
+        for u in &w.units {
+            assert!(u.pos.is_finite() && u.vel.is_finite(), "{:?} at {:?}", u.kind, u.pos);
+            assert!(u.squad == NONE || (u.squad as usize) < w.squads.len(), "{:?} in a block that's gone", u.kind);
+            assert!(u.target == NONE || (u.target as usize) < w.units.len());
+        }
+        assert!(w.team_total(0) > 0 && w.team_total(1) > 0 || w.time > 0.0);
+    }
+
+    /// Half an hour of battle that never runs out of troops (barracks on
+    /// both sides keep sending more): the step mustn't slow down and nothing
+    /// may pile up. `cargo test --release long_run -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn long_run() {
+        let mut w = fresh();
+        for (team, x) in [(0u8, 250.0), (1, 770.0)] {
+            for k in 0..6 {
+                w.spawn(Kind::Barracks, team, Vec2::new(x, 380.0 + k as f32 * 50.0), if team == 0 { Vec2::X } else { -Vec2::X });
+            }
+            let kinds = [Kind::Infantry, Kind::Swordsman, Kind::Medic, Kind::Tank, Kind::Sniper, Kind::Engineer];
+            for (k, u) in w.units.iter_mut().filter(|u| u.kind == Kind::Barracks && u.team == team).enumerate() {
+                u.garrison = kinds[k % kinds.len()] as u8;
+            }
+            blocks(&mut w, Kind::Infantry, team, Vec2::new(x - 20.0, 420.0), Vec2::new(x + 20.0, 580.0), 12, if team == 0 { Vec2::X } else { -Vec2::X });
+        }
+        w.recount();
+        let dt = 1.0 / 60.0;
+        let mut marks = Vec::new();
+        for minute in 1..=30 {
+            let t0 = std::time::Instant::now();
+            for _ in 0..3600 {
+                w.step(dt);
+            }
+            let ms = t0.elapsed().as_secs_f32() * 1000.0 / 3600.0;
+            let alive = w.units.len();
+            println!("minute {minute:2}: {alive:6} troops, {:4} blocks, {:.2} ms a step, {} particles", w.squads.len(), ms, w.fx.particles.len());
+            marks.push((alive, w.squads.len(), ms));
+        }
+        let (a5, q5, ms5) = marks[4];
+        let (a30, q30, ms30) = marks[29];
+        assert!(q30 <= (q5 * 2).max(q5 + 50), "blocks pile up: {q5} -> {q30}");
+        assert!(ms30 <= ms5 * 1.5 + 0.5 || a30 > a5 * 3 / 2, "steps slow down: {ms5:.2} -> {ms30:.2} ms");
+    }
+
+    #[test]
     fn tank_blocks_go_through_a_long_wall_rather_than_round_to_its_gate() {
         // The only gate is 380 m down the wall: a long way round. Loose
         // tanks went through; in blocks they drove round to the gate.
