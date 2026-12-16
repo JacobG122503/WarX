@@ -229,7 +229,9 @@ mod tests {
                 let start = m + Vec2::new(0.0, wall + 80.0);
                 w.spawn(Kind::Tank, 1, start, -Vec2::Y);
                 w.step(1.0 / 60.0);
-                let d = w.flow.dist_at(1, start);
+                // As the side that built it knows it: from its flag to the tank.
+                let flag = w.units.iter().find(|u| u.kind == Kind::Flag).unwrap().pos;
+                let d = w.flow.dist_at(0, flag);
                 if block_gate {
                     assert_eq!(d, crate::sim::flow::UNREACHABLE, "{fort:?}");
                 } else {

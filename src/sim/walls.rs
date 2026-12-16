@@ -139,7 +139,15 @@ pub struct Walls {
     pub version: u64,
     /// Bumped when only hit points change (damage / repair shading).
     pub hp_version: u64,
+    /// Cells whose tile changed since the battle last looked (see
+    /// `World::know_ground`), unless `remade`: so much changed that it's
+    /// simpler to start over.
+    pub changed: Vec<u32>,
+    pub remade: bool,
 }
+
+/// Past this many changes at once, the walls count as remade.
+const MANY_CHANGES: usize = 50_000;
 
 impl Default for Walls {
     fn default() -> Self {
@@ -154,7 +162,7 @@ impl Walls {
 
     /// An empty map `w` cells on a side.
     pub fn sized(w: usize) -> Self {
-        Self { w, tile: vec![0; w * w], hp: vec![0.0; w * w], fell: vec![0; w * w], version: 1, hp_version: 0 }
+        Self { w, tile: vec![0; w * w], hp: vec![0.0; w * w], fell: vec![0; w * w], version: 1, hp_version: 0, changed: Vec::new(), remade: true }
     }
 
     /// Side of the map, m.
@@ -168,6 +176,24 @@ impl Walls {
         self.hp.fill(0.0);
         self.fell.fill(0);
         self.version += 1;
+        self.remake();
+    }
+
+    /// Everything counts as changed.
+    pub fn remake(&mut self) {
+        self.remade = true;
+        self.changed.clear();
+    }
+
+    /// Cell `i` has something else standing on it now.
+    #[inline]
+    fn note(&mut self, i: usize) {
+        if !self.remade {
+            self.changed.push(i as u32);
+            if self.changed.len() > MANY_CHANGES {
+                self.remake();
+            }
+        }
     }
 
 
@@ -188,6 +214,7 @@ impl Walls {
                 self.set_index(i, Tile::Empty);
             }
         }
+        self.remake();
     }
 
     fn set_index(&mut self, i: usize, t: Tile) {
@@ -225,6 +252,9 @@ impl Walls {
         }
         let i = cy as usize * self.w + cx as usize;
         self.fell[i] = 0;
+        if self.tile[i] != t as u8 {
+            self.note(i);
+        }
         if self.tile[i] != t as u8 || (t != Tile::Empty && self.hp[i] < t.max_hp()) {
             self.tile[i] = t as u8;
             self.hp[i] = t.max_hp();
@@ -272,6 +302,7 @@ impl Walls {
             self.tile[idx] = 0;
             self.hp[idx] = 0.0;
             self.version += 1;
+            self.note(idx);
             return true;
         }
         false
@@ -296,6 +327,7 @@ impl Walls {
             self.hp[idx] = t.max_hp() * 0.12;
             self.fell[idx] = 0;
             self.version += 1;
+            self.note(idx);
         }
     }
 

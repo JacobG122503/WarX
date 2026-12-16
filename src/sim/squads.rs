@@ -10,7 +10,7 @@ use super::flow::{FlowFields, TO_SIGHT, UNREACHABLE};
 use super::grid::TargetGrid;
 use super::kinds::Kind;
 use super::walls::{blocks_move, Walls};
-use super::world::command::{bend, block_pace, Command, BLOCK_BREAKS};
+use super::world::command::{bend, block_pace, Command, BLOCK_BREAKS, RESERVE_BACK};
 use super::world::{nearest_enemy_army, Unit, F_CONTACT, F_ENGAGED, F_HEALING, F_HOLD};
 use super::{MAX_TEAMS, NONE};
 use glam::Vec2;
@@ -71,6 +71,8 @@ pub struct Squad {
     /// broke it.
     pub fear: f32,
     pub routed: bool,
+    /// Kept back in its army's reserve.
+    pub reserve: bool,
 }
 
 /// How near an enemy gets before the troops go for them.
@@ -332,8 +334,16 @@ fn march(i: usize, q: &Squad, t: &Tally, g: &Group, squads: &[Squad], near: &Nea
 
     let mut want = Vec2::ZERO;
     let hold = f.hold[q.team as usize];
-    let gathering = hold > 0 && q.fd < hold && !q.engaged;
-    if let Some(way) = q.way.filter(|_| !q.halted && !gathering && !support_waits(q, f)) {
+    let cmd = &f.command[q.team as usize];
+    // In reserve: this far behind the front, until sent in.
+    let kept = q.reserve && cmd.reserve && q.fd != UNREACHABLE && q.fd < cmd.front.saturating_add(RESERVE_BACK);
+    let gathering = (hold > 0 && q.fd < hold && !q.engaged) || kept;
+    if let Some(way) = q.way.filter(|_| cmd.regroup && q.fd < hold) {
+        // The army falls back to regroup: back the way it came.
+        if let Some(d) = f.flow.dir(way, q.pos, f.walls) {
+            want = -d * q.kind.stats().speed * PACE * block_pace(q);
+        }
+    } else if let Some(way) = q.way.filter(|_| !q.halted && !gathering && !support_waits(q, f)) {
         let speed = q.kind.stats().speed;
         // Slow down for troops that fell behind, but never stop for them.
         let in_place = t.in_place as f32 / t.count.max(1) as f32;

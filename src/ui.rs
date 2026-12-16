@@ -1106,6 +1106,7 @@ fn left_panel(ctx: &egui::Context, game: &mut Game) {
                 ("R", "reset battle"),
                 ("F", "fit map"),
                 ("H  /  J", "hide menus"),
+                ("Y", "what the side knows"),
                 ("M", "mute"),
             ] {
                 key_row(ui, k, d);
@@ -1738,6 +1739,10 @@ fn overlays(ctx: &egui::Context, game: &mut Game) {
     let team_c = team_color32(game.team as usize);
     let zoom_pt = game.cam.zoom / ppp;
 
+    if game.show_intel {
+        intel_overlay(&painter, game, &to_pt);
+    }
+
     if game.tool == Tool::Edit {
         // What's picked, ringed.
         let (lo, hi) = (game.cam.screen_to_world(glam::Vec2::ZERO), game.cam.screen_to_world(game.cam.viewport));
@@ -1982,6 +1987,64 @@ fn overlays(ctx: &egui::Context, game: &mut Game) {
 }
 
 /// The key for each of a troop's buttons.
+/// What the side being placed knows: the enemy where it has seen them,
+/// fading where it saw them last (red), the walls, sandbags and wire it
+/// hasn't seen (washed out), and where its flanking group is going.
+fn intel_overlay(painter: &egui::Painter, game: &Game, to_pt: &dyn Fn(glam::Vec2) -> Pos2) {
+    use crate::sim::{CELL, NAV_W};
+    let w = &game.world;
+    let t = game.team as usize;
+    let (lo, hi) = (game.cam.screen_to_world(glam::Vec2::ZERO), game.cam.screen_to_world(game.cam.viewport));
+    let rect = |a: glam::Vec2, b: glam::Vec2| Rect::from_min_max(to_pt(game.cam.world_to_screen(a)), to_pt(game.cam.world_to_screen(b)));
+    // The enemy, as this side knows it.
+    let b = &w.brain;
+    let cw = b.cw;
+    let cells = cw * cw;
+    if cw > 0 && b.picture.len() >= cells * MAX_TEAMS {
+        let k = crate::sim::flow::COARSE as f32 * CELL;
+        let span = |a: f32, b: f32| ((a / k).floor().max(0.0) as usize, ((b / k).ceil().max(0.0) as usize).min(cw));
+        let ((x0, x1), (y0, y1)) = (span(lo.x, hi.x), span(lo.y, hi.y));
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let s = b.picture[t * cells + y * cw + x];
+                if s > 0.0 {
+                    let a = ((s / 8.0).min(1.0) * 70.0) as u8 + 18;
+                    let p = glam::Vec2::new(x as f32, y as f32) * k;
+                    painter.rect_filled(rect(p, p + k), 0.0, Color32::from_rgba_unmultiplied(235, 60, 50, a));
+                }
+            }
+        }
+    }
+    // Walls and such it hasn't seen, in blocks big enough to see at this zoom.
+    let n = w.walls.w;
+    if w.beliefs.seen.len() == w.walls.tile.len() && n > 0 {
+        let step = ((2.0 / (game.cam.zoom * CELL)).ceil() as usize).clamp(1, NAV_W);
+        let span = |a: f32, b: f32| ((a / CELL).floor().max(0.0) as usize, ((b / CELL).ceil().max(0.0) as usize).min(n));
+        let ((x0, x1), (y0, y1)) = (span(lo.x, hi.x), span(lo.y, hi.y));
+        // Washed out, as if in fog.
+        let dim = Color32::from_rgba_unmultiplied(205, 212, 224, 150);
+        let mut drawn = std::collections::HashSet::new();
+        for &k in w.beliefs.unseen(t) {
+            let i = k as usize;
+            let (x, y) = (i % n, i / n);
+            if x < x0 || x >= x1 || y < y0 || y >= y1 || w.walls.tile[i] == 0 || w.beliefs.tile(&w.walls, i, 1 << t) != 0 {
+                continue;
+            }
+            let (bx, by) = (x / step * step, y / step * step);
+            if drawn.insert((bx, by)) {
+                let p = glam::Vec2::new(bx as f32, by as f32) * CELL;
+                painter.rect_filled(rect(p, p + step as f32 * CELL), 0.0, dim);
+            }
+        }
+    }
+    // Where its flanking group goes.
+    if let Some(f) = b.command[t].flank {
+        let c = team_color32(t);
+        painter.circle_stroke(to_pt(game.cam.world_to_screen(f)), 9.0, Stroke::new(2.0_f32, c));
+        painter.circle_filled(to_pt(game.cam.world_to_screen(f)), 3.0, c);
+    }
+}
+
 fn key_name(b: Button) -> &'static str {
     match b {
         Button::Fire => "SPACE",

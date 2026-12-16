@@ -1,7 +1,7 @@
 //! Per-team flow fields: "distance to the nearest enemy" over the nav grid,
 //! computed with Dial's algorithm (bucketed Dijkstra). Units walk downhill.
 
-use super::walls::{blocks_move, Walls};
+use super::walls::{blocks_move, is_defense, Walls};
 use super::{CELL, MAX_TEAMS, NAV_W};
 
 /// Nav cells along a side of a coarse cell (see `Goals::cost`).
@@ -75,6 +75,9 @@ pub struct Goals<'a> {
     pub cw: usize,
     /// Per coarse cell: teams with an enemy close by as the crow flies.
     pub near: &'a [u8],
+    /// Per nav cell: teams that have seen the walls, sandbags and wire
+    /// there. A team's fields go as if what it hasn't seen weren't there.
+    pub seen: &'a [u8],
 }
 
 /// A background job's own copy of the maps in `Goals`.
@@ -90,6 +93,7 @@ struct Map {
     flank: Vec<u8>,
     cost: Vec<u8>,
     near: Vec<u8>,
+    seen: Vec<u8>,
 }
 
 /// Fields being computed on other threads while the battle goes on.
@@ -123,6 +127,10 @@ const DIAG: u32 = 3;
 const WIRE_MULT: u32 = 4;
 const FORD_MULT: u32 = 2;
 const NB: usize = 16;
+/// The steps out of a cell: to its sides, then across its corners (with the
+/// two sides each passes).
+const SIDES: [(i32, i32); 4] = [(1, 0), (-1, 0), (0, 1), (0, -1)];
+const CORNERS: [(i32, i32, usize, usize); 4] = [(1, 1, 0, 2), (1, -1, 0, 3), (-1, 1, 1, 2), (-1, -1, 1, 3)];
 
 impl FlowFields {
     /// For a map `w` nav cells on a side.
@@ -193,6 +201,7 @@ impl FlowFields {
             (&mut map.flank, g.flank, (g.want >> TO_FLANK) & 0xFF != 0),
             (&mut map.cost, g.cost, true),
             (&mut map.near, g.near, g.want & LAZY != 0),
+            (&mut map.seen, g.seen, true),
         ];
         for (to, from, _) in copies.into_iter().filter(|c| c.2) {
             to.clear();
@@ -216,6 +225,7 @@ impl FlowFields {
                 cost: &m.cost,
                 cw,
                 near: &m.near,
+                seen: &m.seen,
             };
             compute(&mut dist, fields, &g);
             // Nobody is waiting if the battle was thrown away meanwhile.
@@ -367,6 +377,9 @@ fn field(i: usize, d: &mut Vec<u16>, g: &Goals, own: &[u16], close: &[u8]) {
     // A team's own ways go around crowds and killing grounds.
     let cells = g.cw * g.cw;
     let extra = ((kind == 0 || kind == TO_SAFE) && g.cost.len() >= cells * MAX_TEAMS && cells > 0).then(|| (&g.cost[t * cells..(t + 1) * cells], g.cw));
+    // As the team (or, for the way to one team, those after it, between
+    // them) believes the ground to be.
+    let ground = Ground { tiles: g.tiles, seen: g.seen, know: users };
     if kind == TO_SAFE {
         if own.len() != d.len() {
             d.fill(UNREACHABLE);
@@ -377,7 +390,7 @@ fn field(i: usize, d: &mut Vec<u16>, g: &Goals, own: &[u16], close: &[u8]) {
         let far = |i: usize| near.get((i / w / COARSE) * cw + (i % w) / COARSE).is_none_or(|n| n & bit == 0);
         // Not past the enemy, either.
         let past = |i: usize| close.get(i).is_some_and(|c| c & !bit != 0);
-        dial(d, g.tiles, |i| own[i] >= SAFE && !blocks_move(g.tiles[i]) && far(i), past, extra, (g.here, users));
+        dial(d, &ground, |i| own[i] >= SAFE && !blocks_move(ground.at(i)) && far(i), past, extra, (g.here, users));
         return;
     }
     let (to, teams) = match kind {
@@ -389,7 +402,22 @@ fn field(i: usize, d: &mut Vec<u16>, g: &Goals, own: &[u16], close: &[u8]) {
         TO_SIGHT => (g.sight, bit),
         _ => (g.flank, bit),
     };
-    dial(d, g.tiles, |i| to.get(i).is_some_and(|m| m & teams != 0), |_| false, extra, (g.here, users));
+    dial(d, &ground, |i| to.get(i).is_some_and(|m| m & teams != 0), |_| false, extra, (g.here, users));
+}
+
+/// The ground as some teams believe it to be.
+struct Ground<'a> {
+    tiles: &'a [u8],
+    seen: &'a [u8],
+    know: u8,
+}
+
+impl Ground<'_> {
+    #[inline]
+    fn at(&self, i: usize) -> u8 {
+        let t = self.tiles[i];
+        if is_defense(t) && self.seen.get(i).is_some_and(|s| s & self.know == 0) { 0 } else { t }
+    }
 }
 
 impl Goals<'_> {
@@ -404,7 +432,7 @@ impl Goals<'_> {
 /// whole map, if some of them can't get there).
 fn dial(
     d: &mut [u16],
-    tiles: &[u8],
+    ground: &Ground,
     from: impl Fn(usize) -> bool,
     shut: impl Fn(usize) -> bool,
     extra: Option<(&[u8], usize)>,
@@ -422,7 +450,7 @@ fn dial(
             pending += 1;
         }
     }
-    let w = (tiles.len() as f64).sqrt() as i32;
+    let w = (ground.tiles.len() as f64).sqrt() as i32;
     let mut cur: u32 = 0;
     while pending > 0 && cur <= stop {
         let b = cur as usize % NB;
@@ -439,23 +467,10 @@ fn dial(
             }
             let cx = c as i32 % w;
             let cy = c as i32 / w;
-            for (dx, dy) in [(1, 0), (-1, 0), (0, 1), (0, -1), (1, 1), (1, -1), (-1, 1), (-1, -1)] {
-                let nx = cx + dx;
-                let ny = cy + dy;
-                if nx < 0 || ny < 0 || nx >= w || ny >= w {
-                    continue;
-                }
+            let mut step = |nx: i32, ny: i32, t: u8, diag: bool| {
                 let ni = (ny * w + nx) as usize;
-                let t = tiles[ni];
-                if blocks_move(t) || shut(ni) {
-                    continue;
-                }
-                let diag = dx != 0 && dy != 0;
-                if diag
-                    && (blocks_move(tiles[(cy * w + nx) as usize])
-                        || blocks_move(tiles[(ny * w + cx) as usize]))
-                {
-                    continue;
+                if shut(ni) {
+                    return;
                 }
                 let mut cost = if diag { DIAG } else { ORTH };
                 if t == 3 {
@@ -472,6 +487,29 @@ fn dial(
                     d[ni] = nd as u16;
                     buckets[nd as usize % NB].push(ni as u32);
                     pending += 1;
+                }
+            };
+            // The four sides first; a step across a corner takes both sides
+            // it passes open (so each cell is looked at once).
+            let mut open = [false; 4];
+            for (k, (dx, dy)) in SIDES.into_iter().enumerate() {
+                let (nx, ny) = (cx + dx, cy + dy);
+                if nx < 0 || ny < 0 || nx >= w || ny >= w {
+                    continue;
+                }
+                let t = ground.at((ny * w + nx) as usize);
+                if !blocks_move(t) {
+                    open[k] = true;
+                    step(nx, ny, t, false);
+                }
+            }
+            for (dx, dy, a, b) in CORNERS {
+                if open[a] && open[b] {
+                    let (nx, ny) = (cx + dx, cy + dy);
+                    let t = ground.at((ny * w + nx) as usize);
+                    if !blocks_move(t) {
+                        step(nx, ny, t, true);
+                    }
                 }
             }
         }

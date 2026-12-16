@@ -97,12 +97,14 @@ pub struct CollisionGrid {
     /// Team bitmask per nav cell: anyone at all, scouts and empty carriers
     /// too.
     pub here: Vec<u8>,
+    /// Per nav cell: the widest body in it, in tenths of a meter (rounded up).
+    pub widest: Vec<u8>,
 }
 
 impl CollisionGrid {
     /// For a map `w` nav cells on a side.
     pub fn new(w: usize) -> Self {
-        Self { w, buckets: Buckets::new(w * w), keys: Vec::new(), bodies: Vec::new(), occ: vec![0; w * w], here: vec![0; w * w] }
+        Self { w, buckets: Buckets::new(w * w), keys: Vec::new(), bodies: Vec::new(), occ: vec![0; w * w], here: vec![0; w * w], widest: vec![0; w * w] }
     }
 
     #[inline]
@@ -115,14 +117,16 @@ impl CollisionGrid {
 
     /// `scouts`: whether they count as occupying their cell.
     pub fn build(&mut self, units: &[Unit], scouts: bool) {
-        let (occ, here) = (&mut self.occ, &mut self.here);
-        self.buckets.clear(|k| (occ[k], here[k]) = (0, 0));
+        let (occ, here, widest) = (&mut self.occ, &mut self.here, &mut self.widest);
+        self.buckets.clear(|k| (occ[k], here[k], widest[k]) = (0, 0, 0));
         self.keys.clear();
         for u in units {
             let k = self.cell_index(u.pos) as u32;
             self.keys.push(k);
             self.buckets.count(k);
             self.here[k as usize] |= 1 << u.team;
+            let r = &mut self.widest[k as usize];
+            *r = (*r).max((u.kind.stats().radius * 10.0).ceil() as u8);
             // Nor is an empty carrier anywhere to march on.
             if (scouts || u.kind != Kind::Scout) && !u.empty_carrier() {
                 self.occ[k as usize] |= 1 << u.team;

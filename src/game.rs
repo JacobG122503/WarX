@@ -169,6 +169,9 @@ pub struct Game {
     update_len: f32,
     pub show_left: bool,
     pub show_right: bool,
+    /// Shows what the side being placed knows: the enemy it has seen, and
+    /// the walls it hasn't.
+    pub show_intel: bool,
     /// Startup view: whole map (true) or zoomed in on the middle (false).
     pub start_fit_whole_map: bool,
     pub muted: bool,
@@ -250,6 +253,7 @@ impl Game {
             update_len: 0.0,
             show_left: true,
             show_right: true,
+            show_intel: false,
             start_fit_whole_map: false,
             muted: false,
             fps: 0.0,

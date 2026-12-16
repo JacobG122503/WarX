@@ -18,6 +18,8 @@ pub const ROLE_FLANK: u8 = 1;
 pub const ROLE_GUARD: u8 = 2;
 /// Went around the flank already; not sent again.
 pub const ROLE_FLANKED: u8 = 3;
+/// Kept back in reserve until the army needs it.
+pub const ROLE_RESERVE: u8 = 4;
 
 /// How a troop is holding up.
 pub const MOOD_STEADY: u8 = 0;
@@ -136,6 +138,40 @@ const FORM_CELL: f32 = 30.0;
 /// Troops at a time for passes over the whole army split between threads.
 const CHUNK: usize = 8192;
 
+/// What a side saw of the enemy somewhere it can't see now fades from its
+/// picture of the battle (half of it gone in this long), s.
+const REMEMBER: f32 = 40.0;
+/// Its picture stops counting what's this faint.
+const FAINT: f32 = 0.05;
+
+/// The reserve: an army with this many troops in line keeps about this share
+/// of them (one in so many loose ones, and the blocks furthest back) this far
+/// behind its front, m of walking, and sends it in once the fight has gone on
+/// this long, the line is breaking (this share of it running) or worn down to
+/// this share of the most it had. Once quiet for so long it keeps a new one.
+const RESERVE_ARMY: usize = 80;
+/// Only against an enemy it has seen to be worth it: this strong, and at
+/// least this share of its own strength.
+const RESERVE_FOE: f32 = 15.0;
+const RESERVE_MATCH: f32 = 0.5;
+const RESERVE_SHARE: f32 = 0.18;
+const RESERVE_ONE_IN: u16 = 6;
+pub const RESERVE_BACK: u16 = 70;
+const COMMIT_AFTER: f32 = 35.0;
+const COMMIT_BROKEN: f32 = 0.2;
+const COMMIT_WORN: f32 = 0.6;
+const RESERVE_AGAIN: f32 = 30.0;
+
+/// An attack that fails, this share of the line running and no reserve left
+/// to send, falls back this far behind its front to regroup (not closer to
+/// the enemy than `GATHER_FROM`), at most once in so long; and goes again
+/// once this share of the line is back and steady, or after so long.
+const REGROUP_BROKEN: f32 = 0.3;
+const REGROUP_BACK: u16 = 45;
+const REGROUP_EVERY: f32 = 50.0;
+const REGROUPED: f32 = 0.75;
+const REGROUP_MAX: f32 = 25.0;
+
 /// One side's commander.
 #[derive(Clone, Copy, Default)]
 pub struct Command {
@@ -160,6 +196,20 @@ pub struct Command {
     side: f32,
     /// Seconds until it stops keeping a way to safety for shaken troops.
     pub shaken: f32,
+    /// Keeps a reserve back for now; sent it in already.
+    pub reserve: bool,
+    committed: bool,
+    /// Seconds the fight has been on, and the most troops its line had
+    /// since it began.
+    fighting: f32,
+    line_most: usize,
+    /// Falling back to `hold` to regroup after an attack that failed; and
+    /// seconds since it last did, or since the battle began.
+    pub regroup: bool,
+    since_regroup: f32,
+    /// The enemy it goes for is behind walls, as far as it has seen: its
+    /// tanks go first and make ways in.
+    pub siege: bool,
 }
 
 impl Command {
@@ -198,10 +248,26 @@ pub struct Brain {
     tmp: Vec<f32>,
     /// Sides weighed last time.
     weighed: u8,
-    /// Per coarse cell: sides with an enemy near, as the crow flies.
+    /// Per coarse cell: sides with an enemy near, as the crow flies, and
+    /// sides with anyone close enough to see what stands there.
     pub near: Vec<u8>,
+    sight: Vec<u8>,
     /// Per side: how far its longest direct-fire gun reaches, snipers aside, m.
     pub reach: [f32; MAX_TEAMS],
+    /// Sides with engineers (bit each).
+    pub engineers: u8,
+    /// Per side: the enemies any of its troops know of.
+    pub aware: [u8; MAX_TEAMS],
+    /// Per side and coarse cell: the enemy's strength there as far as the
+    /// side knows: as it is where any of its troops can see it, and as it
+    /// was when last seen elsewhere, fading.
+    pub picture: Vec<f32>,
+    /// Per side and coarse cell: one of its troops there (or NONE), to see
+    /// from; and to see, for the enemy.
+    eye: Vec<u32>,
+    /// Per side: what all of it counts for, and the enemy it knows of.
+    pub strength: [f32; MAX_TEAMS],
+    pub foe_seen: [f32; MAX_TEAMS],
 }
 
 impl Brain {
@@ -218,8 +284,24 @@ impl Brain {
             self.all = vec![0.0; cw * cw];
             self.tmp = vec![0.0; cw * cw];
             self.near = vec![0; cw * cw];
+            self.sight = vec![0; cw * cw];
+            self.picture = vec![0.0; cw * cw * MAX_TEAMS];
+            self.eye = vec![NONE; cw * cw * MAX_TEAMS];
             self.weighed = 0xFF;
         }
+    }
+
+    /// Has `team` anyone close enough to `p` to see it?
+    #[inline]
+    pub fn within_sight(&self, p: Vec2, team: u8) -> bool {
+        self.sight.get(self.coarse(p)).is_none_or(|s| s & (1 << team) != 0)
+    }
+
+    /// Might anyone of `teams` (bit each) be within `SURE_SIGHT` of `p`? (It
+    /// may be further, but never closer when not.)
+    #[inline]
+    pub fn any_in_sight(&self, p: Vec2, teams: u8) -> bool {
+        self.sight.get(self.coarse(p)).is_none_or(|s| s & teams != 0)
     }
 
     /// The strength of `team` around `p` over the enemy's, if any enemy is
@@ -306,6 +388,26 @@ fn worth(u: &Unit) -> f32 {
     base * health * heart
 }
 
+/// Per cell of a grid `w` cells a side: every bit set in `src` within `r`
+/// cells of it, either way.
+fn spread(src: &[u8], w: usize, r: usize) -> Vec<u8> {
+    let mut across = vec![0u8; w * w];
+    across.par_chunks_mut(w).zip(src.par_chunks(w)).with_min_len(8).for_each(|(o, s)| {
+        for x in 0..w {
+            o[x] = s[x.saturating_sub(r)..(x + r + 1).min(w)].iter().fold(0, |a, b| a | b);
+        }
+    });
+    let mut out = vec![0u8; w * w];
+    out.par_chunks_mut(w).enumerate().with_min_len(8).for_each(|(y, o)| {
+        for yy in y.saturating_sub(r)..(y + r + 1).min(w) {
+            for (o, a) in o.iter_mut().zip(&across[yy * w..(yy + 1) * w]) {
+                *o |= a;
+            }
+        }
+    });
+    out
+}
+
 /// `out`: the sum of `src` over the (2r+1)² cells around each, on a grid `w`
 /// cells a side.
 fn box_sum(src: &[f32], tmp: &mut [f32], out: &mut [f32], w: usize, r: usize) {
@@ -347,6 +449,85 @@ fn in_line(u: &Unit) -> bool {
     u.kind.is_fighter() && !u.kind.is_vehicle() && u.flag == NONE && u.role == ROLE_LINE && u.ride == NONE
 }
 
+/// What the commanders count of their armies each time they look.
+#[derive(Default)]
+struct Roll {
+    /// Per side: how far each line troop has to walk to the enemy.
+    fds: [Vec<u16>; MAX_TEAMS],
+    /// Per side: the enemies its line knows of, and anyone of it.
+    known: [u8; MAX_TEAMS],
+    aware: [u8; MAX_TEAMS],
+    /// Per side: line troops running (of those in `fds`), and troops kept
+    /// in reserve.
+    broken: [u32; MAX_TEAMS],
+    reserves: [u32; MAX_TEAMS],
+    /// Sides with anyone shaken (bit each).
+    scared: u8,
+}
+
+/// Rays from the enemy's middle toward its attackers, and how many of them
+/// have to meet a wall the attackers have seen within so far for the enemy
+/// to count as behind walls.
+const SIEGE_RAYS: [f32; 5] = [-0.8, -0.4, 0.0, 0.4, 0.8];
+const SIEGE_WALLS: usize = 2;
+const SIEGE_REACH: f32 = 150.0;
+
+/// Is the enemy at `foe` behind walls, as `t` (attacking from `from`) has
+/// seen them?
+/// Can any of a side's troops near coarse cell `c` (`eyes`: one of them per
+/// coarse cell, if any) see `at`? The nearest few have a look.
+fn sees(walls: &Walls, units: &[Unit], eyes: &[u32], cw: usize, c: usize, at: Vec2) -> bool {
+    let (cx, cy) = ((c % cw) as i32, (c / cw) as i32);
+    let mut looks = 0;
+    for &(dx, dy) in around() {
+        let (x, y) = (cx + dx, cy + dy);
+        if x < 0 || y < 0 || x >= cw as i32 || y >= cw as i32 {
+            continue;
+        }
+        let Some(u) = units.get(eyes[y as usize * cw + x as usize] as usize) else { continue };
+        if walls.los(u.pos, at) {
+            return true;
+        }
+        looks += 1;
+        if looks == EYES {
+            return false;
+        }
+    }
+    false
+}
+
+/// How many of a side's troops look before it counts as out of sight.
+const EYES: u32 = 4;
+
+/// Coarse cells within sight of one, nearest first.
+fn around() -> &'static [(i32, i32)] {
+    static AROUND: std::sync::OnceLock<Vec<(i32, i32)>> = std::sync::OnceLock::new();
+    AROUND.get_or_init(|| {
+        let r = SIGHT_CELLS as i32;
+        let mut v: Vec<(i32, i32)> = (-r..=r).flat_map(|y| (-r..=r).map(move |x| (x, y))).collect();
+        v.sort_by_key(|&(x, y)| x * x + y * y);
+        v
+    })
+}
+
+fn walled_in(walls: &Walls, beliefs: &Beliefs, t: usize, foe: Vec2, from: Vec2) -> bool {
+    let Some(dir) = (from - foe).try_normalize() else { return false };
+    let reach = foe.distance(from).min(SIEGE_REACH);
+    let hits = SIEGE_RAYS
+        .iter()
+        .filter(|&&a| {
+            let d = Vec2::from_angle(a).rotate(dir);
+            (1..(reach / CELL) as i32).any(|k| beliefs.at(walls, foe + d * (k as f32 * CELL), 1 << t) == 1)
+        })
+        .count();
+    hits >= SIEGE_WALLS
+}
+
+/// Kinds a reserve is made of: troops to throw into a fight.
+fn reserve_kind(kind: Kind) -> bool {
+    forms(kind) && kind != Kind::Sniper
+}
+
 fn pct(v: &mut [u16], p: f32) -> u16 {
     let k = ((v.len() as f32 * p) as usize).min(v.len() - 1);
     *v.select_nth_unstable(k).1
@@ -361,9 +542,10 @@ impl World {
             b.aura[k as usize] = 0;
         }
         b.aura_cells.clear();
-        b.medics = 0;
+        (b.medics, b.engineers) = (0, 0);
         for (t, c) in self.counts.iter().enumerate() {
             b.medics |= ((c[Kind::Medic as usize] > 0) as u8) << t;
+            b.engineers |= ((c[Kind::Engineer as usize] > 0) as u8) << t;
         }
         let k = CELL * COARSE as f32;
         for &g in &b.generals {
@@ -468,42 +650,48 @@ impl World {
             self.brain.danger.iter_mut().for_each(|d| *d = d.saturating_sub(1));
         }
         self.brain.grief.iter_mut().for_each(|g| *g = (*g - dt).max(0.0));
-        self.weigh();
+        self.weigh(dt);
         // How far each line troop has to go, a chunk of the army at a time;
         // and whether anyone is shaken.
-        type Walks = ([Vec<u16>; MAX_TEAMS], [u8; MAX_TEAMS], u8);
         let (flow, foes) = (&self.flow, self.foes);
-        let (mut fds, known, scared) = self
+        let Roll { mut fds, known, aware, broken, reserves, scared } = self
             .units
             .par_chunks(CHUNK)
             .map(|units| {
-                let mut w: Walks = Default::default();
+                let mut w = Roll::default();
                 for u in units {
-                    w.2 |= ((u.fear >= RALLIED || u.mood == MOOD_BROKEN) as u8) << u.team;
+                    let t = u.team as usize;
+                    w.scared |= ((u.fear >= RALLIED || u.mood == MOOD_BROKEN) as u8) << t;
+                    w.aware[t] |= u.known() & foes[t];
+                    w.reserves[t] += (u.role == ROLE_RESERVE) as u32;
                     if !in_line(u) {
                         continue;
                     }
-                    let t = u.team as usize;
                     let k = u.known() & foes[t];
-                    w.1[t] |= k;
+                    w.known[t] |= k;
                     if k == 0 || flow.dist[t].is_empty() {
                         continue;
                     }
                     let fd = flow.dist_at(t, u.pos);
                     if fd != UNREACHABLE {
-                        w.0[t].push(fd);
+                        w.fds[t].push(fd);
+                        w.broken[t] += matches!(u.mood, MOOD_BROKEN | MOOD_DESPERATE) as u32;
                     }
                 }
                 w
             })
-            .reduce(Walks::default, |mut a, b| {
+            .reduce(Roll::default, |mut a, b| {
                 for t in 0..MAX_TEAMS {
-                    a.0[t].extend_from_slice(&b.0[t]);
-                    a.1[t] |= b.1[t];
+                    a.fds[t].extend_from_slice(&b.fds[t]);
+                    a.known[t] |= b.known[t];
+                    a.aware[t] |= b.aware[t];
+                    a.broken[t] += b.broken[t];
+                    a.reserves[t] += b.reserves[t];
                 }
-                a.2 |= b.2;
+                a.scared |= b.scared;
                 a
             });
+        self.brain.aware = aware;
         for t in 0..MAX_TEAMS {
             let cmd = &mut self.brain.command[t];
             cmd.shaken = if scared & (1 << t) != 0 { SHAKEN_KEEP } else { (cmd.shaken - dt).max(0.0) };
@@ -519,12 +707,14 @@ impl World {
         }
         // Where each army is and which way it faces.
         let mut aim = [None::<usize>; MAX_TEAMS];
+        let mut reserve_blocks = Vec::new();
         for t in 0..MAX_TEAMS {
             let cmd = &mut self.brain.command[t];
             let Some(own) = self.centroids[t] else {
                 *cmd = Command { shaken: cmd.shaken, ..Command::default() };
                 continue;
             };
+            cmd.since_regroup += dt;
             let foe = (0..MAX_TEAMS)
                 .filter(|&e| known[t] & (1 << e) != 0)
                 .filter_map(|e| self.centroids[e].map(|p| (e, p)))
@@ -535,7 +725,7 @@ impl World {
                 cmd.shaken = 0.0;
             }
             if !led {
-                (cmd.hold, cmd.flank, cmd.waited) = (0, None, 0.0);
+                (cmd.hold, cmd.flank, cmd.waited, cmd.reserve, cmd.regroup, cmd.siege) = (0, None, 0.0, false, false, false);
                 continue;
             }
             let (e, foe) = foe.unwrap();
@@ -543,6 +733,9 @@ impl World {
             cmd.own_mid = own;
             cmd.foe_mid = foe;
             cmd.axis = (foe - own).try_normalize().unwrap_or(cmd.axis);
+            // Once it has seen the enemy is behind walls, it stays a siege
+            // until the fighting is over.
+            cmd.siege = cmd.siege || walled_in(&self.walls, &self.beliefs, t, foe, own);
             let v = &mut fds[t];
             let lead = pct(v, 0.1);
             let front = pct(v, 0.15);
@@ -550,9 +743,21 @@ impl World {
             let most = pct(v, 0.7);
             (cmd.front, cmd.body) = (front, body);
             let contact = lead < CONTACT;
-            // Gather: the leaders wait where they are, out of reach, and the
-            // rest come up level with them.
-            if cmd.gathering() {
+            let line = v.len();
+            let running = broken[t] as f32 / line as f32;
+            if cmd.regroup {
+                // Back on the line it regroups on, steady: at them again.
+                cmd.waited += dt;
+                let back = v.iter().filter(|&&f| f.saturating_add(LINE_DEPTH) >= cmd.hold).count() as f32 / line as f32;
+                if (back >= REGROUPED && running < 0.1) || cmd.waited > REGROUP_MAX {
+                    (cmd.regroup, cmd.hold, cmd.quiet, cmd.since_regroup) = (false, 0, 0.0, 0.0);
+                }
+            } else if contact && !cmd.reserve && running >= REGROUP_BROKEN && cmd.since_regroup > REGROUP_EVERY {
+                // The attack has failed: everyone back, to go again together.
+                (cmd.regroup, cmd.hold, cmd.waited, cmd.since_regroup) = (true, front.saturating_add(REGROUP_BACK).max(GATHER_FROM), 0.0, 0.0);
+            } else if cmd.gathering() {
+                // Gather: the leaders wait where they are, out of reach, and
+                // the rest come up level with them.
                 cmd.waited += dt;
                 if contact || most < cmd.hold + GATHERED || cmd.waited > GATHER_MAX {
                     (cmd.hold, cmd.quiet) = (0, 0.0);
@@ -565,6 +770,31 @@ impl World {
                     (cmd.hold, cmd.waited) = ((lead + LINE_DEPTH).max(GATHER_FROM), 0.0);
                 }
             }
+            // The reserve: kept back until the fight needs it, then sent in.
+            if contact {
+                cmd.fighting += dt;
+                cmd.line_most = cmd.line_most.max(line);
+            } else if cmd.quiet > RESERVE_AGAIN {
+                (cmd.fighting, cmd.line_most, cmd.committed, cmd.siege) = (0.0, 0, false, false);
+            }
+            let kept = reserves[t] as usize;
+            if cmd.reserve {
+                let worn = (line as f32) < cmd.line_most as f32 * COMMIT_WORN;
+                if cmd.fighting > COMMIT_AFTER || running >= COMMIT_BROKEN || worn || kept == 0 {
+                    (cmd.reserve, cmd.committed) = (false, true);
+                }
+            } else if !cmd.committed
+                && cmd.fighting < 5.0
+                && !cmd.regroup
+                && line + kept >= RESERVE_ARMY
+                && self.brain.foe_seen[t] >= RESERVE_FOE.max(self.brain.strength[t] * RESERVE_MATCH)
+            {
+                cmd.reserve = true;
+                reserve_blocks.push(t);
+            }
+        }
+        for t in reserve_blocks {
+            self.keep_blocks_back(t);
         }
         // How wide each line is, across the way it faces.
         type Widths = [[(f32, u32); MAX_TEAMS]; 2];
@@ -604,9 +834,7 @@ impl World {
             // Mean distance from the middle, to about the end of the line.
             let half = |(s, n): (f32, u32)| if n == 0 { 0.0 } else { s / n as f32 * 1.8 };
             let (oh, fh) = (half(own_w[t]), half(foe_w[t]));
-            let arena = self.arena;
-            let size = self.walls.size();
-            let walls = &self.walls;
+            let (arena, size) = (self.arena, self.walls.size());
             let cmd = &mut self.brain.command[t];
             (cmd.own_half, cmd.foe_half) = (oh, fh);
             // Around the end of their line, on whichever side is open.
@@ -614,27 +842,57 @@ impl World {
             if cmd.side == 0.0 {
                 cmd.side = if t % 2 == 0 { 1.0 } else { -1.0 };
             }
-            let across = cmd.axis.perp();
-            let at = |side: f32| cmd.foe_mid + across * side * (fh + FLANK_WIDE);
+            let (across, foe_mid, mut side) = (cmd.axis.perp(), cmd.foe_mid, cmd.side);
+            let at = |side: f32| foe_mid + across * side * (fh + FLANK_WIDE);
+            // As far as it knows.
             let open = |p: Vec2| {
-                p.cmpge(Vec2::ZERO).all() && p.cmplt(Vec2::splat(size)).all() && !super::super::terrain::outside(arena, p) && !blocks_move(walls.at(p))
+                p.cmpge(Vec2::ZERO).all()
+                    && p.cmplt(Vec2::splat(size)).all()
+                    && !super::super::terrain::outside(arena, p)
+                    && !blocks_move(self.beliefs.at(&self.walls, p, 1 << t))
             };
-            cmd.flank = None;
+            let mut flank = None;
             if big {
-                for side in [cmd.side, -cmd.side] {
-                    if open(at(side)) {
-                        cmd.side = side;
-                        cmd.flank = Some(at(side));
-                        break;
-                    }
+                // Around the end it knows to be weaker, if it's clearly so.
+                let held = |side: f32| self.believed_strength(t, at(side), 2);
+                if held(-side) * 1.5 < held(side) {
+                    side = -side;
+                }
+                if let Some(s) = [side, -side].into_iter().find(|&s| open(at(s))) {
+                    (side, flank) = (s, Some(at(s)));
                 }
             }
+            let cmd = &mut self.brain.command[t];
+            (cmd.side, cmd.flank) = (side, flank);
         }
         self.give_roles();
     }
 
-    /// What each side has where, for the odds, and where each has enemies near.
-    fn weigh(&mut self) {
+    /// `t` keeps a reserve: its blocks furthest from the enemy, of those to
+    /// throw into a fight, until they make up its share of the army's blocks.
+    fn keep_blocks_back(&mut self, t: usize) {
+        let mine = |q: &Squad| q.team as usize == t && !q.broken && q.count > 0;
+        let all: u32 = self.squads.iter().filter(|q| mine(q)).map(|q| q.count).sum();
+        let mut back: Vec<(u16, usize)> = self.squads.iter().enumerate().filter(|(_, q)| mine(q) && reserve_kind(q.kind)).map(|(k, q)| (q.fd, k)).collect();
+        // Furthest back first (the same every run).
+        back.sort_unstable_by(|a, b| b.cmp(a));
+        let mut kept = 0;
+        for (_, k) in back {
+            let q = &mut self.squads[k];
+            if (kept + q.count) as f32 > all as f32 * RESERVE_SHARE * 1.3 {
+                continue;
+            }
+            kept += q.count;
+            q.reserve = true;
+            if kept as f32 >= all as f32 * RESERVE_SHARE {
+                break;
+            }
+        }
+    }
+
+    /// What each side has where, for the odds, and where each has enemies
+    /// near; and what each makes of the enemy (`dt`: since it last looked).
+    pub(super) fn weigh(&mut self, dt: f32) {
         let w = self.walls.w;
         self.brain.fit(w);
         let b = &mut self.brain;
@@ -646,45 +904,107 @@ impl World {
         for t in (0..MAX_TEAMS).filter(|t| (teams | b.weighed) & (1 << t) != 0) {
             b.raw[t * cells..(t + 1) * cells].fill(0.0);
             b.power[t * cells..(t + 1) * cells].fill(0.0);
+            b.eye[t * cells..(t + 1) * cells].fill(NONE);
         }
         b.weighed = teams;
-        for u in &self.units {
-            let k = u.team as usize * cells + b.coarse(u.pos);
+        // Who's in each cell at all (flags and barracks too, but not an
+        // empty carrier, which is nothing to anyone).
+        let mut here = vec![0u8; cells];
+        for (i, u) in self.units.iter().enumerate() {
+            let c = b.coarse(u.pos);
+            let k = u.team as usize * cells + c;
             b.raw[k] += worth(u);
+            if !u.empty_carrier() {
+                here[c] |= 1 << u.team;
+                if u.kind != Kind::Flag {
+                    b.eye[k] = i as u32;
+                }
+            }
         }
         for t in (0..MAX_TEAMS).filter(|t| teams & (1 << t) != 0) {
             let s = t * cells..(t + 1) * cells;
             box_sum(&b.raw[s.clone()], &mut b.tmp, &mut b.power[s], cw, 2);
         }
-        let (power, all, near) = (&b.power, &mut b.all, &mut b.near);
-        // Sides around each cell, and then near: a little further.
-        all.par_iter_mut().zip(near.par_iter_mut()).enumerate().with_min_len(256).for_each(|(c, (a, n))| {
+        let (raw, power, all) = (&b.raw, &b.power, &mut b.all);
+        // Everyone around each cell, and who in it can fight.
+        let mut armed = vec![0u8; cells];
+        all.par_iter_mut().zip(armed.par_iter_mut()).enumerate().with_min_len(256).for_each(|(c, (a, h))| {
             *a = 0.0;
-            *n = 0;
             for t in (0..MAX_TEAMS).filter(|t| teams & (1 << t) != 0) {
-                let p = power[t * cells + c];
-                *a += p;
-                *n |= ((p > 0.3) as u8) << t;
+                *a += power[t * cells + c];
+                *h |= ((raw[t * cells + c] > 0.0) as u8) << t;
             }
         });
-        let here = near.clone();
-        let r = NEAR_CELLS;
-        near.par_chunks_mut(cw).enumerate().with_min_len(8).for_each(|(y, row)| {
-            for (x, n) in row.iter_mut().enumerate() {
-                let mut m = 0u8;
-                for yy in y.saturating_sub(r)..(y + r + 1).min(cw) {
-                    for xx in x.saturating_sub(r)..(x + r + 1).min(cw) {
-                        m |= here[yy * cw + xx];
-                    }
+        // Each side has enemies near if any other side is.
+        b.near = spread(&armed, cw, NEAR_CELLS + 2);
+        b.near.par_iter_mut().with_min_len(1024).for_each(|n| {
+            *n = match n.count_ones() {
+                0 => 0,
+                1 => !*n,
+                _ => 0xFF,
+            }
+        });
+        b.sight = spread(&here, cw, SIGHT_CELLS);
+        // Each side's picture of the enemy: as it is wherever its troops can
+        // see it (close enough, with no wall or forest in the way), as it was
+        // elsewhere, fading.
+        let fade = 0.5f32.powf(dt / REMEMBER);
+        let forget = |p: &mut f32| *p = if *p * fade < FAINT { 0.0 } else { *p * fade };
+        let (units, walls, foes) = (&self.units, &self.walls, &self.foes);
+        let Brain { raw, sight, aware, eye, picture, strength, foe_seen, .. } = b;
+        let k = CELL * COARSE as f32;
+        for t in 0..MAX_TEAMS {
+            let pic = &mut picture[t * cells..(t + 1) * cells];
+            if teams & (1 << t) == 0 {
+                pic.fill(0.0);
+                (strength[t], foe_seen[t]) = (0.0, 0.0);
+                continue;
+            }
+            let enemies = aware[t] & foes[t];
+            let (eye, eyes) = (&*eye, &eye[t * cells..(t + 1) * cells]);
+            pic.par_iter_mut().enumerate().with_min_len(512).for_each(|(c, p)| {
+                if sight[c] & (1 << t) == 0 {
+                    forget(p);
+                    return;
                 }
-                // Each side there has enemies near if any other side is.
-                *n = match m.count_ones() {
-                    0 => 0,
-                    1 => !m,
-                    _ => 0xFF,
-                };
+                // What's there now, and someone there to look at.
+                let mut now = 0.0;
+                let mut at = None;
+                for e in (0..MAX_TEAMS).filter(|e| enemies & (1 << e) != 0) {
+                    now += raw[e * cells + c];
+                    at = at.or(units.get(eye[e * cells + c] as usize).map(|u| u.pos));
+                }
+                if now == 0.0 && *p == 0.0 {
+                    return;
+                }
+                let at = at.unwrap_or_else(|| (Vec2::new((c % cw) as f32, (c / cw) as f32) + 0.5) * k);
+                if sees(walls, units, eyes, cw, c, at) {
+                    *p = now;
+                } else {
+                    forget(p);
+                }
+            });
+            (strength[t], foe_seen[t]) = (raw[t * cells..(t + 1) * cells].iter().sum(), pic.iter().sum());
+        }
+    }
+
+    /// How strong `t` believes the enemy to be within `r` coarse cells of `p`.
+    pub fn believed_strength(&self, t: usize, p: Vec2, r: i32) -> f32 {
+        let b = &self.brain;
+        let cells = b.cw * b.cw;
+        if b.picture.len() < cells * MAX_TEAMS || cells == 0 {
+            return 0.0;
+        }
+        let c = b.coarse(p);
+        let (cx, cy) = ((c % b.cw) as i32, (c / b.cw) as i32);
+        let last = b.cw as i32 - 1;
+        let mut sum = 0.0;
+        for y in (cy - r).max(0)..=(cy + r).min(last) {
+            for x in (cx - r).max(0)..=(cx + r).min(last) {
+                sum += b.picture[t * cells + y as usize * b.cw + x as usize];
             }
-        });
+        }
+        sum
     }
 
     /// Flankers and bodyguards.
@@ -693,21 +1013,41 @@ impl World {
         // back in line; one in so many loose line troops of a big army goes
         // around the flank.
         let flanks: [bool; MAX_TEAMS] = std::array::from_fn(|t| self.brain.command[t].flank.is_some());
-        let generals = &self.brain.generals;
+        let reserve: [bool; MAX_TEAMS] = std::array::from_fn(|t| self.brain.command[t].reserve);
+        let (generals, squads) = (&self.brain.generals, &self.squads);
         self.units.par_chunks_mut(CHUNK).for_each(|units| {
             for u in units {
-                let flank = flanks[u.team as usize];
+                let (flank, reserve) = (flanks[u.team as usize], reserve[u.team as usize]);
                 if u.role == ROLE_GUARD && !generals.contains(&u.lead) {
                     (u.role, u.lead) = (ROLE_LINE, NONE);
                 }
                 if u.role == ROLE_FLANK && !flank {
                     u.role = ROLE_LINE;
                 }
+                // Sent in, or its block was.
+                if u.role == ROLE_RESERVE && (!reserve || squads.get(u.squad as usize).is_some_and(|q| !q.reserve)) {
+                    u.role = ROLE_LINE;
+                }
+                if reserve && in_line(u) {
+                    let kept = match squads.get(u.squad as usize) {
+                        Some(q) => q.reserve,
+                        None => (u.seed / 7) % RESERVE_ONE_IN == 0 && reserve_kind(u.kind),
+                    };
+                    if kept {
+                        u.role = ROLE_RESERVE;
+                    }
+                }
                 if flank && u.seed % FLANK_ONE_IN == 0 && u.squad == NONE && in_line(u) && (!u.kind.stats().melee || u.kind == Kind::Swordsman) {
                     u.role = ROLE_FLANK;
                 }
             }
         });
+        // Blocks of a side that has sent its reserve in.
+        for q in &mut self.squads {
+            if q.reserve && !self.brain.command[q.team as usize].reserve {
+                q.reserve = false;
+            }
+        }
         if self.brain.generals.is_empty() {
             return;
         }
@@ -798,7 +1138,7 @@ impl World {
             if cmd.flank.is_some() {
                 want |= 1 << (TO_FLANK + t);
             }
-            if cmd.shaken > 0.0 && self.present & (1 << t) != 0 {
+            if (cmd.shaken > 0.0 || cmd.regroup) && self.present & (1 << t) != 0 {
                 want |= 1 << (TO_SAFE + t);
             }
         }
@@ -1078,7 +1418,7 @@ pub(super) fn shaken(c: &Ctx, u: &Unit, n: &mut Unit, way: Option<usize>, fd: u1
             let v = if d < HEAL_REACH { Vec2::ZERO } else { to / d * s.speed * 0.9 };
             Some((v, true))
         }
-        _ if n.spot != NO_SPOT && u.squad == NONE => {
+        _ if n.spot != NO_SPOT && u.squad == NONE && fears(u.kind) => {
             // Into cover, still shooting.
             let to = n.spot - u.pos;
             let d = to.length();
@@ -1130,10 +1470,11 @@ pub(super) fn waits(c: &Ctx, u: &Unit, fd: u16) -> bool {
     cmd.gathering() && fd != UNREACHABLE && fd < cmd.hold && u.flag == NONE
 }
 
-/// Vehicles keep with the infantry instead of driving out ahead of it.
+/// Vehicles keep with the infantry instead of driving out ahead of it;
+/// but tanks go first against walls.
 pub(super) fn ahead_of_infantry(c: &Ctx, u: &Unit, fd: u16) -> bool {
     let cmd = &c.command()[u.team as usize];
-    cmd.led && fd != UNREACHABLE && (fd as f32) + 10.0 < cmd.front as f32 && u.kind.is_vehicle()
+    cmd.led && fd != UNREACHABLE && (fd as f32) + 10.0 < cmd.front as f32 && u.kind.is_vehicle() && !(cmd.siege && u.kind == Kind::Tank)
 }
 
 /// A marching troop's way, bent to keep its place across the army's line so
@@ -1156,6 +1497,27 @@ pub fn bend(cmd: &Command, p: Vec2, dir: Vec2, fd: u16) -> Vec2 {
     let side = ((want - now) / 25.0).clamp(-0.5, 0.5);
     (dir + across * side).normalize_or_zero()
 }
+
+/// Should a troop that goes through walls go straight through the one
+/// ahead? When the way around it is a long one.
+/// In a siege, tanks go straight through any wall ahead, so the army gets
+/// in on a broad front instead of all through one gate.
+pub(super) fn breaks_through(c: &Ctx, u: &Unit, fd: u16, known: u8) -> bool {
+    if !u.kind.breaks_walls() || fd == UNREACHABLE {
+        return false;
+    }
+    let Some(at) = nearest_enemy_army(c.centroids, known, u.pos) else { return false };
+    let d = at.distance(u.pos);
+    let dir = (at - u.pos) / d.max(1e-3);
+    let siege = c.command()[u.team as usize].siege && u.kind == Kind::Tank;
+    (siege || fd as f32 > d * LONG_WAY + LONG_WAY_MORE) && !squads::walkable(c.walls, u.pos, u.pos + dir * d.min(BREACH_LOOK))
+}
+
+/// A way around this many times as long as straight there, and this much
+/// longer, is a long one; and a wall this close ahead is worth going through.
+const LONG_WAY: f32 = 1.6;
+const LONG_WAY_MORE: f32 = 40.0;
+const BREACH_LOOK: f32 = 60.0;
 
 /// A flanker's way around, if it's still on it.
 pub(super) fn flanking(c: &Ctx, u: &Unit, n: &mut Unit) -> Option<Vec2> {
@@ -1530,6 +1892,150 @@ mod tests {
         };
         let (out, rest) = (off(&|u| u.role == ROLE_FLANK), off(&|u| u.role == ROLE_LINE));
         assert!(out > rest + 15.0, "flankers {out} m out, the rest {rest}");
+    }
+
+    #[test]
+    fn a_garrison_behind_walls_is_unknown_until_seen() {
+        use crate::sim::Tile;
+        let mut w = World::new();
+        // A walled yard 90 m east with some of the enemy in it, and as many
+        // of them out in the open 90 m south.
+        let yard = Vec2::new(590.0, 500.0);
+        let r = 20.0;
+        let (a, b, c, d) = (yard + Vec2::new(-r, -r), yard + Vec2::new(r, -r), yard + Vec2::new(r, r), yard + Vec2::new(-r, r));
+        for (p, q) in [(a, b), (b, c), (c, d), (d, a)] {
+            w.walls.paint_line(p, q, 1.0, Tile::Wall);
+        }
+        army(&mut w, Kind::Infantry, 1, yard, 5, 5, -Vec2::X);
+        army(&mut w, Kind::Infantry, 1, Vec2::new(500.0, 590.0), 5, 5, -Vec2::Y);
+        army(&mut w, Kind::Infantry, 0, Vec2::new(500.0, 500.0), 5, 2, Vec2::X);
+        for u in &mut w.units {
+            u.omni = true;
+        }
+        run(&mut w, 0.5);
+        assert!(w.believed_strength(0, Vec2::new(500.0, 590.0), 1) > 0.0, "didn't see the ones in the open");
+        assert_eq!(w.believed_strength(0, yard, 1), 0.0, "saw through the wall");
+        // A gap in the near wall: there they are.
+        w.walls.paint_line(Vec2::new(570.0, 488.0), Vec2::new(570.0, 512.0), 1.0, Tile::Empty);
+        run(&mut w, 0.5);
+        assert!(w.believed_strength(0, yard, 1) > 0.0, "didn't see in through the gap");
+    }
+
+    #[test]
+    fn a_big_army_keeps_a_reserve_back_and_sends_it_in() {
+        let mut w = World::new();
+        army(&mut w, Kind::Infantry, 0, Vec2::new(250.0, 500.0), 30, 5, Vec2::X);
+        army(&mut w, Kind::Infantry, 1, Vec2::new(560.0, 500.0), 25, 3, -Vec2::X);
+        for u in &mut w.units {
+            u.omni = true;
+        }
+        // Not before it has seen what it's up against.
+        run(&mut w, 2.0);
+        assert!(!w.brain.command[0].reserve, "kept a reserve sight unseen");
+        for _ in 0..60 {
+            run(&mut w, 0.5);
+            if w.brain.command[0].reserve {
+                break;
+            }
+        }
+        assert!(w.brain.command[0].reserve, "no reserve");
+        run(&mut w, 0.5);
+        let kept = w.units.iter().filter(|u| u.role == ROLE_RESERVE).count();
+        assert!((15..=40).contains(&kept), "{kept} kept back");
+        // Once the fight is on, it waits well behind the front.
+        let mean = |w: &World, role: u8| {
+            let v: Vec<f32> = w.units.iter().filter(|u| u.team == 0 && u.role == role).map(|u| u.pos.x).collect();
+            v.iter().sum::<f32>() / v.len().max(1) as f32
+        };
+        let mut fought = false;
+        for _ in 0..140 {
+            run(&mut w, 0.5);
+            if w.brain.command[0].fighting > 3.0 {
+                fought = true;
+                break;
+            }
+        }
+        assert!(fought, "never came to a fight");
+        let (line, reserve) = (mean(&w, ROLE_LINE), mean(&w, ROLE_RESERVE));
+        assert!(line > reserve + 35.0, "reserve at {reserve}, line at {line}");
+        // And in it goes before long.
+        run(&mut w, COMMIT_AFTER + 2.0);
+        assert!(!w.brain.command[0].reserve && w.units.iter().all(|u| u.role != ROLE_RESERVE), "never sent in");
+    }
+
+    #[test]
+    fn a_failed_attack_falls_back_to_regroup_then_goes_again() {
+        let mut w = World::new();
+        army(&mut w, Kind::Infantry, 0, Vec2::new(300.0, 500.0), 20, 3, Vec2::X);
+        army(&mut w, Kind::Infantry, 1, Vec2::new(420.0, 500.0), 20, 2, -Vec2::X);
+        for u in &mut w.units {
+            (u.omni, u.hp) = (true, 1e6);
+        }
+        w.brain.command[0].since_regroup = 1e3;
+        // Up to the enemy.
+        for _ in 0..40 {
+            run(&mut w, 0.5);
+            if w.brain.command[0].front < CONTACT {
+                break;
+            }
+        }
+        assert!(w.brain.command[0].front < CONTACT, "never came to grips");
+        // A third of the line breaks.
+        for u in w.units.iter_mut().filter(|u| u.team == 0 && u.seed % 3 == 0) {
+            u.fear = 2.0;
+        }
+        let x = |w: &World| {
+            let v: Vec<f32> = w.units.iter().filter(|u| u.team == 0 && u.mood == MOOD_STEADY).map(|u| u.pos.x).collect();
+            v.iter().sum::<f32>() / v.len().max(1) as f32
+        };
+        run(&mut w, 0.5);
+        assert!(w.brain.command[0].regroup, "no regroup");
+        let before = x(&w);
+        run(&mut w, 4.0);
+        assert!(x(&w) < before - 5.0, "steady troops stayed: {before} -> {}", x(&w));
+        // Then at them again.
+        run(&mut w, REGROUP_MAX + 1.0);
+        assert!(!w.brain.command[0].regroup, "still regrouping");
+    }
+
+    #[test]
+    fn against_walls_the_tanks_go_first_and_make_ways_in() {
+        let mut w = World::new();
+        // A walled yard, its gate toward the attackers.
+        let (c, r) = (Vec2::new(620.0, 500.0), 35.0);
+        let (a, b, d, e) = (c + Vec2::new(-r, -r), c + Vec2::new(r, -r), c + Vec2::new(r, r), c + Vec2::new(-r, r));
+        // (And a screen inside it, so nobody sees in through it.)
+        let screen = (c + Vec2::new(-r + 12.0, -10.0), c + Vec2::new(-r + 12.0, 10.0));
+        for (p, q) in [(a, b), (b, d), (d, e), (e, c + Vec2::new(-r, 5.0)), (a, c + Vec2::new(-r, -5.0)), screen] {
+            w.walls.paint_line(p, q, 1.0, crate::sim::Tile::Wall);
+        }
+        // The outer wall, in front of where they come from.
+        let face = |w: &World| (230..270).filter(|&y| w.walls.tile[y * w.walls.w + Walls::cell_of(c - Vec2::X * r).0 as usize] == 1).count();
+        let built = face(&w);
+        // Holding it.
+        assert!(w.place(Kind::Flag, 1, c + Vec2::new(20.0, 0.0), -Vec2::X));
+        w.place_defend = true;
+        for k in 0..20 {
+            assert!(w.place(Kind::Infantry, 1, c + Vec2::new(14.0 + (k / 10) as f32 * 2.2, (k % 10) as f32 * 2.2 - 11.0), -Vec2::X));
+        }
+        w.place_defend = false;
+        army(&mut w, Kind::Infantry, 0, Vec2::new(420.0, 500.0), 15, 2, Vec2::X);
+        for k in 0..6 {
+            w.spawn(Kind::Tank, 0, Vec2::new(440.0, 440.0 + k as f32 * 24.0), Vec2::X);
+        }
+        for u in &mut w.units {
+            u.omni = true;
+            if u.team == 1 {
+                (u.cooldown, u.hp) = (1e9, 1e6);
+            }
+        }
+        let mut siege = false;
+        for _ in 0..200 {
+            run(&mut w, 0.5);
+            siege |= w.brain.command[0].siege;
+        }
+        assert!(siege, "never saw it was a siege");
+        assert!(face(&w) + 2 <= built, "no way made in besides the gate: {} of {built} left", face(&w));
     }
 
     #[test]

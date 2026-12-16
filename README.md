@@ -41,6 +41,7 @@ The first build takes a minute or two. After that it's fast.
 | F | Fit the whole map in view |
 | Tab | Next team color |
 | H / J | Hide or show the tools menu / armies bar |
+| Y | Show or hide what the selected team's side knows: the enemy it has seen (red, fading as the sighting gets old), walls it hasn't seen (pale) and where its flanking group is going (ring) |
 | M | Mute / unmute |
 
 The game opens zoomed in close enough to see individual soldiers. Press F to see the whole map.
@@ -65,13 +66,34 @@ wedges.
 
 ## How armies fight
 
-Each team has an unseen commander who runs the army as a whole:
+Each team has an unseen commander who runs the army as a whole. It only knows what its troops have seen:
 
+- **The ground.** A side doesn't know about walls, half walls, sandbags or wire until one of its troops
+  sees them, and plans its routes as if they weren't there. A wall deep inside an enemy fort is news to
+  the attackers when they get a look at it. Troops can see 120 m over sandbags, half walls and wire, but
+  not through walls or trees. A side knows its own ground within 120 m of its flags and around where its
+  troops start. Whatever one troop sees, its whole side knows at once. Anything built or knocked down
+  is news again to every side that didn't see it happen.
+- **The enemy.** The commander knows how strong the enemy is wherever its troops can see them. Elsewhere it goes by
+  what it last saw there, which fades: half of it is forgotten in 40 seconds. A garrison behind walls
+  stays unknown until someone sees in through a gate, a breach or over a low wall.
 - **Gathering.** When the leading troops get far ahead of the rest, they stop and wait for the army
-  to come up level with them before going on. They go as soon as they make contact.
+  to come up level with them before going on. They go as soon as they make contact. Engineers dig in
+  behind sandbags while they wait.
 - **Lanes.** The army spreads across the width of the enemy line instead of funnelling into one spot.
 - **Flanking.** In an army of 40 or more, about one troop in five swings wide around the side of the
-  enemy line while the rest hold it in front, then turns in.
+  enemy line while the rest hold it in front, then turns in. It goes around the end of the line the
+  commander has seen to be weaker.
+- **Reserve.** An army of 80 or more facing an enemy it has seen to be at least half its strength
+  holds about a sixth of its foot soldiers (not snipers) 70 m behind the front. It sends them in once
+  the fight has gone on 35 seconds, a fifth of the line is running, or the line is down to 60% of its
+  size. After 30 quiet seconds it keeps a new reserve.
+- **Regrouping.** An attack that fails, with almost a third of the line running and no reserve left,
+  falls back together out of reach, around killing grounds, to a line 45 m behind its old front. It
+  steadies there and goes in again together. It does this at most once every 50 seconds.
+- **Sieges.** Once the army sees the enemy is behind walls, its tanks go first and drive straight through
+  any wall ahead to make ways in for the infantry. Outside a siege, a tank goes through a wall when the
+  way around is much longer than straight there.
 - **Vehicles** keep pace with their infantry instead of driving ahead alone.
 - **Marching blocks.** Loose foot soldiers far from the enemy fall into square blocks, facing the enemy,
   and blocks that broke up form again.
@@ -94,6 +116,16 @@ Each soldier also looks after itself:
   worse runs with the rest.
 - **Wounded.** Badly hurt troops go back to a medic if their team has one.
 - **Cover.** Pinned troops, and shooters stuck in the open, move behind sandbags or half walls nearby.
+- **Pressing in, giving ground.** Shooters in the open who clearly outnumber the enemy around them
+  push forward as they fire, half of them at a time while the rest cover them. Badly outnumbered ones
+  back off slowly, still firing and keeping their target in range.
+- **Suppression.** Machine guns keep firing for a few seconds where an enemy they lost sight of went
+  to ground.
+- **Picking targets.** Snipers leave armor alone and go for rocket soldiers, heavies, engineers, medics,
+  flamethrowers, other snipers and Generals first. Mortars drop their shells where the enemy is packed,
+  or on guns.
+- **Repairs.** A tank or gun truck below 40% drives back to the nearest engineer within 150 m. It
+  goes back to the fight once patched up to 80%.
 - **Spacing.** Shooters in a firefight keep a little space from each other.
 - **Range.** Snipers back away from enemies that get too close.
 - **Melee.** Swordsmen and other melee fighters surround their target instead of queueing behind each
@@ -356,7 +388,8 @@ old map back with all of it. Clear keeps the land and removes the rest, and pres
   crippling a vehicle on top. Friends walk over their own mines. The eraser picks them up, and Edit can
   hand them to another team.
 
-Troops that are fully walled off wait at the wall facing the enemy. They never break out on their own.
+Troops that are fully walled off wait at the wall facing the enemy. They never break out on their own,
+but tanks and Shardbearers go through the wall.
 
 ## Dev tools
 

@@ -306,6 +306,7 @@ impl App {
             }
             KeyCode::KeyH => game.show_left = !game.show_left,
             KeyCode::KeyJ => game.show_right = !game.show_right,
+            KeyCode::KeyY => game.show_intel = !game.show_intel,
             KeyCode::KeyM => game.muted = !game.muted,
             KeyCode::Equal | KeyCode::NumpadAdd => {
                 let c = game.cam.free_center();
@@ -383,6 +384,7 @@ fn control_key(game: &mut Game, code: KeyCode, pressed: bool) {
         KeyCode::Escape => game.let_go(),
         KeyCode::KeyH => game.show_left = !game.show_left,
         KeyCode::KeyJ => game.show_right = !game.show_right,
+        KeyCode::KeyY => game.show_intel = !game.show_intel,
         KeyCode::KeyM => game.muted = !game.muted,
         KeyCode::Equal | KeyCode::NumpadAdd => game.zoom_by(1.25, game.cam.free_center()),
         KeyCode::Minus | KeyCode::NumpadSubtract => game.zoom_by(0.8, game.cam.free_center()),
@@ -659,6 +661,10 @@ fn screenshot(args: &[String]) {
         _ => game.load_demo(),
     }
     game.terrain_open = arg_value(args, "--editor").is_some();
+    game.show_intel = arg_value(args, "--intel").is_some();
+    if let Some(t) = arg_value(args, "--team").and_then(|v| v.parse().ok()) {
+        game.team = t;
+    }
     game.toast = None;
     game.pointer_over_ui = arg_value(args, "--mouse").is_none();
     game.start_fit_whole_map = arg_value(args, "--fit").is_some();
