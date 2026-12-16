@@ -17,6 +17,8 @@ struct FOut {
     @location(1) color: vec4<f32>,
     @location(2) @interpolate(flat) kind: u32,
     @location(3) extra: vec2<f32>,
+    /// Railgun beams: (length, quad half-width), both in beam widths.
+    @location(4) beam: vec2<f32>,
 };
 
 @vertex
@@ -26,7 +28,21 @@ fn vs_fx(@builtin(vertex_index) vi: u32, inst: FIn) -> FOut {
     o.color = inst.color;
     o.kind = inst.kind;
     o.extra = vec2<f32>(inst.fade, inst.seed);
-    if (inst.kind == 1u) {
+    o.beam = vec2<f32>(0.0);
+    if (inst.kind == 7u) {
+        // Railgun beam: a wide quad, room for the helix to uncoil into.
+        let w = max(inst.width, 0.9 / g.zoom);
+        let ab = inst.b - inst.a;
+        let len = max(length(ab), 1e-4);
+        let d = ab / len;
+        let n = vec2<f32>(-d.y, d.x);
+        let half = 9.0;
+        let along = mix(-half * w, len + half * w, c.x * 0.5 + 0.5);
+        o.clip = world_to_clip(inst.a + d * along + n * c.y * half * w);
+        o.uv = vec2<f32>(along / w, c.y * half);
+        o.beam = vec2<f32>(len / w, half);
+        o.color.a = inst.color.a * clamp(inst.width / w, 0.25, 1.0);
+    } else if (inst.kind == 1u) {
         // Streak from a (tail) to b (head).
         let w = max(inst.width, 0.9 / g.zoom);
         let ab = inst.b - inst.a;
@@ -69,6 +85,9 @@ fn fs_fx(in: FOut) -> @location(0) vec4<f32> {
     let uv = in.uv;
     let fade = in.extra.x;
     let col = in.color;
+    if (in.kind == 7u) {
+        return rail_beam(in);
+    }
     if (in.kind == 1u) {
         let t = uv.x;
         let across = uv.y;
@@ -108,4 +127,59 @@ fn fs_fx(in: FOut) -> @location(0) vec4<f32> {
     let d2 = dot(uv, uv);
     let a = exp(-d2 * 4.0) * fade * col.a;
     return vec4<f32>(col.rgb * a, 0.0);
+}
+
+// A railgun's beam, in beam widths: `s` along it from the muzzle, `y` across.
+// It draws itself out to the target in a blink with a blazing head, then
+// hangs: a white-hot core racing with pulses inside the team's glow, a double
+// helix winding round it that uncoils, spreads and breaks into motes as it
+// fades, and arcs crackling off the core while it's fresh.
+fn rail_beam(in: FOut) -> vec4<f32> {
+    let s = in.uv.x;
+    let y = in.uv.y;
+    let lenw = in.beam.x;
+    let fade = in.extra.x;
+    let seed = in.extra.y;
+    let age = 1.0 - fade;
+    let team = in.color.rgb;
+    // Soft ends, and the stretch drawn so far.
+    let ends = smoothstep(-1.5, 0.5, s) * smoothstep(-1.5, 0.5, lenw - s);
+    let reach = clamp(age / 0.05, 0.0, 1.0) * lenw;
+    let front = s - reach;
+    let drawn = 1.0 - smoothstep(-0.5, 1.5, front);
+    let head = exp(-(front * front + y * y) * 1.5) * (1.0 - smoothstep(0.7, 1.0, age / 0.05)) * 0.35;
+
+    // Core: thick and blinding at first, a thread at the end.
+    let cw = mix(0.3, 0.1, sqrt(age));
+    let pulse = 0.65 + 0.35 * sin(s * 0.9 - g.time * 80.0 + seed * 40.0);
+    let core = exp(-(y * y) / (cw * cw)) * pow(fade, 2.2) * 0.8 * pulse;
+    // Glow around it, widening as it cools.
+    let hw = mix(1.8, 5.0, age);
+    let halo = exp(-(y * y) / (hw * hw)) * pow(fade, 1.4) * 0.25;
+
+    // The helix: two strands half a turn apart, brighter on the near side.
+    let r = mix(1.1, 7.0, 1.0 - pow(fade, 0.55));
+    let ph = s * 0.42 + seed * 6.2832 + age * 5.0;
+    let th = mix(0.45, 1.0, age);
+    var helix = 0.0;
+    for (var k = 0; k < 2; k++) {
+        let p = ph + f32(k) * 3.14159;
+        let off = y - r * sin(p);
+        let near = 0.3 + 0.7 * (0.5 + 0.5 * cos(p));
+        helix += exp(-(off * off) / (th * th)) * near;
+    }
+    // Coming apart into motes as it fades.
+    let grain = vnoise(vec2<f32>(s * 0.55 + seed * 31.0, y * 0.9 + age * 4.0));
+    helix *= pow(fade, 1.1) * mix(1.0, smoothstep(0.35, 0.75, grain) * 2.0, smoothstep(0.1, 0.8, age));
+
+    // Arcs: jagged filaments flickering off the core while it's fresh.
+    let tick = floor(g.time * 40.0);
+    let wander = (vnoise(vec2<f32>(s * 0.8 + tick * 5.3, seed * 50.0)) - 0.5) * 5.0;
+    let lit = step(0.55, vnoise(vec2<f32>(s * 0.2 + seed * 13.0, tick * 1.7)));
+    let arc = exp(-pow(y - wander, 2.0) * 10.0) * lit * pow(fade, 3.0) * 2.0;
+
+    let white = vec3<f32>(1.0, 1.0, 1.0);
+    // The core is only white-hot at its very middle; the rest is the team's.
+    let rgb = white * (core * 0.35 + head * 0.5) + team * (core * 0.6 + halo + helix * 1.3 + arc);
+    return vec4<f32>(rgb * ends * drawn * in.color.a, 0.0);
 }

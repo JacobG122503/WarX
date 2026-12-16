@@ -28,6 +28,10 @@ const MIN_STRENGTH: f32 = 0.3;
 const MEDIC_FAN_OUT: f32 = 55.0;
 /// How close blocks of an army come to the one in front before they wait.
 const QUEUE_GAP: f32 = 2.0;
+/// How long a block goes on making room for one behind it, s.
+const MAKING_ROOM: f32 = 3.0;
+/// How long a marching block takes to come round to a new way, about, s.
+const STEADY: f32 = 1.5;
 /// Seconds a block stands behind another that is busy fighting before its
 /// troops go and join in on their own.
 const PATIENCE: f32 = 2.5;
@@ -45,6 +49,9 @@ pub struct Squad {
     pub pos: Vec2,
     pub vel: Vec2,
     pub facing: Vec2,
+    /// The way it marches, steadied: the way to the enemy close by swings
+    /// from side to side as it goes.
+    pub heading: Vec2,
     /// Where the anchor belongs relative to the rest of its group.
     pub station: Vec2,
     /// Half the block's width and height.
@@ -63,8 +70,10 @@ pub struct Squad {
     pub engaged: bool,
     /// Halted to fire (or to hold cover).
     pub halted: bool,
-    /// A block behind is waiting for this one to make room.
+    /// A block behind is waiting for this one to make room; and seconds
+    /// it goes on making room after.
     pub pressed: bool,
+    pub making_room: f32,
     /// Seconds spent behind a block that is fighting.
     pub stalled: f32,
     pub broken: bool,
@@ -84,7 +93,6 @@ pub fn contact_range(kind: Kind) -> f32 {
     let s = kind.stats();
     s.radius
         + match kind {
-            Kind::Reaper => 60.0,
             Kind::Bomber => 22.0,
             Kind::Shardbearer => 18.0,
             _ if s.melee => 14.0,
@@ -266,7 +274,10 @@ pub fn update(squads: &mut Vec<Squad>, f: &Field) {
         let engaged = t.engaged as f32;
         let firing = if q.halted { engaged > n * 0.25 } else { engaged >= n * 0.5 };
         // With more of the army waiting behind, close in so they can fire too.
-        let make_room = q.pressed && q.fd != UNREACHABLE && q.fd as f32 > s.range * 0.35;
+        // For a while once pressed: the block behind stops waiting as soon
+        // as this one moves, and it halted again, stop, go, stop, go.
+        q.making_room = if q.pressed { MAKING_ROOM } else { (q.making_room - f.dt).max(0.0) };
+        let make_room = q.making_room > 0.0 && q.fd != UNREACHABLE && q.fd as f32 > s.range * 0.35;
         q.halted = (firing && !make_room) || t.holding as f32 > n * 0.12;
         q.pressed = false;
 
@@ -278,7 +289,7 @@ pub fn update(squads: &mut Vec<Squad>, f: &Field) {
             g.engaged |= t.engaged > 0;
             g.marching += 1;
             g.center += q.pos - q.station;
-            g.dir += f.flow.dir(way, q.pos, f.walls).unwrap_or(Vec2::ZERO);
+            g.dir += f.flow.dir_on(way, q.pos, f.walls, q.vel).unwrap_or(Vec2::ZERO);
         }
     }
     for g in groups.values_mut() {
@@ -385,10 +396,15 @@ fn march(i: usize, q: &Squad, t: &Tally, g: &Group, squads: &[Squad], near: &Nea
             })
         } else {
             // Keeping its place across the army's line.
-            f.flow.dir(way, q.pos, f.walls).map(|d| {
+            f.flow.dir_on(way, q.pos, f.walls, q.vel).map(|d| {
                 // Only out in the open: going around a wall comes first.
                 let bent = bend(&f.command[q.team as usize], q.pos, d, q.fd);
-                if bent == d || clear_ahead(q, bent, f.walls, 7.0) { bent } else { d }
+                let d = if bent == d || clear_ahead(q, bent, f.walls, 7.0) { bent } else { d };
+                // Steadied, out in the open; round a wall, straight away.
+                let h = (q.heading + (d - q.heading) * (1.0 - (-f.dt / STEADY).exp())).normalize_or(d);
+                let steady = q.heading != Vec2::ZERO && h.dot(d) > 0.0 && clear_ahead(q, h, f.walls, 7.0);
+                n.heading = if steady { h } else { d };
+                n.heading
             })
         };
         if let Some(own) = own {

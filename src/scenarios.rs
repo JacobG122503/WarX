@@ -283,6 +283,23 @@ pub fn lineup(world: &mut World) {
     }
 }
 
+/// Railgunners and a Super Railgunner of two teams firing across a field
+/// at riflemen and tanks.
+pub fn railguns(world: &mut World) {
+    world.clear_all();
+    let m = MAP_SIZE * 0.5;
+    for k in 0..6 {
+        world.spawn(Kind::Railgunner, 0, Vec2::new(m - 18.0, m - 12.0 + k as f32 * 4.0), Vec2::X);
+        world.spawn(Kind::Infantry, 1, Vec2::new(m + 18.0, m - 12.0 + k as f32 * 4.0), -Vec2::X);
+    }
+    world.spawn(Kind::SuperRailgunner, 0, Vec2::new(m - 24.0, m + 14.0), Vec2::X);
+    world.spawn(Kind::Tank, 1, Vec2::new(m + 26.0, m + 14.0), -Vec2::X);
+    for k in 0..3 {
+        world.spawn(Kind::Railgunner, 1, Vec2::new(m + 22.0, m - 22.0 + k as f32 * 3.0), -Vec2::X);
+    }
+    world.recount();
+}
+
 /// Two led armies, each with a General: one wide, strung out with its
 /// fastest troops ahead; one narrow and deep. Sandbags in between.
 pub fn generals(world: &mut World) {
@@ -411,11 +428,11 @@ pub fn flash_test(world: &mut World) {
     world.recount();
 }
 
-/// A Reaper and a Shardbearer against a dug-in mixed army behind a wall.
+/// A Super Railgunner and a Shardbearer against a dug-in mixed army behind a wall.
 pub fn heroes_test(world: &mut World) {
     world.clear_all();
     let m = MAP_SIZE * 0.5;
-    world.spawn(Kind::Reaper, 0, Vec2::new(m - 60.0, m - 8.0), Vec2::X);
+    world.spawn(Kind::SuperRailgunner, 0, Vec2::new(m - 60.0, m - 8.0), Vec2::X);
     world.spawn(Kind::Shardbearer, 0, Vec2::new(m - 30.0, m + 8.0), Vec2::X);
     world.walls.paint_line(Vec2::new(m - 10.0, m - 30.0), Vec2::new(m - 10.0, m + 30.0), 1.0, crate::sim::Tile::Wall);
     fill_rect(world, Kind::Infantry, 1, Vec2::new(m, m - 20.0), Vec2::new(m + 12.0, m + 20.0), 1.6, -Vec2::X);

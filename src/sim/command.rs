@@ -186,6 +186,10 @@ const REGROUP_EVERY: f32 = 50.0;
 const REGROUPED: f32 = 0.75;
 const REGROUP_MAX: f32 = 25.0;
 
+/// A commander turns to another enemy army only once it is this much
+/// nearer than the one it is going for, m.
+const SWITCH_FOE: f32 = 40.0;
+
 /// One side's commander.
 #[derive(Clone, Copy, Default)]
 pub struct Command {
@@ -202,6 +206,8 @@ pub struct Command {
     pub axis: Vec2,
     pub own_mid: Vec2,
     pub foe_mid: Vec2,
+    /// The enemy army it goes for, plus one (0: none yet).
+    foe: u8,
     /// How far each line reaches to either side, about.
     pub own_half: f32,
     pub foe_half: f32,
@@ -427,12 +433,13 @@ fn worth(u: &Unit) -> f32 {
         Kind::Heavy | Kind::Bomber => 1.6,
         Kind::Medic | Kind::Engineer | Kind::Scout => 0.3,
         Kind::General => 2.0,
+        Kind::Railgunner => 2.5,
+        Kind::SuperRailgunner => 25.0,
         Kind::Tank => 8.0,
         Kind::MgNest => 5.0,
         Kind::MortarNest => 3.0,
         Kind::MgTruck => 4.0,
         Kind::MortarTruck => 2.5,
-        Kind::Reaper => 15.0,
         Kind::Shardbearer => 20.0,
         Kind::Flash => 30.0,
         Kind::Zeus => 40.0,
@@ -542,12 +549,12 @@ fn box_sum(src: &[f32], tmp: &mut [f32], out: &mut [f32], w: usize, r: usize) {
 /// Does it get scared at all? Not machines, heroes, bombers or Generals.
 #[inline]
 pub fn fears(kind: Kind) -> bool {
-    !kind.is_machine() && !matches!(kind, Kind::Flash | Kind::Reaper | Kind::Shardbearer | Kind::Zeus | Kind::Bomber | Kind::General)
+    !kind.is_machine() && !matches!(kind, Kind::Flash | Kind::Shardbearer | Kind::Zeus | Kind::SuperRailgunner | Kind::Bomber | Kind::General)
 }
 
 /// Can it form a marching block on its own?
 fn forms(kind: Kind) -> bool {
-    matches!(kind, Kind::Infantry | Kind::Sniper | Kind::Swordsman | Kind::Heavy | Kind::Rocket | Kind::Shotgunner | Kind::Flamer)
+    matches!(kind, Kind::Infantry | Kind::Sniper | Kind::Railgunner | Kind::Swordsman | Kind::Heavy | Kind::Rocket | Kind::Shotgunner | Kind::Flamer)
 }
 
 /// Counts as the army's line, for where its front is.
@@ -836,10 +843,18 @@ impl World {
                 continue;
             };
             cmd.since_regroup += dt;
+            // The nearest enemy army; between two about as near, the one it
+            // went for already, or it turns from one to the other and back
+            // as they come on.
+            let dist = |e: usize| self.centroids[e].map_or(f32::MAX, |p| p.distance(own));
             let foe = (0..MAX_TEAMS)
                 .filter(|&e| known[t] & (1 << e) != 0)
                 .filter_map(|e| self.centroids[e].map(|p| (e, p)))
-                .min_by(|a, b| a.1.distance_squared(own).total_cmp(&b.1.distance_squared(own)));
+                .min_by(|a, b| {
+                    let d = |e: usize| if cmd.foe as usize == e + 1 { dist(e) - SWITCH_FOE } else { dist(e) };
+                    d(a.0).total_cmp(&d(b.0))
+                });
+            cmd.foe = foe.map_or(0, |(e, _)| e as u8 + 1);
             // An army walled off from the enemy is still an army.
             let led = lines[t] as usize >= ARMY && foe.is_some();
             cmd.led = led;
@@ -2040,6 +2055,23 @@ mod tests {
         };
         let (out, rest) = (off(&|u| u.role == ROLE_FLANK), off(&|u| u.role == ROLE_LINE));
         assert!(out > rest + 15.0, "flankers {out} m out, the rest {rest}");
+    }
+
+    #[test]
+    fn flankers_that_come_on_the_enemy_fight_instead_of_going_on_round() {
+        // Going on round, they lost sight of them, turned back to them, and
+        // round again: back and forth on the spot.
+        let mut w = World::new();
+        army(&mut w, Kind::Infantry, 0, Vec2::new(300.0, 500.0), 20, 4, Vec2::X);
+        army(&mut w, Kind::Infantry, 1, Vec2::new(700.0, 500.0), 10, 2, -Vec2::X);
+        run(&mut w, 1.0);
+        let k = (0..w.units.len()).find(|&k| w.units[k].role == ROLE_FLANK).expect("a flanker");
+        let at = w.units[k].pos;
+        assert!(w.spawn(Kind::Infantry, 1, at + Vec2::new(30.0, 0.0), -Vec2::X));
+        let e = w.units.last_mut().unwrap();
+        (e.hp, e.cooldown) = (1e6, 1e9);
+        run(&mut w, 1.0);
+        assert_ne!(w.units[k].role, ROLE_FLANK, "still flanking with the enemy in sight");
     }
 
     #[test]

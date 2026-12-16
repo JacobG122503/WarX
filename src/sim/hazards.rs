@@ -88,7 +88,7 @@ impl World {
             for x in x0.max(0)..=x1.min(self.walls.w as i32 - 1) {
                 for &j in self.cgrid.cell(y as usize * self.walls.w + x as usize) {
                     let Some(u) = self.units.get(j as usize) else { continue };
-                    if u.team == su.team || u.hp <= 0.0 || u.flags & F_AIR != 0 {
+                    if u.team == su.team || u.hp <= 0.0 {
                         continue;
                     }
                     let r = u.kind.stats().radius;
@@ -253,7 +253,7 @@ impl World {
                     for &j in self.cgrid.cell(y as usize * self.walls.w + x as usize) {
                         let Some(u) = self.units.get(j as usize) else { continue };
                         let r = u.kind.stats().radius;
-                        if u.team != f.team && u.hp > 0.0 && u.flags & F_AIR == 0 && u.pos.distance_squared(f.pos) < (FIRE_RADIUS + r).powi(2) {
+                        if u.team != f.team && u.hp > 0.0 && u.pos.distance_squared(f.pos) < (FIRE_RADIUS + r).powi(2) {
                             hit.push(j as usize);
                         }
                     }
@@ -280,7 +280,7 @@ impl World {
                     for &j in self.cgrid.cell(y as usize * self.walls.w + x as usize) {
                         let Some(u) = self.units.get(j as usize) else { continue };
                         let r = u.kind.stats().radius;
-                        if u.team != m.team && u.hp > 0.0 && u.flags & F_AIR == 0 && !u.kind.is_static() && u.pos.distance_squared(m.pos) < (r + MINE_TRIGGER).powi(2) {
+                        if u.team != m.team && u.hp > 0.0 && !u.kind.is_static() && u.pos.distance_squared(m.pos) < (r + MINE_TRIGGER).powi(2) {
                             under = Some(j as usize);
                             break 'look;
                         }

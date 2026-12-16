@@ -34,6 +34,8 @@ const FLAG: u32 = 16u;
 const MINE: u32 = 201u;
 const CARRIER: u32 = 22u;
 const GENERAL: u32 = 23u;
+const RAILGUNNER: u32 = 24u;
+const SUPER_RAILGUNNER: u32 = 11u;
 
 // Five-pointed star pointing along +y, outer radius `r` (iq).
 fn sd_star5(p_in: vec2<f32>, r: f32, rf: f32) -> f32 {
@@ -92,7 +94,7 @@ fn unit_quad(vi: u32, inst: UIn) -> UOut {
     let rr = rpx / g.zoom;
     var o: UOut;
     let lift = select(0.0, max(inst.hit, MIN_PX / g.zoom) + 1.9 * rr, mark);
-    // Far away troops are plain dots (see fs_unit), airborne ones larger.
+    // Far away troops are plain dots (see fs_unit).
     let ext = select(EXT, DOT_EXT, !mark && rpx < DOT_PX && plain_dot(inst.kind_flags));
     o.clip = world_to_clip(inst.pos - vec2<f32>(0.0, lift) + c * ext * rr);
     o.q = c * ext;
@@ -126,11 +128,8 @@ fn fs_shadow(in: UOut) -> @location(0) vec4<f32> {
         let d = sd_box(f, half);
         return vec4<f32>(0.0, 0.0, 0.0, (1.0 - smoothstep(-0.1, 0.25, d)) * 0.42 * smoothstep(2.5, 5.0, rpx));
     }
-    // Airborne units cast a smaller, fainter shadow further away.
-    let air = ((in.kind_flags >> 8u) & 64u) != 0u;
-    let off = select(vec2<f32>(0.32, 0.45), vec2<f32>(0.9, 1.25), air);
-    let d = length(in.q - off) * select(1.0, 1.25, air);
-    let a = (1.0 - smoothstep(0.5, 1.4, d)) * select(0.42, 0.25, air) * smoothstep(2.5, 5.0, rpx);
+    let d = length(in.q - vec2<f32>(0.32, 0.45));
+    let a = (1.0 - smoothstep(0.5, 1.4, d)) * 0.42 * smoothstep(2.5, 5.0, rpx);
     return vec4<f32>(0.0, 0.0, 0.0, a);
 }
 
@@ -156,8 +155,7 @@ fn fs_unit(in: UOut) -> @location(0) vec4<f32> {
     let kind = in.kind_flags & 255u;
     let flags = in.kind_flags >> 8u;
     let aa = 1.4 / rpx;
-    // Airborne units are drawn larger (closer to the camera).
-    let q = in.q / select(1.0, 1.25, (flags & 64u) != 0u);
+    let q = in.q;
     let team = g.team[in.team].rgb;
     let body_d = length(q) - 1.0;
 
@@ -257,12 +255,6 @@ fn fs_unit(in: UOut) -> @location(0) vec4<f32> {
     if (kind == 3u) {
         let pack = sd_box(f - vec2<f32>(-0.72, 0.0), vec2<f32>(0.3, 0.55)) - 0.08;
         col = over(col, vec3<f32>(0.06, 0.06, 0.04), cov(pack, aa));
-    } else if (kind == 11u) {
-        // Reaper's cape trailing behind, rippling.
-        let ff = f - vec2<f32>(-0.2, 0.0);
-        let ripple = 0.07 * sin(ff.x * 9.0 + ff.y * 4.0 + g.time * 6.0);
-        let cape = max(length((ff - vec2<f32>(-0.35, ripple)) / vec2<f32>(0.85, 1.0)) - 0.9, ff.x - 0.05) * 0.85;
-        col = over(col, team * 0.45, cov(cape, aa));
     } else if (kind == 17u) {
         // Zeus rides a storm cloud, flickering from within.
         let ang = atan2(q.y, q.x);
@@ -284,6 +276,12 @@ fn fs_unit(in: UOut) -> @location(0) vec4<f32> {
         }
         let hose = abs(length(f - vec2<f32>(-0.2, 0.62)) - 0.5) - 0.045;
         col = over(col, vec3<f32>(0.03, 0.03, 0.03), cov(max(hose, f.y - 0.62), aa));
+    } else if (kind == RAILGUNNER) {
+        // Railgunner's power pack, with a charge light.
+        let pack = sd_box(f - vec2<f32>(-0.74, 0.0), vec2<f32>(0.26, 0.48)) - 0.06;
+        col = over(col, vec3<f32>(0.08, 0.085, 0.095), cov(pack, aa));
+        let cell = sd_box(f - vec2<f32>(-0.82, 0.0), vec2<f32>(0.05, 0.34));
+        col = over(col, team * 1.6 + vec3<f32>(0.25), cov(cell, aa));
     } else if (kind == 9u) {
         // Engineer's toolbox backpack.
         let pack = sd_box(f - vec2<f32>(-0.75, 0.0), vec2<f32>(0.26, 0.5)) - 0.06;
@@ -301,11 +299,13 @@ fn fs_unit(in: UOut) -> @location(0) vec4<f32> {
         let fold = 0.93 + 0.07 * sin(f.y * 14.0 + f.x * 5.0);
         bc = vec3<f32>(0.80, 0.78, 0.72) * shade * fold;
         bc = mix(bc, team * shade, smoothstep(0.24, 0.19, abs(dot(f, vec2<f32>(0.6, 0.8)) + 0.05)));
-    } else if (kind == 11u) {
-        bc = mix(team, vec3<f32>(0.10, 0.10, 0.12), 0.55) * shade;
     } else if (kind == GENERAL) {
         // A darker dress coat.
         bc = mix(team, vec3<f32>(0.11, 0.11, 0.08), 0.35) * shade;
+    } else if (kind == SUPER_RAILGUNNER) {
+        // Steel hull with panel seams.
+        let seam = min(abs(f.x + 0.15), abs(abs(f.y) - 0.42)) - 0.018;
+        bc = mix(vec3<f32>(0.42, 0.45, 0.50), vec3<f32>(0.16, 0.17, 0.19), cov(seam, aa)) * shade;
     }
     if (kind == 1u) {
         // Ghillie texture on snipers.
@@ -432,40 +432,6 @@ fn fs_unit(in: UOut) -> @location(0) vec4<f32> {
         col = over(col, vec3<f32>(1.6, 1.05, 0.25), cov(visor, aa));
         let fin = sd_seg(f, vec2<f32>(-0.1, 0.0), vec2<f32>(-0.55, 0.0)) - 0.06;
         col = over(col, team * 0.5, cov(fin, aa));
-    } else if (kind == 11u) {
-        // Reaper: whip-blade that coils at rest and lashes out mid-strike;
-        // angular dark helm with a team-colored slit; boot glow when airborne.
-        if ((flags & 64u) != 0u) {
-            let bd = f - vec2<f32>(-0.6, 0.0);
-            let gl = exp(-dot(bd, bd) * 6.0) * (0.7 + 0.3 * sin(g.time * 40.0));
-            col = vec4<f32>(col.rgb + vec3<f32>(0.6, 1.2, 2.4) * gl, max(col.a, min(gl, 1.0) * 0.7));
-        }
-        let lash = clamp(flash * 1.3, 0.0, 1.0);
-        let hand = vec2<f32>(0.35, 0.6);
-        let len = mix(0.9, 2.4, lash);
-        let curl = mix(2.6, -0.5, lash);
-        let base_a = mix(-0.3, -1.4, lash);
-        var prev = hand;
-        var wd = 1e3;
-        for (var k = 1; k <= 7; k++) {
-            let t = f32(k) / 7.0;
-            let p = hand + rot2(vec2<f32>(len * t, 0.0), base_a + curl * t * t);
-            wd = min(wd, sd_seg(f, prev, p) - mix(0.07, 0.03, t));
-            prev = p;
-        }
-        let steel = vec3<f32>(0.78, 0.80, 0.86) + vec3<f32>(1.4, 1.4, 1.6) * lash * 0.5;
-        col = over(col, steel, cov(wd, aa));
-        for (var s = -1.0; s <= 1.0; s += 2.0) {
-            let pad = length((f - vec2<f32>(0.0, 0.62 * s)) / vec2<f32>(1.3, 1.0)) - 0.3;
-            col = over(col, vec3<f32>(0.12, 0.12, 0.14) * (0.85 + 0.4 * clamp(dot(q, L), -1.0, 1.0)), cov(pad, aa));
-        }
-        let hp_ = f - vec2<f32>(-0.05, 0.0);
-        let helm = max(length(hp_) - 0.5, dot(hp_, vec2<f32>(0.8, 0.6)) - 0.38) ;
-        let helm2 = max(helm, dot(hp_, vec2<f32>(0.8, -0.6)) - 0.38);
-        let hl = clamp(dot(hp_ / 0.5, L), -1.0, 1.0);
-        col = over(col, vec3<f32>(0.09, 0.09, 0.11) * (0.8 + 0.6 * hl), cov(helm2, aa));
-        let slit = sd_box(hp_ - vec2<f32>(0.25, 0.0), vec2<f32>(0.06, 0.24));
-        col = over(col, team * 1.6 + vec3<f32>(0.1), cov(slit, aa));
     } else if (kind == 12u) {
         // Shardbearer: broad pauldrons, team tabard, huge greatsword with a cold
         // edge-glow, visor light; glowing cracks spread across damaged plate.
@@ -627,6 +593,42 @@ fn fs_unit(in: UOut) -> @location(0) vec4<f32> {
         col = over(col, vec3<f32>(0.9, 0.68, 0.18), cov(abs(length(hp_) - 0.43) - 0.05, aa));
         let star = sd_star5(vec2<f32>(hp_.y, hp_.x), 0.24, 0.45);
         col = over(col, vec3<f32>(1.0, 0.8, 0.25), cov(star, aa));
+    } else if (kind == RAILGUNNER) {
+        // Railgunner: twin rails with coils that flare on the shot, a dark
+        // helmet with a lit visor.
+        let glow = (team * 1.6 + vec3<f32>(0.25)) * (1.0 + 2.5 * flash);
+        let rails = min(sd_box(f - vec2<f32>(1.2, 0.2), vec2<f32>(0.85, 0.04)), sd_box(f - vec2<f32>(1.2, 0.38), vec2<f32>(0.85, 0.04))) - 0.01;
+        col = over(col, gunmetal, cov(rails, aa));
+        let cx = (fract((f.x - 0.55) * 2.6) - 0.5) / 2.6;
+        let coil = max(sd_box(vec2<f32>(cx, f.y - 0.29), vec2<f32>(0.035, 0.12)), abs(f.x - 1.25) - 0.7);
+        col = over(col, glow, cov(coil, aa));
+        let housing = sd_box(f - vec2<f32>(0.32, 0.29), vec2<f32>(0.24, 0.15)) - 0.03;
+        col = over(col, vec3<f32>(0.06, 0.065, 0.075), cov(housing, aa));
+        let hp_ = f - vec2<f32>(-0.05, 0.0);
+        let hl = clamp(dot(hp_ / 0.47, L), -1.0, 1.0);
+        col = over(col, mix(team * 0.4, vec3<f32>(0.10, 0.11, 0.12), 0.6) * (0.8 + 0.45 * hl), cov(length(hp_) - 0.47, aa));
+        col = over(col, team * 1.8 + vec3<f32>(0.3), cov(sd_box(hp_ - vec2<f32>(0.3, 0.0), vec2<f32>(0.05, 0.22)), aa));
+    } else if (kind == SUPER_RAILGUNNER) {
+        // Super Railgunner: a steel war robot. Plated shoulders with team
+        // stripes, the railgun built into the right arm, a squat head with a
+        // lit eye slit.
+        let glow = (team * 1.6 + vec3<f32>(0.25)) * (1.0 + 2.5 * flash);
+        let lit = 0.8 + 0.4 * clamp(dot(q, L), -1.0, 1.0);
+        for (var s = -1.0; s <= 1.0; s += 2.0) {
+            let pc = f - vec2<f32>(-0.05, 0.7 * s);
+            col = over(col, vec3<f32>(0.34, 0.36, 0.40) * lit, cov(sd_box(pc, vec2<f32>(0.34, 0.22)) - 0.06, aa));
+            col = over(col, team, cov(sd_box(pc - vec2<f32>(-0.05, 0.0), vec2<f32>(0.26, 0.05)), aa));
+        }
+        let rails = min(sd_box(f - vec2<f32>(1.3, 0.52), vec2<f32>(0.85, 0.05)), sd_box(f - vec2<f32>(1.3, 0.74), vec2<f32>(0.85, 0.05))) - 0.01;
+        col = over(col, gunmetal, cov(rails, aa));
+        let cx = (fract((f.x - 0.7) * 2.4) - 0.5) / 2.4;
+        let coil = max(sd_box(vec2<f32>(cx, f.y - 0.63), vec2<f32>(0.04, 0.14)), abs(f.x - 1.35) - 0.7);
+        col = over(col, glow, cov(coil, aa));
+        let housing = sd_box(f - vec2<f32>(0.45, 0.63), vec2<f32>(0.3, 0.2)) - 0.04;
+        col = over(col, vec3<f32>(0.22, 0.23, 0.26) * lit, cov(housing, aa));
+        let hp_ = f - vec2<f32>(0.05, 0.0);
+        col = over(col, vec3<f32>(0.55, 0.58, 0.63) * lit, cov(sd_box(hp_, vec2<f32>(0.3, 0.27)) - 0.08, aa));
+        col = over(col, team * 1.8 + vec3<f32>(0.2), cov(sd_box(hp_ - vec2<f32>(0.28, 0.0), vec2<f32>(0.045, 0.2)), aa));
     } else {
         // Medic: pistol, white helmet with red cross, green aura while healing.
         let healing = (flags & 4u) != 0u;

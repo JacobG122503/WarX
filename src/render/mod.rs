@@ -6,7 +6,7 @@ mod lightning;
 
 use crate::camera::Camera;
 use crate::sim::fx::{Decal, PKind, Tracer};
-use crate::sim::world::{F_AIR, F_HEALING};
+use crate::sim::world::F_HEALING;
 use crate::sim::{World, CELL, NAV_W, TEAM_COLORS};
 use bytemuck::{Pod, Zeroable};
 use rayon::prelude::*;
@@ -22,13 +22,13 @@ const MINE_KIND: u32 = 201;
 /// Instance flag (in the high byte of kind_flags): placement preview ghost.
 const GHOST_FLAG: u8 = 128;
 
-/// Troops the shader animates over time: a running speedster's arcs, the
-/// Reaper's cape, Zeus's storm cloud, a cracked Shardplate, a bomber's light, healing and repairs.
+/// Troops the shader animates over time: a running speedster's arcs, Zeus's
+/// storm cloud, a cracked Shardplate, a bomber's light, healing and repairs.
 fn moves_by_itself(kind_flags: u32, hp: f32) -> bool {
     use crate::sim::Kind;
     (kind_flags >> 8) as u8 & F_HEALING != 0
         || match Kind::from_u8(kind_flags as u8) {
-            Some(Kind::Flash | Kind::Reaper | Kind::Bomber | Kind::Zeus) => true,
+            Some(Kind::Flash | Kind::Bomber | Kind::Zeus) => true,
             Some(Kind::Shardbearer) => hp < 0.6,
             _ => false,
         }
@@ -897,7 +897,7 @@ impl Renderer {
             }
             let s = u.kind.stats();
             let l = u.look(lag);
-            let mut flags = u.flags & (F_HEALING | F_AIR);
+            let mut flags = u.flags & F_HEALING;
             // A carrier letting its troops out has its ramp down.
             if u.kind == crate::sim::Kind::Carrier && u.task == crate::sim::world::TASK_UNLOAD {
                 flags |= F_HEALING;
@@ -991,8 +991,27 @@ impl Renderer {
         for p in world.fx.particles.iter().filter(|p| p.kind.additive()) {
             self.fx_scratch.push(particle_instance(&p.back(ago)));
         }
+        // Hundreds of beams at once would add up to a white wall: dimmer
+        // the more there are.
+        let dim = (60.0 / world.fx.beams.len().max(60) as f32).powf(0.65);
+        for b in &world.fx.beams {
+            let life = (b.life + ago).min(b.max_life);
+            self.fx_scratch.push(FxInstance {
+                a: b.from.to_array(),
+                b: b.to.to_array(),
+                color: [b.color[0], b.color[1], b.color[2], dim],
+                width: b.width,
+                kind: 7,
+                fade: life / b.max_life,
+                seed: b.seed,
+            });
+        }
         let bolts = world.tracers.iter().filter(|tr| tr.style == 4).count();
         for tr in &world.tracers {
+            // A railgun slug is seen as the beam it leaves (above).
+            if tr.lethal {
+                continue;
+            }
             let tr = &Tracer { t: (tr.t - ago).max(0.0), ..*tr };
             if tr.style == 3 {
                 push_lightning(&mut self.fx_scratch, tr);

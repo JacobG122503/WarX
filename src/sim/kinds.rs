@@ -15,7 +15,7 @@ pub enum Kind {
     MgNest = 8,
     Engineer = 9,
     Flash = 10,
-    Reaper = 11,
+    SuperRailgunner = 11,
     Shardbearer = 12,
     Barracks = 13,
     Bomber = 14,
@@ -28,6 +28,7 @@ pub enum Kind {
     Flamer = 21,
     Carrier = 22,
     General = 23,
+    Railgunner = 24,
 }
 
 pub struct Stats {
@@ -74,7 +75,7 @@ pub struct Stats {
     pub regen: f32,
 }
 
-pub const KIND_COUNT: usize = 24;
+pub const KIND_COUNT: usize = 25;
 
 pub static STATS: [Stats; KIND_COUNT] = [
     Stats {
@@ -356,29 +357,28 @@ pub static STATS: [Stats; KIND_COUNT] = [
         repair: 0.0,
         regen: 20.0,
     },
-    // Inspired by Red Rising's carved super-soldiers: huge, fast and
-    // durable, fighting with a whip-blade that sweeps several foes at once,
-    // armored, and leaping across the field on gravity boots (think_reaper).
+    // Id 11 was the Reaper's until presets version 8 (see presets::kind_of).
+    // The same railgun on a steel robot with three times a tank's hull.
     Stats {
-        name: "Reaper",
-        blurb: "Augmented duelist in heavy armor. Whip-blade sweeps several foes, grav-boot leaps into the enemy line.",
-        hp: 1400.0,
-        speed: 8.0,
-        radius: 0.55,
-        range: 2.4,
-        acquire: 70.0,
-        damage: 75.0,
-        cooldown: 0.45,
+        name: "Super Railgunner",
+        blurb: "Steel war robot with a railgun. Three tanks' worth of plating.",
+        hp: 6600.0,
+        speed: 3.4,
+        radius: 0.6,
+        range: 38.0,
+        acquire: 48.0,
+        damage: 80.0,
+        cooldown: 2.5,
         burst: 1,
         burst_interval: 0.0,
-        accuracy: 0.9,
-        armor: 0.85,
-        bullet_speed: 0.0,
-        melee: true,
+        accuracy: 0.65,
+        armor: 0.0,
+        bullet_speed: 4000.0,
+        melee: false,
         heal: 0.0,
-        wall_damage: 40.0,
+        wall_damage: 30.0,
         splash: 0.0,
-        pierce: 0.3,
+        pierce: 1.0,
         min_range: 0.0,
         indirect: false,
         repair: 0.0,
@@ -707,6 +707,33 @@ pub static STATS: [Stats; KIND_COUNT] = [
         repair: 0.0,
         regen: 0.0,
     },
+    // Whatever his railgun hits dies (see `Kind::kills_outright`);
+    // `damage` is what a slug does to a wall it hits instead.
+    Stats {
+        name: "Railgunner",
+        blurb: "Railgun rifleman. Whatever a slug hits dies, tank or hero.",
+        hp: 100.0,
+        speed: 3.4,
+        radius: 0.45,
+        range: 38.0,
+        acquire: 48.0,
+        damage: 80.0,
+        cooldown: 2.5,
+        burst: 1,
+        burst_interval: 0.0,
+        accuracy: 0.65,
+        armor: 0.0,
+        bullet_speed: 4000.0,
+        melee: false,
+        heal: 0.0,
+        wall_damage: 30.0,
+        splash: 0.0,
+        pierce: 1.0,
+        min_range: 0.0,
+        indirect: false,
+        repair: 0.0,
+        regen: 0.0,
+    },
 ];
 
 impl Kind {
@@ -742,6 +769,7 @@ impl Kind {
     pub const ALL: [Kind; KIND_COUNT] = [
         Kind::Infantry,
         Kind::Sniper,
+        Kind::Railgunner,
         Kind::Swordsman,
         Kind::Heavy,
         Kind::Shotgunner,
@@ -761,9 +789,9 @@ impl Kind {
         Kind::Barracks,
         Kind::Flag,
         Kind::Flash,
-        Kind::Reaper,
         Kind::Shardbearer,
         Kind::Zeus,
+        Kind::SuperRailgunner,
     ];
 
     pub fn from_u8(v: u8) -> Option<Kind> {
@@ -821,7 +849,14 @@ impl Kind {
     /// Super-powered one-offs, listed under SPECIAL.
     #[inline]
     pub fn is_special(self) -> bool {
-        matches!(self, Kind::Flash | Kind::Reaper | Kind::Shardbearer | Kind::Zeus)
+        matches!(self, Kind::Flash | Kind::Shardbearer | Kind::Zeus | Kind::SuperRailgunner)
+    }
+
+    /// Every hit kills, whatever it hits. (Dodging and shields still count:
+    /// a round that's dodged didn't hit.)
+    #[inline]
+    pub fn kills_outright(self) -> bool {
+        matches!(self, Kind::Railgunner | Kind::SuperRailgunner)
     }
 
     /// Troops that fight on the front line, for support troops to stay behind.
@@ -846,7 +881,6 @@ impl Kind {
     #[inline]
     pub fn cleave(self) -> usize {
         match self {
-            Kind::Reaper => 3,
             Kind::Shardbearer => 4,
             _ => 1,
         }

@@ -4,6 +4,7 @@ use glam::Vec2;
 
 pub const MAX_PARTICLES: usize = 120_000;
 pub const MAX_TRACERS: usize = 80_000;
+pub const MAX_BEAMS: usize = 8_000;
 /// Decals pile up while the window is hidden and nothing is drawn.
 const MAX_NEW_DECALS: usize = 400_000;
 
@@ -74,11 +75,29 @@ pub struct Tracer {
     pub live: bool,
     /// Fired by the player.
     pub own: bool,
+    /// Kills whoever it hits (see `Kind::kills_outright`).
+    pub lethal: bool,
+}
+
+/// A railgun's discharge, from the muzzle to where the slug went: a
+/// white-hot core in a team-colored glow, wound round by a double helix
+/// that uncoils and comes apart as it fades.
+#[derive(Clone, Copy)]
+pub struct Beam {
+    pub from: Vec2,
+    pub to: Vec2,
+    pub life: f32,
+    pub max_life: f32,
+    pub width: f32,
+    pub color: [f32; 3],
+    /// Sets where the helix starts winding, so no two look alike.
+    pub seed: f32,
 }
 
 #[derive(Default)]
 pub struct Fx {
     pub particles: Vec<Particle>,
+    pub beams: Vec<Beam>,
     /// Decals waiting to be stamped into the persistent decal texture.
     pub new_decals: Vec<Decal>,
     /// Set when the decal layer should be wiped (reset / clear).
@@ -108,7 +127,18 @@ impl Fx {
         }
     }
 
+    #[inline]
+    pub fn beam(&mut self, b: Beam) {
+        if self.beams.len() < MAX_BEAMS {
+            self.beams.push(b);
+        }
+    }
+
     pub fn update(&mut self, dt: f32) {
+        self.beams.retain_mut(|b| {
+            b.life -= dt;
+            b.life > 0.0
+        });
         self.particles.retain_mut(|p| {
             p.life -= dt;
             if p.life <= 0.0 {
@@ -123,6 +153,7 @@ impl Fx {
 
     pub fn clear(&mut self) {
         self.particles.clear();
+        self.beams.clear();
         self.new_decals.clear();
         self.clear_decals = true;
     }

@@ -15,7 +15,7 @@ use std::f32::consts::{PI, TAU};
 use std::sync::mpsc;
 
 const VARIANTS: usize = 3;
-const KINDS: usize = 17;
+const KINDS: usize = 18;
 /// Bank slots after the per-kind sounds: muffled far-away rifle shots.
 const DISTANT_BASE: usize = KINDS * VARIANTS;
 const DISTANT_VARIANTS: usize = 4;
@@ -678,6 +678,70 @@ fn synth_rocket(sr: f32, seed: u32) -> Vec<f32> {
     finish(out, sr)
 }
 
+/// A railgun. A needle-thin charge whine snaps into a supersonic crack; under
+/// it a sub-boom drops from 110 to 34 Hz, saturated so its harmonics carry
+/// the weight on small speakers; a detuned plasma "zwoom" dives from a shriek
+/// to a growl; the rails ring like struck steel; a gated electric sizzle
+/// crackles; a falling whoosh of air; and it all rolls away in echoes.
+fn synth_railgun(sr: f32, seed: u32) -> Vec<f32> {
+    let n = (3.4 * sr) as usize;
+    let mut rng = Rng(seed.wrapping_mul(2654435761).max(1));
+    let var = 1.0 + rng.next() * 0.06;
+    // The charge before the discharge, s.
+    let pre = 0.06;
+    let ring_hz = [1187.0, 1763.0, 2491.0, 3329.0, 4410.0];
+    let ring_decay = [0.9, 0.7, 0.5, 0.35, 0.22];
+    let mut ring_ph = [0.0f32; 5];
+    let (a_crack, a_hp, a_rum) = (lp_coef(9000.0, sr), lp_coef(3000.0, sr), lp_coef(160.0, sr));
+    let (mut whine, mut boom_ph, mut dive1, mut dive2) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+    let (mut crack_lp, mut hp_lp, mut air, mut air2, mut rum1, mut rum2, mut gate) = (0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32);
+    let mut out = vec![0.0f32; n];
+    for (i, o) in out.iter_mut().enumerate() {
+        let t = i as f32 / sr;
+        let nz = rng.next();
+        let mut x = 0.0;
+        if t < pre + 0.01 {
+            let k = (t / pre).min(1.0);
+            whine += 600.0 * (5200.0f32 / 600.0).powf(k * k) * var / sr;
+            let env = k * k * (1.0 - ((t - pre) / 0.01).clamp(0.0, 1.0));
+            x += ((whine * TAU).sin() + 0.35 * (whine * 2.0 * TAU).sin()) * env * 0.55;
+        }
+        let td = t - pre;
+        if td >= 0.0 {
+            crack_lp += a_crack * (nz - crack_lp);
+            x += (nz * 0.6 + crack_lp * 0.8) * (-td / 0.0035).exp() * 1.6;
+            boom_ph += (34.0 + 76.0 * (-td / 0.06).exp()) * var / sr;
+            x += ((boom_ph * TAU).sin() * 2.2).tanh() * (-td / 0.45).exp() * (td / 0.004).min(1.0) * 1.3;
+            let fd = (55.0 + 3200.0 * (-td / 0.07).exp()) * var;
+            dive1 += fd / sr;
+            dive2 += fd * 1.007 / sr;
+            let saw = dive1.fract() * 2.0 - 1.0 + dive2.fract() * 2.0 - 1.0;
+            x += (saw * 1.5).tanh() * (-td / 0.35).exp() * (td / 0.002).min(1.0) * 0.3;
+            let wobble = 1.0 + 0.003 * (td * 6.0).sin();
+            for j in 0..5 {
+                ring_ph[j] += ring_hz[j] * var * wobble / sr;
+                x += (ring_ph[j] * TAU).sin() * (-td / ring_decay[j]).exp() * 0.09 / (j as f32 + 1.0).powf(0.3);
+            }
+            if rng.next() > 0.993 {
+                gate = 1.0;
+            }
+            gate *= 0.997;
+            hp_lp += a_hp * (nz - hp_lp);
+            x += (nz - hp_lp) * gate * (-td / 0.5).exp() * 0.45;
+            let a_air = lp_coef(300.0 + 5000.0 * (-td / 0.12).exp(), sr);
+            air += a_air * (nz - air);
+            air2 += a_air * (air - air2);
+            x += air2 * 2.2 * (-td / 0.28).exp();
+            rum1 += a_rum * (nz - rum1);
+            rum2 += a_rum * (rum1 - rum2);
+            x += rum2 * 7.0 * (td / 0.05).min(1.0) * (-td / 0.9).exp() * (1.0 + 0.4 * (td * 6.0).sin());
+        }
+        *o = x;
+    }
+    add_echoes(&mut out, sr, &[(0.16, 0.38), (0.38, 0.26), (0.74, 0.16), (1.3, 0.09)]);
+    finish(out, sr)
+}
+
 /// Sample-bank index for a sound kind and variant.
 fn bank_index(kind: SoundKind, variant: usize) -> usize {
     if variant < VARIANTS { kind as usize * VARIANTS + variant } else { MORE_SWORDS + variant - VARIANTS }
@@ -702,6 +766,7 @@ fn base_gain(kind: SoundKind) -> f32 {
         SoundKind::Splat => 0.36,
         SoundKind::Shotgun => 0.40,
         SoundKind::Flame => 0.42,
+        SoundKind::Railgun => 1.0,
     }
 }
 
@@ -716,6 +781,7 @@ fn heavy_rate(kind: SoundKind) -> Option<f32> {
         SoundKind::Zap => Some(3.0),
         SoundKind::Slam => Some(4.0),
         SoundKind::Thunder => Some(4.0),
+        SoundKind::Railgun => Some(5.0),
         _ => None,
     }
 }
@@ -791,7 +857,8 @@ fn build_bank(sr: f32) -> Vec<Vec<f32>> {
                 13 => synth_thunder(sr, seed),
                 14 => synth_splat(sr, seed),
                 15 => synth_shotgun(sr, seed, v as usize),
-                _ => synth_flame(sr, seed),
+                16 => synth_flame(sr, seed),
+                _ => synth_railgun(sr, seed),
             });
         }
     }
@@ -981,7 +1048,8 @@ fn kind_of(k: usize) -> SoundKind {
         13 => SoundKind::Thunder,
         14 => SoundKind::Splat,
         15 => SoundKind::Shotgun,
-        _ => SoundKind::Flame,
+        16 => SoundKind::Flame,
+        _ => SoundKind::Railgun,
     }
 }
 
@@ -989,7 +1057,7 @@ fn kind_of(k: usize) -> SoundKind {
 pub fn export_bank(dir: &std::path::Path) -> std::io::Result<()> {
     let sr = 48_000.0;
     let bank = build_bank(sr);
-    let names = ["rifle", "sniper", "lmg", "pistol", "sword", "cannon", "explosion", "rocket", "mortar", "punch", "zap", "cleave", "slam", "thunder", "splat", "shotgun", "flame"];
+    let names = ["rifle", "sniper", "lmg", "pistol", "sword", "cannon", "explosion", "rocket", "mortar", "punch", "zap", "cleave", "slam", "thunder", "splat", "shotgun", "flame", "railgun"];
     std::fs::create_dir_all(dir)?;
     for (i, s) in bank.iter().enumerate() {
         let name = if i < DISTANT_BASE {

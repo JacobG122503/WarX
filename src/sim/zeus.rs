@@ -252,6 +252,7 @@ impl World {
                 style: 4,
                 live: false,
                 own: false,
+                lethal: false,
             });
         }
     }

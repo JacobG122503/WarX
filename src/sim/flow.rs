@@ -118,6 +118,11 @@ fn pool() -> &'static rayon::ThreadPool {
     POOL.get_or_init(|| rayon::ThreadPoolBuilder::new().num_threads(2).thread_name(|_| "routes".into()).build().expect("route threads"))
 }
 
+/// Between two enemies, something on its way to one keeps on until the
+/// other is this much nearer, m; if going at least this fast, m/s.
+pub const RIDGE: f32 = 16.0;
+const KEEP_PACE: f32 = 0.5;
+
 /// How much further a field goes than the last troop that follows it,
 /// about a meter each: room to move before the next one is ready.
 const MARGIN: u32 = 80;
@@ -263,6 +268,37 @@ impl FlowFields {
             return UNREACHABLE;
         }
         self.dist[team].get(cy as usize * self.w + cx as usize).copied().unwrap_or(UNREACHABLE)
+    }
+
+    /// `dir` for something going `heading`. Between two enemies, the
+    /// nearest one changes back and forth as they come on, and with it the
+    /// way to go: so on that ridge it keeps on the way it is going until
+    /// the one behind is `RIDGE` m nearer than the one ahead.
+    pub fn dir_on(&self, team: usize, p: Vec2, walls: &Walls, heading: Vec2) -> Option<Vec2> {
+        let d = self.dir(team, p, walls)?;
+        if heading.length_squared() < KEEP_PACE * KEEP_PACE {
+            return Some(d);
+        }
+        let h = heading.normalize();
+        if d.dot(h) >= 0.0 {
+            return Some(d);
+        }
+        // With the ridge x ahead (where the two are 2x apart), the field
+        // `look` ahead is 2x - look above here: kept while x < RIDGE/2.
+        // On the way, no wall.
+        let here = self.dist_at(team, p);
+        if here == UNREACHABLE {
+            return Some(d);
+        }
+        let look = RIDGE * 0.75;
+        let mut ahead = here;
+        for k in 1..=(look / CELL) as i32 {
+            ahead = self.dist_at(team, p + h * (k as f32 * CELL));
+            if ahead == UNREACHABLE {
+                return Some(d);
+            }
+        }
+        if (ahead as f32) < here as f32 + RIDGE - look { Some(h) } else { Some(d) }
     }
 
     /// Direction to walk to get closer to the nearest enemy, if any route exists.

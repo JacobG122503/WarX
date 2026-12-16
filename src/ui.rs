@@ -291,7 +291,10 @@ fn paint_foot_icon(d: &Pen, kind: Kind, tm: &dyn Fn(f32) -> Color32, tmix: &dyn 
     match kind {
         Kind::Heavy => d.bx(-0.72, 0.0, 0.38, 0.63, 0.08, lin(0.06, 0.06, 0.04)),
         Kind::Engineer => d.bx(-0.75, 0.0, 0.32, 0.56, 0.06, lin(0.22, 0.10, 0.04)),
-        Kind::Reaper => d.ell(-0.55, 0.0, 0.75, 0.85, tm(0.45)),
+        Kind::Railgunner => {
+            d.bx(-0.74, 0.0, 0.32, 0.54, 0.06, lin(0.08, 0.085, 0.095));
+            d.bx(-0.82, 0.0, 0.05, 0.34, 0.0, tm(1.8));
+        }
         Kind::Zeus => d.disc(0.0, 0.0, 1.55, Color32::from_rgba_unmultiplied(44, 46, 58, 120)),
         Kind::Flamer => {
             for s in [-1.0, 1.0] {
@@ -305,8 +308,8 @@ fn paint_foot_icon(d: &Pen, kind: Kind, tm: &dyn Fn(f32) -> Color32, tmix: &dyn 
     let body = match kind {
         Kind::Shardbearer => lin(0.50, 0.53, 0.58),
         Kind::Zeus => lin(0.80, 0.78, 0.72),
-        Kind::Reaper => tmix(1.0, [0.10, 0.10, 0.12], 0.55),
         Kind::General => tmix(1.0, [0.11, 0.11, 0.08], 0.35),
+        Kind::SuperRailgunner => lin(0.42, 0.45, 0.50),
         _ => tm(1.0),
     };
     d.disc(0.0, 0.0, 1.0, body);
@@ -323,6 +326,34 @@ fn paint_foot_icon(d: &Pen, kind: Kind, tm: &dyn Fn(f32) -> Color32, tmix: &dyn 
             d.bx(1.2, 0.28, 1.12, 0.07, 0.015, gunmetal);
             d.bx(0.55, 0.28, 0.24, 0.11, 0.02, lin(0.02, 0.02, 0.025));
             d.disc(-0.08, 0.0, 0.46, tmix(0.45, [0.06, 0.08, 0.035], 0.5));
+        }
+        Kind::Railgunner => {
+            // Twin rails with glowing coils, dark helmet, lit visor.
+            let glow = tm(1.8);
+            d.bx(1.2, 0.2, 0.86, 0.05, 0.01, gunmetal);
+            d.bx(1.2, 0.38, 0.86, 0.05, 0.01, gunmetal);
+            for k in 0..4 {
+                d.bx(0.72 + k as f32 * 0.38, 0.29, 0.045, 0.12, 0.0, glow);
+            }
+            d.bx(0.32, 0.29, 0.27, 0.18, 0.03, lin(0.06, 0.065, 0.075));
+            d.disc(-0.05, 0.0, 0.47, tmix(0.4, [0.10, 0.11, 0.12], 0.6));
+            d.bx(0.27, 0.0, 0.05, 0.22, 0.0, tm(2.0));
+        }
+        Kind::SuperRailgunner => {
+            // Steel robot: striped shoulder plates, railgun arm, squat head, lit eye.
+            let glow = tm(1.8);
+            for s in [-1.0, 1.0] {
+                d.bx(-0.05, 0.7 * s, 0.4, 0.28, 0.06, lin(0.34, 0.36, 0.40));
+                d.bx(-0.1, 0.7 * s, 0.26, 0.05, 0.0, tm(1.0));
+            }
+            d.bx(1.3, 0.52, 0.86, 0.06, 0.01, gunmetal);
+            d.bx(1.3, 0.74, 0.86, 0.06, 0.01, gunmetal);
+            for k in 0..4 {
+                d.bx(0.95 + k as f32 * 0.4, 0.63, 0.05, 0.14, 0.0, glow);
+            }
+            d.bx(0.45, 0.63, 0.34, 0.24, 0.04, lin(0.22, 0.23, 0.26));
+            d.bx(0.05, 0.0, 0.38, 0.35, 0.08, lin(0.55, 0.58, 0.63));
+            d.bx(0.33, 0.0, 0.05, 0.2, 0.0, tm(2.0));
         }
         Kind::Swordsman => {
             // Sword held out to the right, shield on the left, plumed helmet.
@@ -401,22 +432,6 @@ fn paint_foot_icon(d: &Pen, kind: Kind, tm: &dyn Fn(f32) -> Color32, tmix: &dyn 
             d.ring(-0.02, 0.0, 0.45, 0.05, tm(0.35));
             d.arc(-0.02, 0.0, 0.36, -1.35, 1.35, 0.14, lin(1.0, 0.75, 0.2));
             d.line(&[(-0.1, 0.0), (-0.55, 0.0)], 0.12, tm(0.5));
-        }
-        Kind::Reaper => {
-            // Whip-blade coiled at rest, shoulder pads, angular helm with a lit slit.
-            let pts: Vec<(f32, f32)> = (0..=7)
-                .map(|k| {
-                    let t = k as f32 / 7.0;
-                    let a = -0.3 + 2.6 * t * t;
-                    (0.35 + 0.9 * t * a.cos(), 0.6 + 0.9 * t * a.sin())
-                })
-                .collect();
-            d.line(&pts, 0.1, lin(0.78, 0.80, 0.86));
-            for s in [-1.0, 1.0] {
-                d.ell(0.0, 0.62 * s, 0.39, 0.3, lin(0.12, 0.12, 0.14));
-            }
-            d.poly(&[(0.42, 0.0), (0.2, 0.42), (-0.3, 0.42), (-0.55, 0.0), (-0.3, -0.42), (0.2, -0.42)], lin(0.09, 0.09, 0.11));
-            d.bx(0.2, 0.0, 0.06, 0.24, 0.0, tm(1.6));
         }
         Kind::Shardbearer => {
             // Greatsword held out to the right, pauldrons, tabard, visor.
@@ -1147,10 +1162,10 @@ fn troop_subtitle(kind: Kind) -> String {
         format!("HP {}  ·  changes hands", fmt_num(s.hp as usize))
     } else if kind == Kind::Flash {
         format!("HP {}  ·  Mach {:.0}  ·  heals {}/s", s.hp as i32, s.speed / 343.0, s.regen as i32)
-    } else if kind == Kind::Reaper {
-        format!("HP {}  ·  leaps  ·  {:.1} m/s", s.hp as i32, s.speed)
     } else if kind == Kind::Zeus {
         format!("HP {}  ·  {} m  ·  calls storms", s.hp as i32, s.range as i32)
+    } else if kind.kills_outright() {
+        format!("HP {}  ·  {} m  ·  one-hit kills", fmt_num(s.hp as usize), s.range as i32)
     } else if kind == Kind::Shardbearer {
         format!("HP {}  ·  cuts walls", s.hp as i32)
     } else if kind == Kind::Scout {

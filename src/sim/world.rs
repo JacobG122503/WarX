@@ -49,8 +49,6 @@ pub const F_ENGAGED: u8 = 8;
 pub const F_ERASED: u8 = 16;
 /// Ranged unit dug in behind sandbags: holds position instead of advancing.
 pub const F_HOLD: u8 = 32;
-/// Airborne (Reaper grav-boot leap); also drawn by the renderer.
-pub const F_AIR: u8 = 64;
 /// An enemy is close enough for a marching block to break up and fight.
 pub const F_CONTACT: u8 = 128;
 
@@ -328,8 +326,6 @@ pub const TASK_REPAIR_CELL: u8 = 2;
 pub const TASK_REBUILD: u8 = 11;
 pub const TASK_BUILD_SANDBAG: u8 = 3;
 pub const TASK_BUILD_WALL: u8 = 4;
-/// Reaper mid-leap toward `target`.
-pub const TASK_LEAP: u8 = 5;
 /// Shardbearer lunging at `target`.
 pub const TASK_LUNGE: u8 = 6;
 /// Bomber setting off the vest this tick / vest already gone off.
@@ -360,13 +356,14 @@ pub fn muzzle_offset(kind: Kind) -> (f32, f32) {
         Kind::Heavy => (1.75, 0.25),
         Kind::Medic | Kind::Scout => (0.95, 0.28),
         Kind::General => (1.05, 0.3),
+        Kind::Railgunner => (2.05, 0.29),
+        Kind::SuperRailgunner => (2.15, 0.63),
         Kind::Tank => (1.95, 0.0),
         Kind::Rocket => (1.7, 0.45),
         Kind::Engineer => (1.1, 0.28),
         Kind::MgNest => (1.3, 0.0),
         Kind::MortarNest => (0.6, 0.0),
         Kind::Flash => (0.9, 0.3),
-        Kind::Reaper => (2.0, 0.6),
         Kind::Shardbearer => (2.0, 0.5),
         Kind::Zeus => (1.2, 0.7),
         Kind::Shotgunner => (1.6, 0.3),
@@ -414,6 +411,8 @@ pub enum SoundKind {
     Shotgun = 15,
     /// A gout of flame.
     Flame = 16,
+    /// A railgun's discharge.
+    Railgun = 17,
 }
 
 /// Something audible happened at `pos` (drained by the audio system each frame).
@@ -426,6 +425,9 @@ pub struct SoundEvent {
 }
 
 const MAX_SOUND_EVENTS: usize = 100_000;
+
+/// Damage that kills anything: a railgun slug that hits.
+const LETHAL: f32 = 1.0e9;
 
 /// Steps at least this long are ordinary ones, s (see `World::grain`).
 const FULL_STEP: f32 = 0.01;
@@ -440,6 +442,7 @@ fn attack_sound(kind: Kind) -> SoundKind {
         Kind::Heavy => SoundKind::Lmg,
         Kind::Medic | Kind::Scout => SoundKind::Pistol,
         Kind::General => SoundKind::Sniper,
+        Kind::Railgunner | Kind::SuperRailgunner => SoundKind::Railgun,
         Kind::Swordsman => SoundKind::Clash,
         Kind::Infantry => SoundKind::Rifle,
         Kind::Tank => SoundKind::Cannon,
@@ -448,7 +451,6 @@ fn attack_sound(kind: Kind) -> SoundKind {
         Kind::MgNest | Kind::MgTruck => SoundKind::Lmg,
         Kind::Engineer => SoundKind::Pistol,
         Kind::Flash => SoundKind::Punch,
-        Kind::Reaper => SoundKind::Clash,
         Kind::Shardbearer => SoundKind::Cleave,
         Kind::Zeus => SoundKind::Thunder,
         Kind::Shotgunner => SoundKind::Shotgun,
@@ -484,8 +486,6 @@ enum Ev {
     Lightning { shooter: u32, target: u32, at: Vec2 },
     /// Speedster lightning trail from a step of movement.
     Streak { from: Vec2, to: Vec2, team: u8 },
-    /// Reaper landing from a leap.
-    Slam { pos: Vec2, team: u8 },
     /// Zeus: a thrown bolt, a storm, a thunderclap, a trip by lightning.
     Thunderbolt { shooter: u32, target: u32, at: Vec2 },
     Storm { pos: Vec2, team: u8 },
@@ -497,14 +497,6 @@ enum Ev {
     Unload { carrier: u32, count: u32 },
     Board { carrier: u32, troop: u32 },
 }
-
-/// Reaper grav-boot leap tuning.
-const LEAP_MIN: f32 = 10.0;
-const LEAP_MAX: f32 = 70.0;
-const LEAP_SPEED: f32 = 55.0;
-const LEAP_COOLDOWN: f32 = 6.0;
-const SLAM_RADIUS: f32 = 3.0;
-const SLAM_DMG: f32 = 90.0;
 
 /// What kind of blow a hit is; decides what can evade it.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -532,9 +524,6 @@ const LUNGE_MAX: f32 = 18.0;
 const LUNGE_SPEED: f32 = 24.0;
 const LUNGE_COOLDOWN: f32 = 2.5;
 
-/// Reaper's pulse shield turns most bullets and shrapnel, but not blades.
-const PULSE_SHIELD: f32 = 0.7;
-
 /// Flash tuning (see think_flash).
 /// He sees bullets in slow motion; by the time one arrives he is somewhere else.
 const FLASH_DODGE: f32 = 0.995;
@@ -556,6 +545,18 @@ fn blood(team: u8, k: f32, a: f32) -> [f32; 4] {
 }
 
 /// A team's color pushed bright for HDR lightning (speedsters each have their own).
+/// How bright a railgun's flashes and sparks are: in full when a few fire,
+/// dimmer the more beams are about, or hundreds would light up a white wall.
+fn rail_calm(fx: &Fx) -> f32 {
+    (60.0 / fx.beams.len().max(60) as f32).powf(0.5)
+}
+
+/// A railgun's light: the team's color, burning bright.
+fn rail_color(team: u8) -> [f32; 3] {
+    let c = TEAM_COLORS[team as usize];
+    [c[0] * 5.0 + 0.15, c[1] * 5.0 + 0.15, c[2] * 5.0 + 0.15]
+}
+
 fn team_lightning(team: u8) -> [f32; 3] {
     let c = TEAM_COLORS[team as usize];
     [c[0] * 4.0 + 0.6, c[1] * 4.0 + 0.6, c[2] * 4.0 + 0.6]
@@ -1305,7 +1306,7 @@ impl World {
                 u.target = NONE;
                 u.retarget = 0.0;
                 u.task = TASK_NONE;
-                u.flags &= !(F_HOLD | F_AIR);
+                u.flags &= !F_HOLD;
                 u.intel = 0;
                 u.heard = 0;
                 n += 1;
@@ -2081,10 +2082,6 @@ impl World {
             Ev::Sighted { team, enemy, pos, by } => self.note_sighting(team, enemy, pos, by),
             Ev::Unload { carrier, count } => self.unload(carrier as usize, count),
             Ev::Board { carrier, troop } => self.board(carrier as usize, troop as usize),
-            Ev::Slam { pos, team } => {
-                self.sound(pos, SoundKind::Slam);
-                self.blast(pos, SLAM_RADIUS, SLAM_DMG, team, 0.2, NONE, Hit::Ranged);
-            }
             Ev::Streak { from, to, team } => {
                 if self.tracers.len() < MAX_TRACERS {
                     self.tracers.push(Tracer {
@@ -2105,6 +2102,7 @@ impl World {
                         style: 3,
                         live: false,
                         own: false,
+                        lethal: false,
                     });
                 }
             }
@@ -2430,6 +2428,107 @@ impl World {
         }
     }
 
+    /// A railgun slug arriving: the beam it leaves hanging in the air, and
+    /// where it hits a small flash, a shockwave, a few sparks and a scorch
+    /// mark, with ionized motes drifting off the length of the beam. (No
+    /// blast at the gun: only where it hits.)
+    fn rail_impact(&mut self, tr: &Tracer, dir: Vec2) {
+        let big = tr.width / 0.13;
+        let calm = rail_calm(&self.fx);
+        let [r, g, b] = tr.color.map(|c| c * calm);
+        // Many at once: shorter beams, fewer sparks, no motes.
+        let busy = self.fx.beams.len() > 200;
+        let life = if busy { 0.4 } else { 0.9 } * big.sqrt();
+        self.fx.beam(super::fx::Beam {
+            from: tr.from,
+            to: tr.to,
+            life,
+            max_life: life,
+            width: tr.width,
+            color: tr.color,
+            seed: self.rng.f32(),
+        });
+        self.fx.spawn(Particle {
+            pos: tr.to,
+            vel: Vec2::ZERO,
+            life: 0.2,
+            max_life: 0.2,
+            size: 0.4 * big,
+            grow: 1.2 * big,
+            drag: 0.0,
+            color: [r * 0.15 + 0.1 * calm, g * 0.15 + 0.1 * calm, b * 0.15 + 0.1 * calm, 1.0],
+            kind: PKind::Glow,
+        });
+        for &(life, grow, k) in if busy { &[(0.3, 12.0, 0.15)][..] } else { &[(0.3, 12.0, 0.22)] } {
+            self.fx.spawn(Particle {
+                pos: tr.to,
+                vel: Vec2::ZERO,
+                life,
+                max_life: life,
+                size: 0.3 * big,
+                grow: grow * big,
+                drag: 0.0,
+                color: [r * k, g * k, b * k, 1.0],
+                kind: PKind::Ring,
+            });
+        }
+        let side = dir.perp();
+        let sparks = if busy { 2.0 } else { 5.0 };
+        for _ in 0..(sparks * big * self.grain.max(0.5)) as usize {
+            let v = (-dir * rr(&mut self.rng, -0.6, 1.0) + side * rr(&mut self.rng, -1.2, 1.2)).normalize_or_zero() * rr(&mut self.rng, 3.0, 10.0);
+            let hot = rr(&mut self.rng, 0.0, 0.4) * calm;
+            self.fx.spawn(Particle {
+                pos: tr.to,
+                vel: v,
+                life: rr(&mut self.rng, 0.15, 0.45),
+                max_life: 0.45,
+                size: rr(&mut self.rng, 0.06, 0.12) * big,
+                grow: -0.15,
+                drag: 3.5,
+                color: [r + hot, g + hot, b + hot, 1.0],
+                kind: PKind::Spark,
+            });
+        }
+        self.fx.spawn(Particle {
+            pos: tr.to,
+            vel: -dir * 1.0,
+            life: 1.0,
+            max_life: 1.0,
+            size: 0.5 * big,
+            grow: 1.0,
+            drag: 1.5,
+            color: [0.55, 0.56, 0.6, 0.22],
+            kind: PKind::Smoke,
+        });
+        self.fx.decal(Decal {
+            pos: tr.to,
+            size: rr(&mut self.rng, 0.9, 1.3) * big,
+            rot: self.rng.f32() * 6.28,
+            color: [0.10, 0.09, 0.09, 0.55],
+            kind: 2,
+            seed: self.rng.f32(),
+        });
+        if busy {
+            return;
+        }
+        let len = tr.from.distance(tr.to);
+        for _ in 0..((len / 6.0) * self.grain.max(0.5)) as usize {
+            let at = tr.from.lerp(tr.to, self.rng.f32());
+            let out = side * rr(&mut self.rng, -1.0, 1.0);
+            self.fx.spawn(Particle {
+                pos: at + out * 0.3 * big,
+                vel: out * rr(&mut self.rng, 1.0, 3.5) + dir * rr(&mut self.rng, 0.0, 1.5),
+                life: rr(&mut self.rng, 0.4, 1.1),
+                max_life: 1.1,
+                size: rr(&mut self.rng, 0.06, 0.14) * big,
+                grow: -0.05,
+                drag: 1.2,
+                color: [r * 0.6 + 0.2, g * 0.6 + 0.2, b * 0.6 + 0.2, 1.0],
+                kind: PKind::Spark,
+            });
+        }
+    }
+
     /// Send a shot on its way, with everything there is to see of it.
     fn launch(&mut self, su: &Unit, from: Vec2, shot: Shot) {
         let st = su.kind.stats();
@@ -2446,6 +2545,9 @@ impl World {
             Kind::MortarNest | Kind::MortarTruck => (0.24, [3.0, 2.2, 1.3], 0.5),
             Kind::MgNest | Kind::MgTruck => (0.075, [2.8, 1.45, 0.5], 6.0),
             Kind::Sniper => (0.10, [4.2, 3.2, 1.9], 16.0),
+            Kind::Railgunner => (0.13, rail_color(su.team), 0.0),
+            // The Super Railgunner's gun is the same gun.
+            Kind::SuperRailgunner => (0.13, rail_color(su.team), 0.0),
             Kind::Heavy => (0.075, [2.8, 1.45, 0.5], 6.0),
             Kind::Medic | Kind::Scout => (0.05, [1.8, 1.5, 0.9], 4.0),
             _ => (0.06, [2.3, 1.7, 0.85], 5.0),
@@ -2470,6 +2572,7 @@ impl World {
                 style,
                 live,
                 own: self.by_player,
+                lethal: su.kind.kills_outright(),
             });
         }
         if matches!(su.kind, Kind::Rocket | Kind::MortarNest | Kind::MortarTruck) {
@@ -2644,6 +2747,7 @@ impl World {
                     style: 0,
                     live: false,
                     own: self.by_player,
+                    lethal: false,
                 });
             }
         }
@@ -2834,6 +2938,7 @@ impl World {
                 style: 3,
                 live: false,
                 own: false,
+                lethal: false,
             });
         }
         self.sound(at, SoundKind::Zap);
@@ -2872,31 +2977,15 @@ impl World {
         }
         let evade = match (victim, hit) {
             (Kind::Flash, Hit::Ranged | Hit::Vest | Hit::Melee | Hit::Soul) => FLASH_DODGE,
-            (Kind::Reaper, Hit::Ranged | Hit::Vest) => PULSE_SHIELD,
             _ => 0.0,
         };
         if evade > 0.0 && self.rng.f32() < evade {
             // Avoided. Now and then show it (every time would bury the unit in
-            // glow under heavy fire): a flicker where the speedster was, or a
-            // ripple across the pulse shield.
+            // glow under heavy fire): a flicker where the speedster was.
             if self.rng.f32() > 0.04 {
                 return;
             }
             let u = &self.units[t];
-            if victim == Kind::Reaper {
-                self.fx.spawn(Particle {
-                    pos: u.pos,
-                    vel: Vec2::ZERO,
-                    life: 0.18,
-                    max_life: 0.18,
-                    size: 0.9,
-                    grow: 1.2,
-                    drag: 0.0,
-                    color: [0.5, 1.0, 2.2, 0.8],
-                    kind: PKind::Ring,
-                });
-                return;
-            }
             let c = team_lightning(u.team);
             self.fx.spawn(Particle {
                 pos: u.pos,
@@ -3073,6 +3162,9 @@ impl World {
                 let tr = trs.swap_remove(i);
                 self.by_player = tr.own;
                 let dir = (tr.to - tr.from).normalize_or_zero();
+                if tr.lethal {
+                    self.rail_impact(&tr, dir);
+                }
                 if tr.style < 3 && !tr.scout {
                     self.under_fire(tr.to, NEAR_MISS, tr.team);
                     if tr.splash <= 0.0 {
@@ -3086,7 +3178,8 @@ impl World {
                 } else if tr.target != NONE {
                     let t = tr.target as usize;
                     if t < self.units.len() && self.units[t].hp > 0.0 {
-                        self.damage_unit(t, tr.dmg, tr.team, dir, Hit::Ranged);
+                        let dmg = if tr.lethal { LETHAL } else { tr.dmg };
+                        self.damage_unit(t, dmg, tr.team, dir, Hit::Ranged);
                     }
                 } else if tr.wall != NONE {
                     let t = super::Tile::from_u8(self.walls.tile[tr.wall as usize]);
@@ -3668,52 +3761,6 @@ fn shard_lunge(c: &Ctx, u: &Unit, n: &mut Unit) {
         n.task = TASK_LUNGE;
         n.special = LUNGE_COOLDOWN;
     }
-}
-
-/// Reaper grav-boot leap. Starts one when a target is 10-70 m out and the boots
-/// are charged; while airborne flies straight at the target over walls and
-/// troops, then lands with a shockwave. Returns true while it owns movement.
-fn reaper_leap(i: usize, c: &Ctx, n: &mut Unit, ev: &mut Vec<Ev>) -> bool {
-    let u = &c.units[i];
-    let s = u.kind.stats();
-    n.special -= c.dt;
-    let tgt = n.target;
-    let enemy = c.units.get(tgt as usize).filter(|t| tgt != NONE && t.team != u.team && t.hp > 0.0);
-    if n.task != TASK_LEAP {
-        let Some(tu) = enemy else { return false };
-        let d = tu.pos.distance(u.pos);
-        if n.special > 0.0 || !(LEAP_MIN..=LEAP_MAX).contains(&d) {
-            return false;
-        }
-        n.task = TASK_LEAP;
-        n.special = LEAP_COOLDOWN;
-        n.flags |= F_AIR;
-    }
-    // Airborne. Land on the target, or where we are if it died mid-flight.
-    let land = |n: &mut Unit, ev: &mut Vec<Ev>| {
-        n.task = TASK_NONE;
-        n.flags &= !F_AIR;
-        n.vel *= 0.2;
-        ev.push(Ev::Slam { pos: n.pos, team: u.team });
-    };
-    let Some(tu) = enemy else {
-        land(n, ev);
-        return true;
-    };
-    let delta = tu.pos - u.pos;
-    let d = delta.length().max(1e-4);
-    let dirv = delta / d;
-    n.dir = dirv;
-    let stop = s.range * 0.6 + s.radius + tu.kind.stats().radius;
-    let step = (LEAP_SPEED * c.dt).min((d - stop).max(0.0));
-    let lim = s.radius;
-    n.pos = (u.pos + dirv * step).clamp(Vec2::splat(lim), Vec2::splat(c.walls.size() - lim));
-    n.vel = dirv * LEAP_SPEED;
-    if d - step <= stop + 0.05 {
-        land(n, ev);
-        n.cooldown = 0.0;
-    }
-    true
 }
 
 /// The speedster. Too fast for flow fields, collisions or walls: he runs
@@ -4684,6 +4731,12 @@ fn think(i: usize, c: &Ctx, ev: &mut Vec<Ev>) -> Unit {
                     n.flags |= F_LOS;
                     if c.units[j as usize].kind != Kind::Scout {
                         learn(&mut n, 1 << c.units[j as usize].team);
+                        // A flanker in sight of the enemy has found its fight:
+                        // going on round, it lost sight of them, turned back
+                        // to them, and round again, back and forth.
+                        if n.role == ROLE_FLANK {
+                            n.role = ROLE_FLANKED;
+                        }
                     }
                 } else {
                     n.flags &= !F_LOS;
@@ -4729,9 +4782,6 @@ fn think(i: usize, c: &Ctx, ev: &mut Vec<Ev>) -> Unit {
     if tactics::suppresses(u.kind) && tgt != NONE && c.units[tgt as usize].team != u.team && n.flags & F_LOS != 0 {
         n.aim = c.units[tgt as usize].pos;
     }
-    if u.kind == Kind::Reaper && squad.is_none() && reaper_leap(i, c, &mut n, ev) {
-        return n;
-    }
     if u.kind == Kind::Shardbearer && squad.is_none() {
         shard_lunge(c, u, &mut n);
     }
@@ -4763,7 +4813,7 @@ fn think(i: usize, c: &Ctx, ev: &mut Vec<Ev>) -> Unit {
     // Everything from here on goes by what this troop knows.
     let known = n.known() & foes;
     let way = c.flow.way(team, known, foes, u.pos);
-    let route = |p: Vec2| way.and_then(|w| c.flow.dir(w, p, c.walls));
+    let route = |p: Vec2| way.and_then(|w| c.flow.dir_on(w, p, c.walls, u.vel));
     let fd = way.map_or(UNREACHABLE, |w| c.flow.dist_at(w, u.pos));
     // Knowing nothing better: where a scout last saw the enemy.
     let sight = sight_way(c, u, known);
@@ -5424,14 +5474,38 @@ mod tests {
     }
 
     #[test]
-    fn reaper_leaps_onto_distant_target() {
-        let mut w = World::new();
-        assert!(w.spawn(Kind::Reaper, 0, Vec2::new(200.0, 300.0), Vec2::X));
-        assert!(w.spawn(Kind::Heavy, 1, Vec2::new(250.0, 300.0), -Vec2::X));
-        run(&mut w, 1.2);
-        let r = w.units.iter().find(|u| u.kind == Kind::Reaper).unwrap();
-        // Walking at 8 m/s he'd cover under 10 m; the leap covers ~45 m.
-        assert!(r.pos.x > 240.0, "reaper x {}", r.pos.x);
+    fn railgun_slugs_kill_whatever_they_hit_in_one() {
+        for shooter in [Kind::Railgunner, Kind::SuperRailgunner] {
+            for target in [Kind::Tank, Kind::SuperRailgunner, Kind::Shardbearer, Kind::Heavy] {
+                let mut w = World::new();
+                assert!(w.spawn(shooter, 0, Vec2::new(200.0, 300.0), Vec2::X));
+                assert!(w.spawn(target, 1, Vec2::new(230.0, 300.0), -Vec2::X));
+                // The target may shoot back with a railgun of its own.
+                w.units[0].hp = f32::INFINITY;
+                let full = target.stats().hp;
+                let dt = 1.0 / 60.0;
+                let mut dead = false;
+                for _ in 0..(20.0 / dt) as usize {
+                    w.step(dt);
+                    match w.units.iter().find(|u| u.team == 1) {
+                        Some(t) => assert!(t.hp >= full, "{shooter:?} left a {target:?} hurt at {} hp", t.hp),
+                        None => {
+                            dead = true;
+                            break;
+                        }
+                    }
+                }
+                assert!(dead, "{shooter:?} never killed the {target:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn super_railgunner_is_a_special_with_three_tanks_of_hull() {
+        assert_eq!(Kind::SuperRailgunner.stats().hp, 3.0 * Kind::Tank.stats().hp);
+        assert!(Kind::SuperRailgunner.is_special() && !Kind::Railgunner.is_special());
+        assert_eq!(Kind::Railgunner.stats().hp, Kind::Infantry.stats().hp);
+        assert_eq!(Kind::Railgunner.stats().range, Kind::Infantry.stats().range);
     }
 
     #[test]

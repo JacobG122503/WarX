@@ -116,6 +116,14 @@ pub(super) fn dislike(c: &Ctx, u: &Unit, o: &Unit) -> f32 {
                 1.5
             }
         }
+        // A round that kills anything is wasted on a rifleman.
+        Kind::Railgunner | Kind::SuperRailgunner => {
+            if o.kind.stats().hp >= 240.0 {
+                1.0
+            } else {
+                1.8
+            }
+        }
         Kind::MortarNest | Kind::MortarTruck => {
             if o.kind.is_static() {
                 1.0

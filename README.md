@@ -179,6 +179,7 @@ their way and stop at walls.
 | Flamethrower | Flamethrower | | | |
 | Troop Carrier | Let the troops out | | | |
 | Sniper | Rifle | Scope on / off: look further toward the cursor | | |
+| Railgunner, Super Railgunner | Railgun | | | |
 | Swordsman | Sword | | | |
 | Medic | Pistol | Hold: heal a friend within 6 m | | |
 | General | .50 pistol: one shot kills a soldier | | | |
@@ -189,7 +190,6 @@ their way and stop at walls.
 | MG Truck, MG Nest | Machine gun | | | |
 | Mortar Truck, Mortar Nest | A shell on the spot you point at. The truck has to stand still | | | |
 | Flash | Blitz: dash from enemy to enemy, punching | Lightning | Infinite mass punch | Flashtime on / off |
-| Reaper | Whip-blade | Leap up to 70 m, over walls | | |
 | Shardbearer | Shardblade, which also cuts walls | Lunge | | |
 | Zeus | Thunderbolt | Storm | Thunderclap | Ride the lightning up to 120 m |
 
@@ -250,6 +250,13 @@ Presets are stored in `~/Library/Application Support/WarX/presets/`.
 
 - **Infantry**: rifleman, medium range.
 - **Sniper**: 120 m range and heavy hits. Slow to reload and fragile.
+- **Railgunner**: a rifleman's range and health, with a railgun. Every slug that hits kills,
+  whatever it hits: a tank, a hero, another railgunner. Slow to reload and hits about two shots in
+  three; one Flash dodges still counts as a miss. Against a wall it does no more than a heavy
+  round. Saves its shots for big targets when it has a choice. Each shot leaves a beam in the
+  team's color: a white-hot core wound round by a double helix that uncoils and breaks into motes
+  as it fades, with a shockwave at both ends and a spray of sparks where it lands. It sounds like
+  a charge whine snapping into a crack and a deep boom, with the rails ringing after.
 - **Swordsman**: armored, fast melee charger.
 - **Heavy**: LMG gunner that fires 8-round bursts. Slow and armored.
 - **Shotgunner**: closes in to fire a spread of 9 pellets, each hitting the first enemy in its way. Up close
@@ -339,10 +346,6 @@ Trucks have light armor, can't break through walls and are slowed by barbed wire
   fire, and heals 20 HP/s. Only another speedster can't be dodged. His lightning is his team's
   color. Every punch also hits up to two more enemies within reach. A few hundred riflemen
   can't bring him down, but a big enough army can.
-- **Reaper**: an augmented duelist in heavy armor, inspired by Red Rising. His whip-blade sweeps
-  up to 3 enemies per strike. Grav boots launch him over walls and troops onto targets 10–70 m
-  away, and he lands with a shockwave. His pulse shield turns 70% of bullets and shrapnel, but
-  not blades, so swordsmen are his weakness.
 - **Shardbearer**: a knight in powered plate, inspired by the Stormlight Archive.
   - **The plate:** charged plate is weightless to its wearer and boosts strength and speed. He
     sprints at 8.5 m/s, tramples barbed wire, and lunges 4–18 m to arrive swinging. The plate
@@ -362,6 +365,9 @@ Trucks have light armor, can't break through walls and are slowed by barbed wire
   - **Weaknesses:** 5000 HP, armor and fast healing still give way to a couple of hundred rocket
     soldiers, or a much bigger rifle army.
     Lightning only heals him, and a Shardblade wounds him without taking his soul.
+- **Super Railgunner**: a steel war robot carrying the Railgunner's railgun, with three times a
+  tank's health (6600 HP). Rifles, rockets and shells take a long time to wear him down. A single
+  railgun slug still kills him.
 
 All specials are click-only, with no hotkey.
 

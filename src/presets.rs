@@ -18,6 +18,8 @@
 //! after `garrison`, neither has squads, and version 3 ends after those.
 //! Version 5 has a list of forts at the end, which no longer means anything.
 //! Before version 7 the battlefield is the whole map and there are no mines.
+//! Before version 8 troop type 11 is the Reaper, since taken out of the game:
+//! those troops are left out.
 
 use crate::sim::world::{Unit, EMPTY_GARRISON};
 use crate::sim::squads::Squad;
@@ -29,9 +31,9 @@ use std::io;
 use std::path::PathBuf;
 
 const MAGIC: &[u8; 4] = b"WARX";
-const VERSION: u32 = 7;
+const VERSION: u32 = 8;
 /// Bytes per unit, by version.
-const UNIT_SIZE: [usize; 7] = [18, 19, 32, 32, 32, 32, 32];
+const UNIT_SIZE: [usize; 8] = [18, 19, 32, 32, 32, 32, 32, 32];
 const SQUAD_SIZE: usize = 42;
 const EXT: &str = "warx";
 
@@ -147,6 +149,17 @@ pub fn save(name: &str, world: &World) -> io::Result<()> {
     fs::rename(tmp, path)
 }
 
+/// The troop type stored as `id` by a file of `version`; None for one taken
+/// out of the game.
+fn kind_of(version: u32, id: u8) -> io::Result<Option<Kind>> {
+    /// The Reaper's id before version 8.
+    const REAPER: u8 = 11;
+    if version < 8 && id == REAPER {
+        return Ok(None);
+    }
+    Kind::from_u8(id).map(Some).ok_or_else(|| bad("unknown troop type"))
+}
+
 fn bad(msg: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, msg.to_string())
 }
@@ -183,10 +196,10 @@ pub fn load(name: &str, world: &mut World) -> io::Result<usize> {
         let b = take(rec)?;
         let pos = Vec2::new(f32_of(&b[0..4]), f32_of(&b[4..8]));
         let dir = Vec2::new(f32_of(&b[8..12]), f32_of(&b[12..16]));
-        let garrison = if rec > 18 { b[18] } else { EMPTY_GARRISON };
+        let garrison = if rec > 18 && kind_of(version, b[18]).is_ok_and(|k| k.is_some()) { b[18] } else { EMPTY_GARRISON };
         let (orders, squad, slot) =
             if rec > 19 { (b[19], u32_of(&b[20..24]), vec_of(&b[24..32])) } else { (1, NONE, Vec2::ZERO) };
-        let kind = Kind::from_u8(b[17]).ok_or_else(|| bad("unknown troop type"))?;
+        let kind = kind_of(version, b[17])?;
         units.push((pos, dir, b[16], kind, garrison, orders, squad, slot));
     }
     let tiles = take(w * w)?.to_vec();
@@ -198,7 +211,7 @@ pub fn load(name: &str, world: &mut World) -> io::Result<usize> {
                 return Err(bad("unknown team"));
             }
             squads.push(Squad {
-                kind: Kind::from_u8(b[40]).ok_or_else(|| bad("unknown troop type"))?,
+                kind: kind_of(version, b[40])?.unwrap_or(Kind::Infantry),
                 team: b[41],
                 group: u32_of(&b[0..4]),
                 pos: vec_of(&b[4..12]),
@@ -250,6 +263,7 @@ pub fn load(name: &str, world: &mut World) -> io::Result<usize> {
     let mut placed = 0;
     world.squads = squads;
     for (i, (pos, dir, team, kind, garrison, orders, squad, slot)) in units.into_iter().enumerate() {
+        let Some(kind) = kind else { continue };
         if world.spawn(kind, team, pos, dir) {
             let u = world.units.last_mut().unwrap();
             u.omni = orders & 1 != 0 && kind != Kind::Scout;
@@ -356,5 +370,29 @@ mod tests {
         assert_eq!(w.walls.tile, w2.walls.tile);
         delete("Test Layout").unwrap();
         assert!(!exists("Test Layout"));
+    }
+    /// Id 11 was the Reaper before version 8 and is the Super Railgunner
+    /// since: an old file's Reapers are left out, not turned into robots.
+    #[test]
+    fn old_reapers_are_left_out() {
+        let mut w = World::new();
+        assert!(w.spawn(Kind::Infantry, 0, Vec2::new(100.0, 100.0), Vec2::X));
+        assert!(w.spawn(Kind::SuperRailgunner, 0, Vec2::new(110.0, 100.0), Vec2::X));
+        assert!(w.spawn(Kind::Barracks, 1, Vec2::new(200.0, 200.0), Vec2::X));
+        w.units[2].garrison = Kind::SuperRailgunner as u8;
+        save("Reaper Era", &w).unwrap();
+        let mut now = World::new();
+        assert_eq!(load("Reaper Era", &mut now).unwrap(), 3);
+        assert_eq!(now.units[1].kind, Kind::SuperRailgunner);
+        assert_eq!(now.units[2].garrison, Kind::SuperRailgunner as u8);
+        // The same file stamped version 7.
+        let mut bytes = fs::read(path_for("Reaper Era")).unwrap();
+        bytes[4..8].copy_from_slice(&7u32.to_le_bytes());
+        fs::write(path_for("Reaper Era"), bytes).unwrap();
+        let mut old = World::new();
+        assert_eq!(load("Reaper Era", &mut old).unwrap(), 2);
+        assert_eq!(old.units.iter().map(|u| u.kind).collect::<Vec<_>>(), [Kind::Infantry, Kind::Barracks]);
+        assert_eq!(old.units[1].garrison, EMPTY_GARRISON);
+        delete("Reaper Era").unwrap();
     }
 }

@@ -78,6 +78,7 @@ pub fn abilities(kind: Kind) -> &'static [(Button, &'static str)] {
         Kind::Carrier => &[(Fire, "Let them out")],
         Kind::Medic => &[(Fire, "Pistol"), (Alt, "Heal")],
         Kind::General => &[(Fire, ".50 pistol")],
+        Kind::Railgunner | Kind::SuperRailgunner => &[(Fire, "Railgun")],
         Kind::Scout => &[(Fire, "Pistol"), (Alt, "Binoculars")],
         Kind::Rocket => &[(Fire, "Rocket")],
         Kind::Engineer => &[(Fire, "Pistol"), (Alt, "Repair"), (Q, "Sandbags"), (F, "Wall")],
@@ -85,7 +86,6 @@ pub fn abilities(kind: Kind) -> &'static [(Button, &'static str)] {
         Kind::Tank => &[(Fire, "Cannon")],
         Kind::MortarNest | Kind::MortarTruck => &[(Fire, "Mortar")],
         Kind::Flash => &[(Fire, "Blitz"), (Alt, "Lightning"), (Q, "Infinite mass punch"), (F, "Flashtime")],
-        Kind::Reaper => &[(Fire, "Whip-blade"), (Alt, "Grav-boot leap")],
         Kind::Shardbearer => &[(Fire, "Shardblade"), (Alt, "Lunge")],
         Kind::Zeus => &[(Fire, "Thunderbolt"), (Alt, "Storm"), (Q, "Thunderclap"), (F, "Ride the lightning")],
         Kind::Barracks | Kind::Flag => &[],
@@ -100,7 +100,6 @@ pub fn charge(u: &Unit, b: Button) -> f32 {
         (_, Button::Fire) if s.burst > 1 && u.burst_left < s.burst => return 1.0,
         (Kind::Flash, Button::Alt) => (u.special, LIGHTNING_COOLDOWN),
         (Kind::Flash, Button::Q) => (u.rate, IMP_COOLDOWN),
-        (Kind::Reaper, Button::Alt) => (u.special, LEAP_COOLDOWN),
         (Kind::Shardbearer, Button::Alt) => (u.special, LUNGE_COOLDOWN),
         (Kind::Zeus, Button::Alt) => (u.special, zeus::STORM_COOLDOWN),
         (Kind::Zeus, Button::Q) => (u.rate, zeus::CLAP_COOLDOWN),
@@ -121,6 +120,7 @@ pub fn reach(kind: Kind) -> Option<(f32, f32)> {
 pub(super) fn spread(kind: Kind) -> f32 {
     match kind {
         Kind::Sniper => 0.0015,
+        Kind::Railgunner | Kind::SuperRailgunner => 0.01,
         Kind::Tank => 0.008,
         Kind::Rocket => 0.012,
         Kind::Infantry => 0.018,
@@ -260,12 +260,11 @@ pub(super) fn think(i: usize, c: &Ctx, hands: &Hands, ev: &mut Vec<Ev>) -> Unit 
     n.alert = (n.alert - dt * 1.2).max(0.0);
     n.idle = 0.0;
     n.squad = NONE;
-    n.flags &= F_AIR;
+    n.flags = 0;
     n.hp = (n.hp + s.regen * c.dt).min(s.hp.max(n.hp));
-    // Taken over in the middle of a leap or lunge at someone: see it through.
-    let airborne = n.task == TASK_LEAP;
+    // Taken over in the middle of a lunge at someone: see it through.
     let lunging = n.task == TASK_LUNGE;
-    if airborne || lunging {
+    if lunging {
         if let Some(t) = c.units.get(u.target as usize) {
             n.dir = (t.pos - u.pos).normalize_or(u.dir);
             n.rate = t.pos.distance(u.pos) - s.radius - t.kind.stats().radius;
@@ -307,11 +306,6 @@ pub(super) fn think(i: usize, c: &Ctx, hands: &Hands, ev: &mut Vec<Ev>) -> Unit 
     }
 
     let edge = |p: Vec2| p.clamp(Vec2::splat(s.radius), Vec2::splat(c.walls.size() - s.radius));
-    if airborne {
-        fly(&mut n, edge, dt, ev);
-        return n;
-    }
-
     // ---- aim
     let target = if lunging { None } else { lock(c, u, hands.aim) };
     n.target = target.unwrap_or(NONE);
@@ -379,11 +373,8 @@ pub(super) fn think(i: usize, c: &Ctx, hands: &Hands, ev: &mut Vec<Ev>) -> Unit 
 
     // ---- act
     match u.kind {
-        Kind::Swordsman | Kind::Reaper | Kind::Shardbearer => {
+        Kind::Swordsman | Kind::Shardbearer => {
             if hands.on(Button::Alt) && n.special <= 0.0 {
-                if u.kind == Kind::Reaper && leap(i, c, &mut n, spot(LEAP_MAX)) {
-                    return n;
-                }
                 if u.kind == Kind::Shardbearer {
                     n.task = TASK_LUNGE;
                     n.target = NONE;
@@ -482,7 +473,7 @@ pub(super) fn think(i: usize, c: &Ctx, hands: &Hands, ev: &mut Vec<Ev>) -> Unit 
 /// How readily `o` gives way to a push from a `pusher`: 1 goes along at full
 /// speed, 0 doesn't budge.
 fn gives(pusher: Kind, o: &Unit) -> f32 {
-    if o.kind.is_static() || o.task == TASK_LEAP {
+    if o.kind.is_static() {
         return 0.0;
     }
     let share = (pusher.stats().radius / o.kind.stats().radius).powi(4);
@@ -528,7 +519,7 @@ fn stop_at(from: Vec2, to: Vec2, r: f32, others: &[(Vec2, f32)]) -> Vec2 {
 pub(super) fn barge(i: usize, c: &Ctx, next: &mut [Unit]) {
     let u = &c.units[i];
     let kind = u.kind;
-    if kind.is_static() || kind == Kind::Flash || u.task == TASK_LEAP || next[i].task == TASK_LEAP {
+    if kind.is_static() || kind == Kind::Flash {
         return;
     }
     let width = |k: Kind| if k.is_truck() { trucks::WIDTH } else { k.stats().radius };
@@ -635,36 +626,6 @@ fn swing(i: usize, c: &Ctx, n: &mut Unit, aim: Vec2, ev: &mut Vec<Ev>) {
     }
     if n.kind == Kind::Shardbearer {
         walls_ahead(c, n, aim).into_iter().for_each(|cell| cut(c, cell, n, ev));
-    }
-}
-
-/// Reaper: off to `to`, over whatever is in between. `rate` counts down the
-/// meters left, with `dir` the way there.
-fn leap(i: usize, c: &Ctx, n: &mut Unit, to: Vec2) -> bool {
-    let Some(to) = zeus::landing(i, c, to, n.kind.stats().radius) else { return false };
-    let way = to - n.pos;
-    let Some(dir) = way.try_normalize().filter(|_| way.length() > 1.0) else { return false };
-    n.task = TASK_LEAP;
-    n.target = NONE;
-    n.special = LEAP_COOLDOWN;
-    n.flags |= F_AIR;
-    n.dir = dir;
-    n.rate = way.length();
-    true
-}
-
-fn fly(n: &mut Unit, edge: impl Fn(Vec2) -> Vec2, dt: f32, ev: &mut Vec<Ev>) {
-    let step = (LEAP_SPEED * dt).min(n.rate.max(0.0));
-    n.flags |= F_AIR;
-    n.pos = edge(n.pos + n.dir * step);
-    n.vel = n.dir * LEAP_SPEED;
-    n.rate -= step;
-    if n.rate <= 1e-3 {
-        n.task = TASK_NONE;
-        n.flags &= !F_AIR;
-        n.vel *= 0.2;
-        n.cooldown = 0.0;
-        ev.push(Ev::Slam { pos: n.pos, team: n.team });
     }
 }
 
@@ -955,7 +916,7 @@ mod tests {
 
     #[test]
     fn blades_reach_as_far_as_they_do_and_shardblades_cut_walls() {
-        for (kind, at_once) in [(Kind::Swordsman, 1), (Kind::Reaper, 3), (Kind::Shardbearer, 4)] {
+        for (kind, at_once) in [(Kind::Swordsman, 1), (Kind::Shardbearer, 4)] {
             let mut w = pilot(kind);
             let near = kind.stats().radius + 0.45 + 0.2;
             let front: Vec<Vec2> = (0..at_once).map(|k| HERE + Vec2::from_angle((k as f32 - (at_once - 1) as f32 * 0.5) * 0.9) * near.max(1.1)).collect();
@@ -1106,30 +1067,6 @@ mod tests {
         run_pinned(&mut w, 0.1);
         assert_eq!(enemies(&w, Kind::Tank), 0);
         assert!(charge(&me(&w), Button::Q) < 0.1);
-    }
-
-    #[test]
-    fn reapers_leap_over_walls_to_the_spot() {
-        let mut w = pilot(Kind::Reaper);
-        w.walls.paint_line(Vec2::new(520.0, 450.0), Vec2::new(520.0, 550.0), 2.0, Tile::Wall);
-        let spot = HERE + Vec2::new(45.0, 8.0);
-        dummies(&mut w, Kind::Infantry, &[spot + Vec2::X * 1.5]);
-        hold(&mut w, &[Button::Alt], spot);
-        run_pinned(&mut w, 0.2);
-        assert!(me(&w).flags & F_AIR != 0);
-        hold(&mut w, &[], HERE);
-        run_pinned(&mut w, 1.2);
-        let u = me(&w);
-        assert!(u.flags & F_AIR == 0 && u.pos.distance(spot) < 2.5, "landed at {}", u.pos);
-        assert!(w.units.iter().any(|u| u.kind == Kind::Infantry && u.hp < 80.0) || enemies(&w, Kind::Infantry) == 0, "slam");
-        // Aimed at the middle of a wall: next to it, not in it.
-        let mut w = pilot(Kind::Reaper);
-        w.walls.paint_line(Vec2::new(520.0, 450.0), Vec2::new(520.0, 550.0), 4.0, Tile::Wall);
-        hold(&mut w, &[Button::Alt], Vec2::new(520.0, 500.0));
-        run(&mut w, 0.1);
-        hold(&mut w, &[], HERE);
-        run(&mut w, 1.5);
-        assert!(!blocks_move(w.walls.at(me(&w).pos)) && me(&w).pos.x > 510.0);
     }
 
     #[test]
@@ -1289,23 +1226,6 @@ mod tests {
             run_pinned(&mut w, 40.0);
             assert_eq!(enemies(&w, Kind::Infantry), 0, "{kind:?}");
         }
-    }
-
-    /// Taking over in the middle of a leap lands it where it was going.
-    #[test]
-    fn taken_over_in_mid_leap() {
-        let mut w = World::new();
-        w.spawn(Kind::Reaper, 0, HERE, Vec2::X);
-        w.spawn(Kind::Barracks, 1, HERE + Vec2::X * 60.0, Vec2::X);
-        w.follow = 0;
-        while w.units[0].flags & F_AIR == 0 {
-            w.step(DT);
-        }
-        run(&mut w, 0.2);
-        w.hands = Some(Hands { aim: HERE, ..Default::default() });
-        run(&mut w, 1.5);
-        let u = me(&w);
-        assert!(u.flags & F_AIR == 0 && u.pos.distance(HERE + Vec2::X * 60.0) < 8.0, "{}", u.pos);
     }
 
     /// A real battle with everything held down: nothing breaks, for any kind.
