@@ -24,6 +24,23 @@ The existing rules still hold:
 - under fire counts as contact;
 - carriers rest between trips.
 
+## Progress
+
+2026-12-16:
+- Phase 0 is mostly done:
+  - all battles are in one list (`battles()` in `src/sim/lab.rs`) and run in parallel;
+  - `LAB_RUNS=n` averages n runs;
+  - the scoreboard has measures for spinning, stand-offs and how each battle ends;
+  - `scripts/lab.sh` measures the last commit and this tree with the same lab code and lists what moved beyond the noise (`scripts/lab_compare.py`);
+  - `lab_fuzz` plays random battles and flags rule breaks.
+  - Still to do: thresholds for the fuzz flags, and checks for friendly pushing and ignored orders.
+- Phase 1 fixes so far:
+  - medics keep to one fighter;
+  - troops in a standing block face its front;
+  - shooters look for a new target the moment theirs falls;
+  - guards help friends near them.
+- Found and left for Phase 2: in the big Red Fort, blocks queue along the wall to the gate (not under fire). The cure is a siege that uses more than one way in.
+
 ## Phase 0: measure first (the harness)
 
 Single lab runs vary by about ±50% when troops are moved a few centimeters, so one run proves nothing. Before changing any behaviour:
@@ -63,8 +80,12 @@ Each fix gets a regression test that fails on the old code, as now.
 3. **Tanks slide along walls to the gate instead of breaking through.**
    - Give the route a cost for a breakable wall that matches how long the tank needs to break it.
    - Once a tank is committed to a breach, it keeps to it.
-4. **Last of the up-down.** It is down to 0.08 turns per troop-minute in the three-army test. Go after the rest with the 8-team free-for-all and fuzz cases (foe choice with many enemies, groups splitting).
-5. **Carrier edge cases.** Re-check boarding loops with the new fuzz battles: rest time, 60 m gain, full carriers, a carrier dying with troops aboard.
+4. **Last of the up-down.** Medics were the biggest cause: they switched every second between fighters to stay behind, which was fixed 2026-12-16. It is down to 0.08 turns per troop-minute in the three-army test. Go after the rest with the 8-team free-for-all and fuzz cases (foe choice with many enemies, groups splitting).
+5. **Defenders who stand by while friends are killed.** Reported by the user on 2026-12-16.
+   - Guards take on only enemies near their flag or their own spot, ones attacking the flag, or ones already in range. So an enemy killing friends just outside that zone is left alone.
+   - Fix: a guard helps any friend within 45 m of it, or of its spot, against whoever is shooting that friend, as long as the shooter is within 100 m of the flag. Afterwards it goes back to its spot.
+   - Also check: garrisons from barracks set to defend; guards on walls while the yard is stormed; guards in a fort whose flag is far from the fight.
+6. **Carrier edge cases.** Re-check boarding loops with the new fuzz battles: rest time, 60 m gain, full carriers, a carrier dying with troops aboard.
 
 ## Phase 2: make fights read well (fun)
 

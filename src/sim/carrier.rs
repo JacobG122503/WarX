@@ -545,6 +545,36 @@ mod tests {
     }
 
     #[test]
+    fn a_carrier_counts_as_whoever_is_in_it() {
+        // Packed before the battle: its eight swordsmen, not the carrier.
+        let mut w = setup(8);
+        w.place_fill = Kind::Swordsman as u8;
+        assert!(w.place(Kind::Carrier, 0, Vec2::new(200.0, 520.0), Vec2::X));
+        w.recount();
+        assert_eq!((w.counts[0][Kind::Swordsman as usize], w.counts[0][Kind::Carrier as usize]), (8, 0));
+        assert_eq!(w.team_total(0), 8, "the empty one counts for nobody");
+        // Destroyed with them inside: eight lost, not nine.
+        let c = w.units.iter().position(|u| u.kind == Kind::Carrier && u.load() > 0).unwrap();
+        w.units[c].hp = 0.0;
+        w.process_deaths();
+        assert_eq!(w.losses[0], 8);
+
+        // Got in on the field: still six riflemen.
+        let mut w = far_off(0, 6);
+        w.recount();
+        assert_eq!(w.team_total(0), 6);
+        for _ in 0..40 {
+            run(&mut w, 0.5);
+            if count(&w, Kind::Infantry) == 0 {
+                break;
+            }
+            assert_eq!(w.team_total(0), 6);
+        }
+        assert_eq!(w.riders.len(), 6);
+        assert_eq!((w.counts[0][Kind::Infantry as usize], w.team_total(0)), (6, 6));
+    }
+
+    #[test]
     fn it_lets_them_out_beyond_the_reach_of_the_enemy_guns_and_lives() {
         let mut w = World::new();
         w.place_load = 10;
@@ -646,7 +676,8 @@ mod tests {
         w.units[c].hp = 0.0;
         w.step(1.0 / 60.0);
         assert!(carrier(&w).is_none());
-        assert_eq!(w.losses[0], 11);
+        // Its ten, not the carrier itself.
+        assert_eq!(w.losses[0], 10);
         assert_eq!(count(&w, Kind::Infantry), 0);
         // And those who got in on the field.
         let mut w = far_off(0, 5);
@@ -661,6 +692,6 @@ mod tests {
         w.units[c].hp = 0.0;
         w.step(1.0 / 60.0);
         assert!(w.riders.is_empty());
-        assert_eq!(w.losses[0], 6);
+        assert_eq!(w.losses[0], 5);
     }
 }

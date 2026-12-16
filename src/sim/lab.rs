@@ -54,8 +54,8 @@ pub struct Report {
     pub trips: u32,
     /// Walls, half walls and sandbags knocked down.
     pub walls_lost: usize,
-    /// Back-and-forth: times a troop turned right round (its last half
-    /// second's move against the one before, both over 0.5 m), and the
+    /// Back-and-forth: times a troop turned right round (its last second's
+    /// move against the one before, both over 1 m), and the
     /// troop-seconds watched; by kind too.
     pub turns: u32,
     pub watched: f32,
@@ -77,9 +77,46 @@ pub struct Report {
     pub buzz_firing: f32,
     pub buzz_target: f32,
     pub buzz_other: f32,
+    /// Spinning: troop-seconds a troop had turned more than two whole turns
+    /// in the last 5 s.
+    pub spin: f32,
+    /// The longest time nobody was hurt while two armies were within
+    /// `NEAR_ARMIES` of each other, s: a stand-off.
+    pub quiet: f32,
+    /// At the end: the side's troops and everyone else's, as shares of what
+    /// there was at the start.
+    pub left: f32,
+    pub foes_left: f32,
 }
 
+/// Armies' middles this close count as facing each other, m.
+const NEAR_ARMIES: f32 = 150.0;
+/// `play`'s side to watch every side.
+pub const ALL: u8 = 255;
+
+/// The scoreboard's measures, in `Report::score` order.
+pub const MEASURES: [&str; 9] = ["idle%", "walled", "turns/min", "buzz%", "ditherers", "spin", "quiet", "left", "foes_left"];
+/// For each, a change smaller than this is never news (below it, it's noise).
+const FLOOR: [f32; 9] = [2.0, 10.0, 0.05, 0.3, 3.0, 2.0, 10.0, 0.05, 0.05];
+/// For each: is more worse?
+const WORSE_UP: [bool; 9] = [true, true, true, true, true, true, true, false, false];
+
 impl Report {
+    pub fn score(&self) -> [f32; 9] {
+        let per = |x: f32| if self.watched > 0.0 { x / self.watched } else { 0.0 };
+        [
+            self.idle_share() * 100.0,
+            self.walled,
+            per(self.turns as f32 * 60.0),
+            per(self.buzz * 100.0),
+            self.ditherers as f32,
+            self.spin,
+            self.quiet,
+            self.left,
+            self.foes_left,
+        ]
+    }
+
     /// Share of the hits it took while standing still and not fighting back.
     pub fn idle_share(&self) -> f32 {
         if self.hit > 0.0 { self.idle / self.hit } else { 0.0 }
@@ -119,6 +156,7 @@ impl Report {
         if !tk.is_empty() {
             println!("   turns by kind: {}", tk.iter().take(6).map(|(k, n)| format!("{} {n}", k.name())).collect::<Vec<_>>().join(", "));
         }
+        println!("   spinning {:.1} troop-s, longest stand-off {:.0} s, left {:.0}% vs {:.0}%", self.spin, self.quiet, self.left * 100.0, self.foes_left * 100.0);
         println!("   blocks held: {:?}", self.blocks);
         println!("   loose held:  {:?}", self.loose);
         let line: Vec<String> = self.trace.iter().map(|(t, a, b, g)| format!("{t:.0}s {a}/{b} {g:.0}m")).collect();
@@ -182,18 +220,25 @@ pub fn map(w: &World, lo: Vec2, hi: Vec2) {
     }
 }
 
-/// Play `secs` seconds and watch side `side`.
+/// Play `secs` seconds and watch side `side` (or `ALL`). LAB_JITTER=k moves
+/// every troop a little first.
 pub fn play(w: &mut World, side: u8, secs: f32, every: f32) -> Report {
+    let k = std::env::var("LAB_JITTER").ok().and_then(|v| v.parse::<u32>().ok()).unwrap_or(0);
+    play_jittered(w, side, secs, every, k)
+}
+
+/// `play`, every troop moved a little first, differently for each `jitter`
+/// (none for 0), to see how much a result is luck.
+pub fn play_jittered(w: &mut World, side: u8, secs: f32, every: f32, jitter: u32) -> Report {
     let dt = 1.0 / 60.0;
+    let mine = |t: u8| side == ALL || t == side;
     let mut r = Report::default();
     w.recount();
     // A seed of its own for every troop, so each can be told apart.
     for (i, u) in w.units.iter_mut().enumerate() {
         u.seed = i as u16;
     }
-    // LAB_JITTER=k: every troop moved a little, differently for each k, to
-    // see how much a result is luck.
-    if let Some(k) = std::env::var("LAB_JITTER").ok().and_then(|v| v.parse::<u32>().ok()).filter(|&k| k > 0) {
+    if let Some(k) = Some(jitter).filter(|&k| k > 0) {
         for (i, u) in w.units.iter_mut().enumerate().filter(|(_, u)| !u.kind.is_static()) {
             let h = (i as u32).wrapping_mul(2654435761) ^ k.wrapping_mul(40503);
             let a = (h % 6283) as f32 / 1000.0;
@@ -210,16 +255,49 @@ pub fn play(w: &mut World, side: u8, secs: f32, every: f32) -> Report {
     // its move before that, and when it turned round.
     let mut trail: HashMap<(u8, u8, u16), (Vec2, Vec2, Vec<f32>)> = HashMap::new();
     // LAB_TURN_DT: how often to look, s.
-    let look_dt: f32 = std::env::var("LAB_TURN_DT").ok().and_then(|v| v.parse().ok()).unwrap_or(0.5);
-    let least = look_dt.min(0.5);
+    let look_dt: f32 = std::env::var("LAB_TURN_DT").ok().and_then(|v| v.parse().ok()).unwrap_or(1.0);
+    // Moves both ways over this, m: less is milling about in place, which
+    // nobody sees as going back and forth.
+    let least = look_dt.min(1.0);
     let half = ((look_dt / dt) as usize).max(1);
     // For buzzing: the last 2 s of each troop's places, every 0.1 s.
     let tenth = ((0.1 / dt) as usize).max(1);
     let mut places: HashMap<(u8, u8, u16), std::collections::VecDeque<Vec2>> = HashMap::new();
+    // For spinning: each troop's facing, and how far it turned in each of
+    // the last 5 s's tenths.
+    let mut turning: HashMap<(u8, u8, u16), (Vec2, std::collections::VecDeque<f32>)> = HashMap::new();
+    let count = |w: &World, mine: &dyn Fn(u8) -> bool| w.units.iter().filter(|u| u.hp > 0.0 && !u.kind.is_static() && mine(u.team)).count() as f32
+        + w.riders.iter().filter(|r| mine(r.unit.team)).count() as f32;
+    let (side_start, foes_start) = (count(w, &mine), count(w, &|t| !mine(t)));
+    let (mut quiet, mut units_were) = (0.0f32, w.units.len());
     for s in 0..(secs / dt) as usize {
         w.step(dt);
         if (s + 1) % tenth == 0 {
-            for u in w.units.iter().filter(|u| u.team == side && u.hp > 0.0 && !u.kind.is_static() && u.ride == NONE) {
+            // A stand-off: armies face each other and nobody gets hurt.
+            let hurt = w.units.len() < units_were || w.units.iter().any(|u| u.hit > 0.5);
+            units_were = w.units.len();
+            let near = (0..MAX_TEAMS).any(|a| (a + 1..MAX_TEAMS).any(|b| w.centroids[a].zip(w.centroids[b]).is_some_and(|(p, q)| p.distance(q) < NEAR_ARMIES)));
+            quiet = if !hurt && near && w.present.count_ones() >= 2 { quiet + 0.1 } else { 0.0 };
+            r.quiet = r.quiet.max(quiet);
+            for u in w.units.iter().filter(|u| mine(u.team) && u.hp > 0.0 && !u.kind.is_static() && u.ride == NONE) {
+                let e = turning.entry((u.team, u.kind as u8, u.seed)).or_insert((u.dir, Default::default()));
+                let a = e.0.angle_to(u.dir).abs();
+                e.0 = u.dir;
+                e.1.push_back(if a.is_finite() { a } else { 0.0 });
+                if e.1.len() > 50 {
+                    e.1.pop_front();
+                }
+                // (Up close, a sword fight or healing, turning about is the
+                // fight itself.)
+                if w.units.get(u.target as usize).is_some_and(|o| o.pos.distance(u.pos) < 8.0) {
+                    e.1.clear();
+                }
+                if e.1.iter().sum::<f32>() > 4.0 * std::f32::consts::PI {
+                    r.spin += 0.1;
+                    spin_sample(w, u, &e.1);
+                }
+            }
+            for u in w.units.iter().filter(|u| mine(u.team) && u.hp > 0.0 && !u.kind.is_static() && u.ride == NONE) {
                 let q = places.entry((u.team, u.kind as u8, u.seed)).or_default();
                 if q.back().is_some_and(|p| p.distance(u.pos) > u.kind.stats().speed * 0.3 + 0.5) {
                     q.clear();
@@ -251,7 +329,7 @@ pub fn play(w: &mut World, side: u8, secs: f32, every: f32) -> Report {
             }
         }
         if (s + 1) % half == 0 {
-            for u in w.units.iter().filter(|u| u.team == side && u.hp > 0.0 && !u.kind.is_static() && u.ride == NONE) {
+            for u in w.units.iter().filter(|u| mine(u.team) && u.hp > 0.0 && !u.kind.is_static() && u.ride == NONE) {
                 r.watched += look_dt;
                 let key = (u.team, u.kind as u8, u.seed);
                 let e = trail.entry(key).or_insert((u.pos, Vec2::ZERO, Vec::new()));
@@ -281,7 +359,7 @@ pub fn play(w: &mut World, side: u8, secs: f32, every: f32) -> Report {
             }
         }
         for &c in &w.carriers {
-            let Some(u) = w.units.get(c as usize).filter(|u| u.kind == Kind::Carrier && u.team == side) else { continue };
+            let Some(u) = w.units.get(c as usize).filter(|u| u.kind == Kind::Carrier && mine(u.team)) else { continue };
             let was = rides.insert(c, (u.task, u.aboard)).unwrap_or((u.task, u.aboard));
             r.boards += u.aboard.saturating_sub(was.1) as u32;
             r.trips += (u.task == TASK_UNLOAD && was.0 != TASK_UNLOAD) as u32;
@@ -294,12 +372,17 @@ pub fn play(w: &mut World, side: u8, secs: f32, every: f32) -> Report {
         if let Some(v) = std::env::var("LAB_UNIT").ok() {
             let a: Vec<f32> = v.split(',').filter_map(|s| s.parse().ok()).collect();
             if a.len() == 3 && (s + 1) % 15 == 0 && w.time >= a[1] && w.time < a[2] {
-                if let Some(u) = w.units.iter().find(|u| u.team == side && u.seed == a[0] as u16 && u.hp > 0.0) {
+                if let Some(u) = w.units.iter().find(|u| mine(u.team) && u.seed == a[0] as u16 && u.hp > 0.0) {
                     let tgt = w.units.get(u.target as usize).map(|o| (o.kind.name(), o.pos.distance(u.pos) as i32, o.team));
                     let known = u.known() & w.foes[u.team as usize];
                     let way = w.flow.way(u.team as usize, known, w.foes[u.team as usize], u.pos);
                     let fd = way.map_or(u16::MAX, |k| w.flow.dist_at(k, u.pos));
                     let route = way.and_then(|k| w.flow.dir(k, u.pos, &w.walls));
+                    if u.kind == Kind::Medic {
+                        if let Some(a) = w.units.get(u.task_cell as usize) {
+                            println!("   [follows] #{} {} at ({:.1},{:.1}) vel ({:.1},{:.1}) squad {}", a.seed, a.kind.name(), a.pos.x, a.pos.y, a.vel.x, a.vel.y, a.squad);
+                        }
+                    }
                     println!(
                         "   [unit] t={:.2} pos ({:.1},{:.1}) vel ({:.1},{:.1}) tgt {:?} flags {:#010b} mood {} role {} spot {} fd {} way {:?} route {:?} in_fire {} flank fd {}",
                         w.time, u.pos.x, u.pos.y, u.vel.x, u.vel.y, tgt, u.flags, u.mood, u.role, u.spot, fd, way, route.map(|d| ((d.x * 10.0).round() / 10.0, (d.y * 10.0).round() / 10.0)), w.brain.in_fire(u.pos, u.team), w.flow.dist_at(crate::sim::flow::TO_FLANK + u.team as usize, u.pos)
@@ -327,7 +410,7 @@ pub fn play(w: &mut World, side: u8, secs: f32, every: f32) -> Report {
         }
         // LAB_BLOCKS=kind: that kind's blocks every 5 s.
         if let Ok(k) = std::env::var("LAB_BLOCKS") {
-            if (s + 1) % 300 == 0 {
+            if (s + 1) % 300 == 0 && side != ALL {
                 let cmd = &w.brain.command[side as usize];
                 println!("-- t={:.0}s hold {} front {} body {} fire {:.1} reserve {} regroup {} siege {} led {}", w.time, cmd.hold, cmd.front, cmd.body, cmd.fire, cmd.reserve, cmd.regroup, cmd.siege, cmd.led);
                 for q in w.squads.iter().filter(|q| q.team == side && q.kind.name().contains(k.as_str()) && q.count > 0) {
@@ -338,8 +421,10 @@ pub fn play(w: &mut World, side: u8, secs: f32, every: f32) -> Report {
                 }
             }
         }
-        look(w, side, dt, &mut r);
-        if (s + 1) % per == 0 {
+        for t in (0..MAX_TEAMS as u8).filter(|&t| mine(t)) {
+            look(w, t, dt, &mut r);
+        }
+        if (s + 1) % per == 0 && side != ALL {
             let t = side as usize;
             let foes: usize = (0..MAX_TEAMS).filter(|&e| e != t).map(|e| w.team_total(e) as usize).sum();
             let gap = w.centroids[t]
@@ -349,6 +434,8 @@ pub fn play(w: &mut World, side: u8, secs: f32, every: f32) -> Report {
         }
     }
     r.walls_lost = walls_at_start.saturating_sub(solid(w));
+    r.left = count(w, &mine) / side_start.max(1.0);
+    r.foes_left = count(w, &|t| !mine(t)) / foes_start.max(1.0);
     r.ditherers = trail.values().filter(|e| e.2.windows(6).any(|k| k[5] - k[0] <= 60.0)).count();
     r
 }
@@ -368,6 +455,22 @@ fn buzz_sample(w: &World, u: &Unit, path: f32, net: f32) {
     println!(
         "   [buzz] t={:.1} {} at ({:.0},{:.0}) path {path:.1} net {net:.1} vel ({:.1},{:.1}) tgt {:?} mood {} role {} task {} flags {:#010b} fear {:.2} hp {:.0}{}",
         w.time, u.kind.name(), u.pos.x, u.pos.y, u.vel.x, u.vel.y, tgt, u.mood, u.role, u.task, u.flags, u.fear, u.hp, block.unwrap_or_default()
+    );
+}
+
+/// With LAB_SPIN=s set: a few troops spinning, from s seconds in.
+fn spin_sample(w: &World, u: &Unit, turns: &std::collections::VecDeque<f32>) {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static SHOWN: AtomicU32 = AtomicU32::new(0);
+    let Some(from) = std::env::var("LAB_SPIN").ok().and_then(|v| v.parse::<f32>().ok()) else { return };
+    if w.time < from || w.tick % 30 != 0 || SHOWN.fetch_add(1, Ordering::Relaxed) > 30 {
+        return;
+    }
+    let tgt = w.units.get(u.target as usize).map(|o| (o.kind.name(), o.pos.distance(u.pos) as i32, o.team));
+    let last: Vec<String> = turns.iter().rev().take(12).map(|a| format!("{:.0}", a.to_degrees())).collect();
+    println!(
+        "   [spin] #{} t={:.1} {} at ({:.0},{:.0}) dir ({:.2},{:.2}) vel ({:.1},{:.1}) tgt {:?} task {} mood {} role {} flags {:#010b} squad {} last turns {}",
+        u.seed, w.time, u.kind.name(), u.pos.x, u.pos.y, u.dir.x, u.dir.y, u.vel.x, u.vel.y, tgt, u.task, u.mood, u.role, u.flags, u.squad, last.join(",")
     );
 }
 
@@ -402,7 +505,9 @@ fn look(w: &World, side: u8, dt: f32, r: &mut Report) {
         // Fighting: firing, healing, or with an enemy in reach.
         let reach = |o: &Unit| o.pos.distance(u.pos) <= u.kind.stats().range + o.kind.stats().radius + u.kind.stats().radius + 1.5;
         let busy = u.flags & (F_ENGAGED | F_HEALING) != 0 || w.units.get(u.target as usize).is_some_and(|o| o.team != u.team && o.hp > 0.0 && reach(o));
-        if foes_left && still && !busy && u.flags & F_HOLD == 0 && near_wall(&w.walls, u.pos) {
+        // (A guard at the place it stands watch is where it should be.)
+        let posted = u.flag != NONE && u.pos.distance(u.slot) < 2.0;
+        if foes_left && still && !busy && !posted && u.flags & F_HOLD == 0 && near_wall(&w.walls, u.pos) {
             r.walled += dt;
             let fd = w.flow.dist_at(t, u.pos);
             sample(w, u, "walled", fd);
@@ -472,7 +577,8 @@ fn sample(w: &World, u: &Unit, why: &str, fd: u16) {
     static SHOWN: AtomicU32 = AtomicU32::new(0);
     // LAB_WHY=s: from s seconds in.
     let from: f32 = std::env::var("LAB_WHY").ok().and_then(|v| v.parse().ok()).unwrap_or(0.0);
-    if std::env::var("LAB_WHY").is_err() || w.time < from || (w.tick % 60 != 0) || SHOWN.fetch_add(1, Ordering::Relaxed) > 40 {
+    let most = std::env::var("LAB_SHOW").ok().and_then(|v| v.parse().ok()).unwrap_or(40);
+    if std::env::var("LAB_WHY").is_err() || w.time < from || (w.tick % 60 != 0) || SHOWN.fetch_add(1, Ordering::Relaxed) > most {
         return;
     }
     let tgt = w.units.get(u.target as usize).map(|o| (o.kind.name(), o.pos.distance(u.pos) as i32, o.team));
@@ -715,208 +821,389 @@ mod tests {
         assert!(turns <= blocks / 4, "{turns} turns about among {blocks} blocks");
     }
 
-    /// Every lab battle, printed. `cargo test --release lab_report -- --ignored --nocapture`
-    #[test]
-    #[ignore]
-    fn lab_report() {
-        let only = std::env::var("LAB").unwrap_or_default();
-        let want = |name: &str| only.is_empty() || name.contains(&only);
+    /// A lab battle: what's on the field, the side watched, for how long.
+    struct Battle {
+        name: String,
+        side: u8,
+        secs: f32,
+        build: Box<dyn Fn(&mut World) + Send + Sync>,
+    }
+
+    fn battle(name: impl Into<String>, side: u8, secs: f32, build: impl Fn(&mut World) + Send + Sync + 'static) -> Battle {
+        Battle { name: name.into(), side, secs, build: Box::new(build) }
+    }
+
+    fn have_preset(name: &str) -> bool {
+        crate::presets::load(name, &mut World::new()).is_ok()
+    }
+
+    /// Every lab battle: the user's presets, and one for each thing that has
+    /// gone wrong before.
+    fn battles() -> Vec<Battle> {
+        let mut v = Vec::new();
         // Blocks of each sort walk up on snipers that outrange them.
         for kind in [Kind::Swordsman, Kind::Bomber, Kind::Infantry, Kind::Heavy, Kind::Shotgunner, Kind::Flamer] {
-            let name = format!("snipers vs {} blocks", kind.name());
-            if !want(&name) {
-                continue;
-            }
-            let mut w = fresh();
-            crowd(&mut w, Kind::Sniper, 0, Vec2::new(300.0, 440.0), Vec2::new(312.0, 580.0), Vec2::X);
-            blocks(&mut w, kind, 1, Vec2::new(410.0, 420.0), Vec2::new(470.0, 600.0), 10, -Vec2::X);
-            play(&mut w, 1, 60.0, 10.0).print(&name);
+            v.push(battle(format!("snipers vs {} blocks", kind.name()), 1, 60.0, move |w| {
+                crowd(w, Kind::Sniper, 0, Vec2::new(300.0, 440.0), Vec2::new(312.0, 580.0), Vec2::X);
+                blocks(w, kind, 1, Vec2::new(410.0, 420.0), Vec2::new(470.0, 600.0), 10, -Vec2::X);
+            }));
         }
-        if want("small fort") {
-            let mut w = fresh();
-            small_fort(&mut w, Vec2::new(300.0, 500.0));
-            blocks(&mut w, Kind::Bomber, 1, Vec2::new(450.0, 420.0), Vec2::new(490.0, 520.0), 10, -Vec2::X);
-            blocks(&mut w, Kind::Swordsman, 1, Vec2::new(450.0, 540.0), Vec2::new(490.0, 620.0), 10, -Vec2::X);
-            blocks(&mut w, Kind::Infantry, 1, Vec2::new(520.0, 420.0), Vec2::new(580.0, 620.0), 10, -Vec2::X);
-            blocks(&mut w, Kind::Tank, 1, Vec2::new(600.0, 460.0), Vec2::new(640.0, 560.0), 4, -Vec2::X);
-            play(&mut w, 1, 120.0, 10.0).print("small fort");
-        }
-        if want("Orange Barraks") && crate::presets::load("Orange Barraks", &mut World::new()).is_ok() {
-            let mut w = fresh();
-            crate::presets::load("Orange Barraks", &mut w).unwrap();
-            describe(&w);
-            let teams: Vec<u8> = (0..MAX_TEAMS as u8).filter(|&t| w.units.iter().any(|u| u.team == t)).collect();
-            for &t in &teams {
-                for (defend, foes) in [(false, false), (true, false), (false, true), (true, true)] {
-                    let mut w2 = fresh();
-                    crate::presets::load("Orange Barraks", &mut w2).unwrap();
-                    for u in w2.units.iter_mut().filter(|u| u.kind == Kind::Barracks) {
+        v.push(battle("small fort", 1, 120.0, |w| {
+            small_fort(w, Vec2::new(300.0, 500.0));
+            blocks(w, Kind::Bomber, 1, Vec2::new(450.0, 420.0), Vec2::new(490.0, 520.0), 10, -Vec2::X);
+            blocks(w, Kind::Swordsman, 1, Vec2::new(450.0, 540.0), Vec2::new(490.0, 620.0), 10, -Vec2::X);
+            blocks(w, Kind::Infantry, 1, Vec2::new(520.0, 420.0), Vec2::new(580.0, 620.0), 10, -Vec2::X);
+            blocks(w, Kind::Tank, 1, Vec2::new(600.0, 460.0), Vec2::new(640.0, 560.0), 4, -Vec2::X);
+        }));
+        if have_preset("Orange Barraks") {
+            for (defend, foes) in [(false, true), (true, true)] {
+                v.push(battle(format!("Orange Barraks of rifles, defend {defend}"), ALL, 120.0, move |w| {
+                    crate::presets::load("Orange Barraks", w).unwrap();
+                    for u in w.units.iter_mut().filter(|u| u.kind == Kind::Barracks) {
                         u.garrison = Kind::Infantry as u8;
                         u.defend = defend;
                     }
                     if foes {
-                        blocks(&mut w2, Kind::Infantry, 1, Vec2::new(500.0, 300.0), Vec2::new(600.0, 400.0), 10, Vec2::X);
+                        blocks(w, Kind::Infantry, 1, Vec2::new(500.0, 300.0), Vec2::new(600.0, 400.0), 10, Vec2::X);
                     }
-                    play(&mut w2, t, 120.0, 20.0).print(&format!("Orange Barraks of rifles, team {t}, defend {defend}, enemy {foes}"));
-                }
+                }));
             }
         }
         for name in ["Teeny Red Fort", "Red Fort"] {
-            if !want(name) || crate::presets::load(name, &mut World::new()).is_err() {
-                continue;
+            if have_preset(name) {
+                v.push(battle(name, 1, 120.0, move |w| {
+                    crate::presets::load(name, w).unwrap();
+                    w.place_intel = true;
+                    crate::scenarios::attack_east(w);
+                }));
             }
-            let mut w = fresh();
-            crate::presets::load(name, &mut w).unwrap();
-            w.place_intel = true;
-            if std::env::var("LAB_DESCRIBE").is_ok() {
-                describe(&w);
-            }
-            crate::scenarios::attack_east(&mut w);
-            play(&mut w, 1, 120.0, 10.0).print(name);
         }
-        if want("building") {
-            // A walled house with its door on the far side.
-            let mut w = fresh();
+        v.push(battle("building, door on the far side", 1, 90.0, |w| {
             for (p, q) in [((300.0, 460.0), (360.0, 460.0)), ((360.0, 460.0), (360.0, 540.0)), ((360.0, 540.0), (300.0, 540.0)), ((300.0, 540.0), (300.0, 460.0))] {
                 w.walls.paint_line(Vec2::new(p.0, p.1), Vec2::new(q.0, q.1), 1.0, Tile::Wall);
             }
             w.walls.paint_line(Vec2::new(300.0, 494.0), Vec2::new(300.0, 506.0), 1.0, Tile::Empty);
-            crowd(&mut w, Kind::Infantry, 0, Vec2::new(310.0, 470.0), Vec2::new(350.0, 530.0), -Vec2::X);
-            blocks(&mut w, Kind::Infantry, 1, Vec2::new(420.0, 440.0), Vec2::new(480.0, 560.0), 10, -Vec2::X);
-            play(&mut w, 1, 90.0, 10.0).print("building, door on the far side");
-        }
-        if want("mortars") {
-            let mut w = fresh();
+            crowd(w, Kind::Infantry, 0, Vec2::new(310.0, 470.0), Vec2::new(350.0, 530.0), -Vec2::X);
+            blocks(w, Kind::Infantry, 1, Vec2::new(420.0, 440.0), Vec2::new(480.0, 560.0), 10, -Vec2::X);
+        }));
+        v.push(battle("mortars vs blocks", 1, 90.0, |w| {
             for k in 0..6 {
                 w.place(Kind::MortarNest, 0, Vec2::new(250.0, 460.0 + k as f32 * 16.0), Vec2::X);
             }
-            crowd(&mut w, Kind::Infantry, 0, Vec2::new(262.0, 450.0), Vec2::new(280.0, 560.0), Vec2::X);
-            blocks(&mut w, Kind::Swordsman, 1, Vec2::new(400.0, 430.0), Vec2::new(440.0, 590.0), 10, -Vec2::X);
-            blocks(&mut w, Kind::Infantry, 1, Vec2::new(460.0, 430.0), Vec2::new(500.0, 590.0), 10, -Vec2::X);
-            play(&mut w, 1, 90.0, 10.0).print("mortars vs blocks");
-        }
-        if want("carriers") {
-            // After a fight: troops about their parked carriers, the next
-            // enemy a long way off.
-            let mut w = fresh();
+            crowd(w, Kind::Infantry, 0, Vec2::new(262.0, 450.0), Vec2::new(280.0, 560.0), Vec2::X);
+            blocks(w, Kind::Swordsman, 1, Vec2::new(400.0, 430.0), Vec2::new(440.0, 590.0), 10, -Vec2::X);
+            blocks(w, Kind::Infantry, 1, Vec2::new(460.0, 430.0), Vec2::new(500.0, 590.0), 10, -Vec2::X);
+        }));
+        // After a fight: troops about their parked carriers, the next enemy a
+        // long way off.
+        v.push(battle("carriers parked among an army", 5, 90.0, |w| {
             for k in 0..8 {
                 let p = Vec2::new(300.0 + (k % 4) as f32 * 14.0, 300.0 + (k / 4) as f32 * 16.0);
                 w.place(Kind::Carrier, 5, p, Vec2::X);
             }
-            crowd(&mut w, Kind::Infantry, 5, Vec2::new(280.0, 270.0), Vec2::new(380.0, 350.0), Vec2::X);
-            crowd(&mut w, Kind::Infantry, 1, Vec2::new(760.0, 700.0), Vec2::new(790.0, 760.0), -Vec2::X);
-            play(&mut w, 5, 90.0, 15.0).print("carriers parked among an army");
-        }
-        if want("sealed") {
-            // A walled yard with no way in, attacked by bombers and infantry.
-            let mut w = fresh();
+            crowd(w, Kind::Infantry, 5, Vec2::new(280.0, 270.0), Vec2::new(380.0, 350.0), Vec2::X);
+            crowd(w, Kind::Infantry, 1, Vec2::new(760.0, 700.0), Vec2::new(790.0, 760.0), -Vec2::X);
+        }));
+        v.push(battle("sealed yard, bombers and infantry", 1, 120.0, |w| {
             for (p, q) in [((300.0, 440.0), (380.0, 440.0)), ((380.0, 440.0), (380.0, 560.0)), ((380.0, 560.0), (300.0, 560.0)), ((300.0, 560.0), (300.0, 440.0))] {
                 w.walls.paint_line(Vec2::new(p.0, p.1), Vec2::new(q.0, q.1), 1.0, Tile::Wall);
             }
-            crowd(&mut w, Kind::Infantry, 0, Vec2::new(310.0, 450.0), Vec2::new(370.0, 550.0), Vec2::X);
-            blocks(&mut w, Kind::Bomber, 1, Vec2::new(470.0, 440.0), Vec2::new(500.0, 560.0), 10, -Vec2::X);
-            blocks(&mut w, Kind::Infantry, 1, Vec2::new(520.0, 420.0), Vec2::new(580.0, 580.0), 10, -Vec2::X);
-            play(&mut w, 1, 120.0, 15.0).print("sealed yard, bombers and infantry");
+            crowd(w, Kind::Infantry, 0, Vec2::new(310.0, 450.0), Vec2::new(370.0, 550.0), Vec2::X);
+            blocks(w, Kind::Bomber, 1, Vec2::new(470.0, 440.0), Vec2::new(500.0, 560.0), 10, -Vec2::X);
+            blocks(w, Kind::Infantry, 1, Vec2::new(520.0, 420.0), Vec2::new(580.0, 580.0), 10, -Vec2::X);
+        }));
+        // Tanks against a long wall with a gate at its far end.
+        v.push(battle("tanks at a long wall", 1, 90.0, |w| {
+            w.walls.paint_line(Vec2::new(360.0, 300.0), Vec2::new(360.0, 700.0), 1.0, Tile::Wall);
+            w.walls.paint_line(Vec2::new(360.0, 680.0), Vec2::new(360.0, 700.0), 1.0, Tile::Empty);
+            crowd(w, Kind::Infantry, 0, Vec2::new(280.0, 450.0), Vec2::new(320.0, 550.0), Vec2::X);
+            blocks(w, Kind::Tank, 1, Vec2::new(430.0, 440.0), Vec2::new(470.0, 560.0), 3, -Vec2::X);
+        }));
+        for (watch, what) in [(1u8, "rifles"), (0, "railgunners")] {
+            v.push(battle(format!("railgunners vs rifle blocks, watching the {what}"), watch, 90.0, |w| {
+                blocks(w, Kind::Railgunner, 0, Vec2::new(300.0, 420.0), Vec2::new(340.0, 580.0), 10, Vec2::X);
+                blocks(w, Kind::Infantry, 1, Vec2::new(520.0, 420.0), Vec2::new(560.0, 580.0), 10, -Vec2::X);
+            }));
         }
-        if want("railgun") {
-            // Railgunner blocks against rifle blocks, then a Super Railgunner
-            // walking into an army.
-            let mut w = fresh();
-            blocks(&mut w, Kind::Railgunner, 0, Vec2::new(300.0, 420.0), Vec2::new(340.0, 580.0), 10, Vec2::X);
-            blocks(&mut w, Kind::Infantry, 1, Vec2::new(520.0, 420.0), Vec2::new(560.0, 580.0), 10, -Vec2::X);
-            play(&mut w, 1, 90.0, 10.0).print("railgunners vs rifle blocks, watching the rifles");
-            let mut w = fresh();
-            blocks(&mut w, Kind::Railgunner, 0, Vec2::new(300.0, 420.0), Vec2::new(340.0, 580.0), 10, Vec2::X);
-            blocks(&mut w, Kind::Infantry, 1, Vec2::new(520.0, 420.0), Vec2::new(560.0, 580.0), 10, -Vec2::X);
-            play(&mut w, 0, 90.0, 10.0).print("railgunners vs rifle blocks, watching the railgunners");
-            let mut w = fresh();
+        v.push(battle("super railgunners vs an army", 1, 90.0, |w| {
             for k in 0..3 {
                 w.spawn(Kind::SuperRailgunner, 0, Vec2::new(300.0, 470.0 + k as f32 * 30.0), Vec2::X);
             }
-            blocks(&mut w, Kind::Infantry, 1, Vec2::new(500.0, 400.0), Vec2::new(560.0, 600.0), 10, -Vec2::X);
-            blocks(&mut w, Kind::Heavy, 1, Vec2::new(570.0, 440.0), Vec2::new(590.0, 560.0), 10, -Vec2::X);
-            play(&mut w, 1, 90.0, 10.0).print("super railgunners vs an army");
-        }
-        if want("north south") {
-            // Two big armies placed as boxes of loose troops, one at the
-            // top of the map and one at the bottom.
-            let mut w = fresh();
+            blocks(w, Kind::Infantry, 1, Vec2::new(500.0, 400.0), Vec2::new(560.0, 600.0), 10, -Vec2::X);
+            blocks(w, Kind::Heavy, 1, Vec2::new(570.0, 440.0), Vec2::new(590.0, 560.0), 10, -Vec2::X);
+        }));
+        // Two big armies as boxes of loose troops, top and bottom.
+        v.push(battle("north vs south, loose boxes", 1, 150.0, |w| {
             for (team, y, f) in [(0u8, 180.0, Vec2::Y), (1u8, 840.0, -Vec2::Y)] {
                 for (i, kind) in [Kind::Infantry, Kind::Infantry, Kind::Heavy, Kind::Swordsman, Kind::Rocket, Kind::Sniper, Kind::Medic, Kind::Railgunner].into_iter().enumerate() {
                     let x = 200.0 + i as f32 * 80.0;
                     let dy = if kind == Kind::Sniper || kind == Kind::Medic { -30.0 * f.y } else { 0.0 };
-                    crowd(&mut w, kind, team, Vec2::new(x, y + dy - 15.0), Vec2::new(x + 60.0, y + dy + 15.0), f);
+                    crowd(w, kind, team, Vec2::new(x, y + dy - 15.0), Vec2::new(x + 60.0, y + dy + 15.0), f);
                 }
                 for k in 0..6 {
                     w.spawn(Kind::Tank, team, Vec2::new(260.0 + k as f32 * 100.0, y - 40.0 * f.y), f);
                 }
             }
-            play(&mut w, 1, 150.0, 10.0).print("north vs south, loose boxes");
-        }
-        if want("four way") {
-            let mut w = fresh();
-            crate::scenarios::stress(&mut w, 4000);
+        }));
+        v.push(battle("four-way, 4000 a side", 1, 120.0, |w| {
+            crate::scenarios::stress(w, 4000);
             w.place_intel = true;
-            play(&mut w, 1, 120.0, 10.0).print("four-way, 4000 a side");
-        }
-        if want("sweep") {
-            // Each kind on its own, top against a rifle army at the bottom,
-            // the way a player drags out two formations: loose, then blocks.
-            // LAB_KIND=name: only that kind.
-            let only_kind = std::env::var("LAB_KIND").unwrap_or_default();
-            for &kind in Kind::ALL.iter().filter(|k| (k.is_fighter() || matches!(k, Kind::Medic)) && k.name().contains(only_kind.as_str())) {
-                for block in [0, 10] {
-                    let mut w = fresh();
-                    let n = if kind.is_vehicle() || kind.is_special() { 6 } else { 0 };
-                    if n > 0 {
-                        for k in 0..n {
+        }));
+        // Each kind on its own against a rifle army, the way a player drags
+        // out two formations: loose, then blocks. LAB_KIND=name: only that kind.
+        let only_kind = std::env::var("LAB_KIND").unwrap_or_default();
+        for &kind in Kind::ALL.iter().filter(|k| (k.is_fighter() || matches!(k, Kind::Medic)) && k.name().contains(only_kind.as_str())) {
+            for block in [0, 10] {
+                v.push(battle(format!("sweep {} {}", kind.name(), if block > 0 { "blocks" } else { "loose" }), 0, 90.0, move |w| {
+                    if kind.is_vehicle() || kind.is_special() {
+                        for k in 0..6 {
                             w.spawn(kind, 0, Vec2::new(420.0 + k as f32 * 30.0, 300.0), Vec2::Y);
                         }
                     } else {
-                        let pv = crate::scenarios::FormationPreview { kind, team: 0, a: Vec2::new(400.0, 290.0), b: Vec2::new(600.0, 320.0), spacing: 2.0, block, facing: Vec2::Y };
-                        crate::scenarios::place_formation(&mut w, &pv);
+                        let pv = FormationPreview { kind, team: 0, a: Vec2::new(400.0, 290.0), b: Vec2::new(600.0, 320.0), spacing: 2.0, block, facing: Vec2::Y };
+                        place_formation(w, &pv);
                     }
-                    blocks(&mut w, Kind::Infantry, 1, Vec2::new(400.0, 640.0), Vec2::new(600.0, 670.0), block, -Vec2::Y);
-                    let r = play(&mut w, 0, 90.0, 10.0);
-                    let per_min = if r.watched > 0.0 { r.turns as f32 * 60.0 / r.watched } else { 0.0 };
-                    println!(
-                        "sweep {:>16} {}: turns/min {per_min:.2} buzz {:.1}% ditherers {} | {}",
-                        kind.name(),
-                        if block > 0 { "blocks" } else { "loose " },
-                        if r.watched > 0.0 { 100.0 * r.buzz / r.watched } else { 0.0 },
-                        r.ditherers,
-                        r.trace.iter().map(|(t, a, b, g)| format!("{t:.0}s {a}/{b} {g:.0}m")).collect::<Vec<_>>().join(" ")
-                    );
-                }
+                    blocks(w, Kind::Infantry, 1, Vec2::new(400.0, 640.0), Vec2::new(600.0, 670.0), block, -Vec2::Y);
+                }));
             }
         }
-        if want("three") {
-            // Three armies stacked top to bottom, the middle one between two.
-            // LAB_CASE=n: only the n-th of them.
-            let case: Option<usize> = std::env::var("LAB_CASE").ok().and_then(|v| v.parse().ok());
-            for (i, (block, side)) in [(0, 1u8), (0, 0), (10, 1), (10, 0)].into_iter().enumerate() {
-                if case.is_some_and(|c| c != i) {
-                    continue;
-                }
-                let mut w = fresh();
+        // Three armies stacked top to bottom, the middle one between two.
+        for (block, side) in [(0, 1u8), (0, 0), (10, 1), (10, 0)] {
+            v.push(battle(format!("three armies top to bottom, blocks {block}, watching {side}"), side, 120.0, move |w| {
                 for (team, y) in [(0u8, 200.0), (1u8, 500.0), (2u8, 800.0)] {
                     for (i, kind) in [Kind::Infantry, Kind::Heavy, Kind::Railgunner, Kind::Sniper].into_iter().enumerate() {
                         let x = 300.0 + i as f32 * 70.0;
-                        let pv = crate::scenarios::FormationPreview { kind, team, a: Vec2::new(x, y - 15.0), b: Vec2::new(x + 60.0, y + 15.0), spacing: 2.0, block, facing: Vec2::Y };
-                        crate::scenarios::place_formation(&mut w, &pv);
+                        let pv = FormationPreview { kind, team, a: Vec2::new(x, y - 15.0), b: Vec2::new(x + 60.0, y + 15.0), spacing: 2.0, block, facing: Vec2::Y };
+                        place_formation(w, &pv);
                     }
                 }
-                play(&mut w, side, 120.0, 10.0).print(&format!("three armies top to bottom, blocks {block}, watching {side}"));
-            }
+            }));
         }
-        if want("open field") {
-            let mut w = fresh();
+        v.push(battle("open field, blue loose", 1, 90.0, |w| {
             for (i, kind) in [Kind::Infantry, Kind::Heavy, Kind::Swordsman, Kind::Sniper, Kind::Rocket, Kind::Medic].into_iter().enumerate() {
                 let y = 380.0 + i as f32 * 45.0;
-                blocks(&mut w, kind, 0, Vec2::new(260.0, y), Vec2::new(290.0, y + 35.0), 8, Vec2::X);
-                crowd(&mut w, kind, 1, Vec2::new(520.0, y), Vec2::new(540.0, y + 35.0), -Vec2::X);
+                blocks(w, kind, 0, Vec2::new(260.0, y), Vec2::new(290.0, y + 35.0), 8, Vec2::X);
+                crowd(w, kind, 1, Vec2::new(520.0, y), Vec2::new(540.0, y + 35.0), -Vec2::X);
             }
-            play(&mut w, 1, 90.0, 10.0).print("open field, blue loose");
+        }));
+        // Snipers and medics on their own in the open, against rifles.
+        v.push(battle("snipers and medics in the open", 0, 90.0, |w| {
+            crowd(w, Kind::Sniper, 0, Vec2::new(300.0, 440.0), Vec2::new(330.0, 560.0), Vec2::X);
+            crowd(w, Kind::Medic, 0, Vec2::new(270.0, 470.0), Vec2::new(285.0, 530.0), Vec2::X);
+            crowd(w, Kind::Infantry, 0, Vec2::new(340.0, 460.0), Vec2::new(360.0, 540.0), Vec2::X);
+            crowd(w, Kind::Infantry, 1, Vec2::new(560.0, 430.0), Vec2::new(600.0, 570.0), -Vec2::X);
+        }));
+        // Eight armies, each a mix, round the map: everyone has two neighbours.
+        v.push(battle("eight-team free-for-all", ALL, 150.0, |w| {
+            let m = Vec2::splat(w.size() * 0.5);
+            for t in 0..8u8 {
+                let a = t as f32 / 8.0 * std::f32::consts::TAU;
+                let at = m + Vec2::from_angle(a) * 330.0;
+                let face = (m - at).normalize();
+                let side = face.perp();
+                for (i, kind) in [Kind::Infantry, Kind::Heavy, Kind::Sniper, Kind::Medic].into_iter().enumerate() {
+                    let c = at + side * (i as f32 * 26.0 - 39.0);
+                    blocks(w, kind, t, c - Vec2::splat(10.0), c + Vec2::splat(10.0), if kind == Kind::Infantry { 10 } else { 0 }, face);
+                }
+                w.spawn(Kind::Tank, t, at - face * 20.0, face);
+            }
+        }));
+        v
+    }
+
+    /// A random battle from `seed`: 2 to 8 sides, each a few groups of
+    /// random kinds, loose or in blocks; some walls; now and then a fort.
+    fn fuzz(seed: u64) -> Battle {
+        battle(format!("fuzz {seed}"), ALL, 120.0, move |w| {
+            let mut rng = fastrand::Rng::with_seed(seed);
+            let kinds: Vec<Kind> = Kind::ALL.iter().copied().filter(|k| !k.is_static() && *k != Kind::Carrier).collect();
+            let m = Vec2::splat(w.size() * 0.5);
+            let sides = if rng.f32() < 0.15 { 8 } else { rng.u8(2..=4) };
+            let first = if rng.f32() < 0.2 {
+                small_fort(w, m - Vec2::new(250.0, 0.0));
+                1
+            } else {
+                0
+            };
+            let turn = rng.f32() * std::f32::consts::TAU;
+            for t in first..sides {
+                let a = turn + t as f32 / sides as f32 * std::f32::consts::TAU;
+                let at = m + Vec2::from_angle(a) * rng.f32().mul_add(120.0, 220.0);
+                let face = (m - at).normalize();
+                for _ in 0..rng.usize(2..=5) {
+                    let kind = kinds[rng.usize(..kinds.len())];
+                    let c = at + Vec2::new(rng.f32() - 0.5, rng.f32() - 0.5) * 120.0;
+                    if kind.is_vehicle() || kind.is_special() || kind == Kind::General {
+                        for _ in 0..rng.usize(1..=4) {
+                            w.spawn(kind, t, c + Vec2::new(rng.f32(), rng.f32()) * 20.0, face);
+                        }
+                        continue;
+                    }
+                    let half = Vec2::new(rng.f32().mul_add(25.0, 5.0), rng.f32().mul_add(25.0, 5.0));
+                    let block = if rng.bool() { 10 } else { 0 };
+                    blocks(w, kind, t, c - half, c + half, block, face);
+                }
+            }
+            for _ in 0..rng.usize(0..=8) {
+                let tile = [Tile::Wall, Tile::HalfWall, Tile::Sandbag, Tile::Wire][rng.usize(..4)];
+                let a = m + Vec2::new(rng.f32() - 0.5, rng.f32() - 0.5) * 500.0;
+                let b = a + Vec2::from_angle(rng.f32() * std::f32::consts::TAU) * rng.f32().mul_add(60.0, 20.0);
+                w.walls.paint_line(a, b, 1.0, tile);
+            }
+            w.recount();
+        })
+    }
+
+    struct Stats {
+        name: String,
+        mean: [f32; 9],
+        sd: [f32; 9],
+        runs: usize,
+    }
+
+    /// Plays every battle `runs` times, moved a little differently each
+    /// time, side by side; prints each in full when run once.
+    fn run_all(list: &[Battle], runs: u32) -> Vec<Stats> {
+        use rayon::prelude::*;
+        let one = std::env::var("LAB_JITTER").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+        let jobs: Vec<(usize, u32)> = (0..list.len()).flat_map(|b| (1..=runs).map(move |k| (b, k))).collect();
+        let done: Vec<(usize, Report)> = jobs
+            .par_iter()
+            .map(|&(b, k)| {
+                let bt = &list[b];
+                let mut w = fresh();
+                (bt.build)(&mut w);
+                (b, play_jittered(&mut w, bt.side, bt.secs, 10.0, if runs == 1 { one } else { k }))
+            })
+            .collect();
+        (0..list.len())
+            .map(|b| {
+                let mine: Vec<&Report> = done.iter().filter(|d| d.0 == b).map(|d| &d.1).collect();
+                if runs == 1 {
+                    mine[0].print(&list[b].name);
+                }
+                let scores: Vec<[f32; 9]> = mine.iter().map(|r| r.score()).collect();
+                let n = scores.len() as f32;
+                let mean: [f32; 9] = std::array::from_fn(|i| scores.iter().map(|s| s[i]).sum::<f32>() / n);
+                let sd: [f32; 9] = std::array::from_fn(|i| (scores.iter().map(|s| (s[i] - mean[i]).powi(2)).sum::<f32>() / (n - 1.0).max(1.0)).sqrt());
+                Stats { name: list[b].name.clone(), mean, sd, runs: scores.len() }
+            })
+            .collect()
+    }
+
+    fn print_board(board: &[Stats]) {
+        println!("{:<52} {}", "battle", MEASURES.map(|m| format!("{m:>13}")).join(""));
+        for s in board {
+            let cells: String = (0..9).map(|i| format!("{:>13}", format!("{:.2}±{:.2}", s.mean[i], s.sd[i]))).collect();
+            println!("{:<52} {cells}", s.name);
         }
+    }
+
+    fn board_path(name: &str) -> std::path::PathBuf {
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/lab").join(format!("{name}.tsv"))
+    }
+
+    /// LAB_SAVE=name keeps the scoreboard; LAB_BASE=name sets it against one
+    /// kept before and says which measures moved beyond the noise.
+    fn save_and_compare(board: &[Stats]) {
+        if let Ok(name) = std::env::var("LAB_SAVE") {
+            let p = board_path(&name);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            let mut out = String::new();
+            for s in board {
+                for i in 0..9 {
+                    out += &format!("{}\t{}\t{}\t{}\t{}\n", s.name, MEASURES[i], s.mean[i], s.sd[i], s.runs);
+                }
+            }
+            std::fs::write(&p, out).unwrap();
+            println!("saved {}", p.display());
+        }
+        let Ok(base) = std::env::var("LAB_BASE") else { return };
+        let Ok(text) = std::fs::read_to_string(board_path(&base)) else {
+            println!("no scoreboard {base}");
+            return;
+        };
+        let old: HashMap<(String, String), (f32, f32)> = text
+            .lines()
+            .filter_map(|l| {
+                let f: Vec<&str> = l.split('\t').collect();
+                Some(((f.first()?.to_string(), f.get(1)?.to_string()), (f.get(2)?.parse().ok()?, f.get(3)?.parse().ok()?)))
+            })
+            .collect();
+        let (mut worse, mut better) = (0, 0);
+        println!("-- against {base}:");
+        for s in board {
+            for i in 0..9 {
+                let Some(&(m, sd)) = old.get(&(s.name.clone(), MEASURES[i].to_string())) else { continue };
+                let d = s.mean[i] - m;
+                if d.abs() <= FLOOR[i].max(sd + s.sd[i]) {
+                    continue;
+                }
+                let bad = (d > 0.0) == WORSE_UP[i];
+                if bad { worse += 1 } else { better += 1 }
+                println!("   {} {:<52} {:>10} {:.2} -> {:.2}", if bad { "WORSE " } else { "better" }, s.name, MEASURES[i], m, s.mean[i]);
+            }
+        }
+        println!("-- {worse} worse, {better} better");
+    }
+
+    /// Every lab battle. `cargo test --release lab_report -- --ignored --nocapture`
+    /// LAB=text: only battles with it in their name (LAB==name: only that
+    /// one). LAB_RUNS=n: each n times,
+    /// averaged (once, printed in full, by default). LAB_SAVE / LAB_BASE: see
+    /// `save_and_compare`.
+    #[test]
+    #[ignore]
+    fn lab_report() {
+        let only = std::env::var("LAB").unwrap_or_default();
+        // (LAB==name: that one only.)
+        let list: Vec<Battle> = battles()
+            .into_iter()
+            .filter(|b| only.strip_prefix('=').map_or(b.name.contains(&only), |exact| b.name == exact))
+            .collect();
+        if std::env::var("LAB_DESCRIBE").is_ok() {
+            for b in &list {
+                let mut w = fresh();
+                (b.build)(&mut w);
+                println!("== {}", b.name);
+                describe(&w);
+            }
+        }
+        let runs = std::env::var("LAB_RUNS").ok().and_then(|v| v.parse().ok()).unwrap_or(1);
+        let board = run_all(&list, runs);
+        print_board(&board);
+        save_and_compare(&board);
+    }
+
+    /// What no battle should show: past these, a fuzz battle is a bug to look at.
+    const BAD: [f32; 9] = [15.0, 120.0, 0.5, 3.0, 25.0, 15.0, 60.0, -1.0, -1.0];
+
+    /// Random battles, flagged where they break a rule.
+    /// `cargo test --release lab_fuzz -- --ignored --nocapture`
+    /// LAB_FUZZ=n: n of them (30). LAB_FUZZ_SEED=s: only that one, in full.
+    #[test]
+    #[ignore]
+    fn lab_fuzz() {
+        let list: Vec<Battle> = match std::env::var("LAB_FUZZ_SEED").ok().and_then(|v| v.parse().ok()) {
+            Some(s) => vec![fuzz(s)],
+            None => (0..std::env::var("LAB_FUZZ").ok().and_then(|v| v.parse().ok()).unwrap_or(30)).map(fuzz).collect(),
+        };
+        if list.len() == 1 {
+            let mut w = fresh();
+            (list[0].build)(&mut w);
+            describe(&w);
+        }
+        let board = run_all(&list, 1);
+        print_board(&board);
+        save_and_compare(&board);
+        let mut flagged = 0;
+        for s in &board {
+            let bad: Vec<String> = (0..9).filter(|&i| BAD[i] >= 0.0 && s.mean[i] > BAD[i]).map(|i| format!("{} {:.2}", MEASURES[i], s.mean[i])).collect();
+            if !bad.is_empty() {
+                flagged += 1;
+                println!("FLAG {}: {}", s.name, bad.join(", "));
+            }
+        }
+        println!("-- {flagged} of {} flagged", board.len());
     }
 }
