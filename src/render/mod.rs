@@ -17,6 +17,8 @@ const DECAL_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 const DECAL_RES: u32 = 4096;
 /// Not a troop: an exclamation mark floating over one (see units.wgsl).
 const MARK_KIND: u32 = 200;
+/// A mark's flag (in the high byte): a white flag, for troops running.
+const BROKEN_MARK: u32 = 1;
 /// Not a troop: a land mine (see units.wgsl).
 const MINE_KIND: u32 = 201;
 /// Instance flag (in the high byte of kind_flags): placement preview ghost.
@@ -944,6 +946,23 @@ impl Renderer {
                 team: u.alert_team as u32,
                 kind_flags: MARK_KIND,
                 flash: u.alert,
+                hit: u.kind.stats().radius,
+            })
+        }));
+        // A white flag over troops that have broken and are running, gone
+        // once they rally. (Not over one with news to tell: that mark first.)
+        self.units_scratch.par_extend(world.units.par_iter().filter(|u| u.mood == crate::sim::world::command::MOOD_BROKEN && u.alert <= 0.0).filter_map(|u| {
+            if u.pos.x < view_min.x || u.pos.y < view_min.y || u.pos.x > view_max.x || u.pos.y > view_max.y {
+                return None;
+            }
+            Some(UnitInstance {
+                pos: u.look(lag).pos.to_array(),
+                dir: [0.0, -1.0],
+                radius: 0.42,
+                hp: 0.0,
+                team: u.team as u32,
+                kind_flags: MARK_KIND | (BROKEN_MARK << 8),
+                flash: 0.5,
                 hit: u.kind.stats().radius,
             })
         }));

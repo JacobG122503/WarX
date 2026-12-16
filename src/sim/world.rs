@@ -312,6 +312,9 @@ const YELL: f32 = 12.0;
 const PASS_ON: f32 = 7.0;
 /// Scouts don't go nearer than this to enemies they've seen.
 const SCOUT_KEEP_OFF: f32 = 90.0;
+/// How much nearer (m, about) another enemy must be for a troop to turn from
+/// the one it is after.
+const SWITCH_TARGET: f32 = 5.0;
 /// Seconds a scout keeps to where it picked before thinking again about
 /// anything but getting there (the time, in quarter seconds, in `task_cell`),
 /// and how much better the new place must look.
@@ -4825,6 +4828,11 @@ fn think(i: usize, c: &Ctx, ev: &mut Vec<Ev>) -> Unit {
                 let mut others = c.attackers.get(j as usize).copied().unwrap_or(0) as f32;
                 if j == cur {
                     others -= 1.0;
+                } else if !s.melee {
+                    // Another much the same isn't worth turning to (between
+                    // two, it turned from one to the other and back). Blades
+                    // go for whoever is nearest.
+                    eff += SWITCH_TARGET;
                 }
                 eff += crowd_k * others.clamp(0.0, 8.0);
                 if is_bomber {
@@ -4860,6 +4868,24 @@ fn think(i: usize, c: &Ctx, ev: &mut Vec<Ev>) -> Unit {
                 if jj != NONE {
                     (j, jc) = (jj, cc);
                     break;
+                }
+            }
+            // The one it's after, if still the best: the search gives up after
+            // a few looks, often before getting to it among many much the
+            // same, and it turned from one to another and back.
+            if let Some(o) = c.units.get(cur as usize).filter(|o| !s.melee && cur != NONE && j != cur && o.team != u.team && o.hp > 0.0) {
+                let d2 = o.pos.distance_squared(u.pos);
+                let armor_first = u.kind == Kind::Rocket && o.kind.stats().armor < 0.3 && c.units.get(j as usize).is_some_and(|b| b.kind.stats().armor >= 0.3);
+                let told = known & (1 << o.team) != 0;
+                if !armor_first
+                    && d2 < sight * sight
+                    && d2 >= min2
+                    && cost(cur, d2) < jc
+                    && may_engage(c, u, post, cur)
+                    && worth_it(c, u, cur, d2)
+                    && ((!need_los && told) || d2 < 9.0 || c.walls.los(u.pos, o.pos))
+                {
+                    (j, jc) = (cur, cost(cur, d2));
                 }
             }
             // Their General above all, and whoever is after ours.
@@ -5264,12 +5290,27 @@ fn think(i: usize, c: &Ctx, ev: &mut Vec<Ev>) -> Unit {
     }
 
     // ---- facing
+    // The enemy it has its eye on, just out of reach (as it comes in and
+    // out of reach, it would turn to it and away and back).
+    let eye_on = || has_enemy_target.then(|| (c.units[tgt as usize].pos - u.pos).try_normalize()).flatten();
     let want = face.or_else(|| {
-        // In a block that's standing, shuffling into place: still facing
-        // its front, not every way it's nudged.
-        if let Some(q) = squad.filter(|q| q.vel.length_squared() < 0.25 && q.facing != Vec2::ZERO) {
-            Some(q.facing)
-        } else if n.vel.length_squared() > 0.25 {
+        if let Some(q) = squad.filter(|q| q.facing != Vec2::ZERO) {
+            // In a block: standing, shuffling into place, still facing its
+            // front (or its man), not every way it's nudged; on the march,
+            // the way the block goes.
+            if q.vel.length_squared() < 0.25 {
+                eye_on().or(Some(q.facing))
+            } else {
+                q.vel.try_normalize()
+            }
+        } else if n.vel.length_squared() < 1.0 && eye_on().is_some() {
+            eye_on()
+        } else if let Some(a) = c.units.get(n.task_cell as usize).filter(|a| u.kind == Kind::Medic && n.task_cell != NONE && a.team == u.team && a.pos.distance_squared(u.pos) < 15.0 * 15.0) {
+            // A medic keeping behind its man looks the way he does, not
+            // every way it steps to keep there.
+            a.dir.try_normalize()
+        } else if n.vel.length() > (s.speed * 0.4).min(1.5).max(0.5) {
+            // (Not every way a slow drift through a crowd takes it.)
             Some(n.vel.normalize())
         } else {
             None
@@ -5382,6 +5423,41 @@ mod tests {
         w.apply_terrain(None);
         assert_eq!(w.size(), MAP_SIZE);
         assert!(w.units.is_empty());
+    }
+
+    #[test]
+    fn a_troop_keeps_to_one_of_two_enemies_much_the_same_way_off() {
+        // Enemies coming on side by side: it turned from one to the other
+        // and back as each in turn came a step nearer, spinning on the spot.
+        let mut w = World::new();
+        for k in 0..6 {
+            w.spawn(Kind::Sniper, 0, Vec2::new(470.0 + k as f32 * 12.0, 500.0), -Vec2::Y);
+        }
+        for k in 0..30 {
+            w.spawn(Kind::Heavy, 1, Vec2::new(430.0 + (k % 15) as f32 * 10.0, 370.0 + (k / 15) as f32 * 3.0), Vec2::Y);
+        }
+        // (Told apart by seed: indices change as the dead are cleared away.)
+        for (k, u) in w.units.iter_mut().enumerate() {
+            u.seed = k as u16;
+        }
+        let mut last = vec![None::<u16>; 6];
+        let mut switches = 0;
+        for _ in 0..(8.0 * 60.0) as usize {
+            w.step(1.0 / 60.0);
+            let alive: Vec<u16> = w.units.iter().filter(|u| u.hp > 0.0).map(|u| u.seed).collect();
+            let now: Vec<Option<u16>> = w.units.iter().filter(|u| u.kind == Kind::Sniper).map(|u| w.units.get(u.target as usize).map(|o| o.seed)).collect();
+            for (l, &t) in last.iter_mut().zip(&now) {
+                if let (Some(a), Some(b)) = (*l, t) {
+                    if a != b && alive.contains(&a) {
+                        switches += 1;
+                    }
+                }
+                if t.is_some() {
+                    *l = t;
+                }
+            }
+        }
+        assert!(switches <= 6, "turned from one to another {switches} times");
     }
 
     #[test]

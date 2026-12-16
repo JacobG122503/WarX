@@ -38,7 +38,13 @@ The existing rules still hold:
   - medics keep to one fighter;
   - troops in a standing block face its front;
   - shooters look for a new target the moment theirs falls;
-  - guards help friends near them.
+  - guards help friends near them;
+  - tank blocks go through a long wall instead of round to a far gate;
+  - engineers on the move don't stop to sandbag;
+  - scouts: no spinning in big packs, no running from enemy scouts (they run from where most of the enemy is);
+  - troops keep to the enemy they're after unless another is clearly nearer (the target search used to give up before reaching it, so they flicked between targets and spun);
+  - facing: a block on the march faces the way it goes, a slow drift doesn't turn anyone, a medic faces the way its fighter does.
+- Phase 2 so far: troops that break and run show a white flag over their heads until they rally.
 - Found and left for Phase 2: in the big Red Fort, blocks queue along the wall to the gate (not under fire). The cure is a siege that uses more than one way in.
 
 ## Phase 0: measure first (the harness)

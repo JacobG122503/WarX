@@ -163,6 +163,19 @@ fn fs_unit(in: UOut) -> @location(0) vec4<f32> {
         if (rpx < 1.6) {
             return vec4<f32>(0.0);
         }
+        if ((flags & 1u) != 0u) {
+            // Running: a white flag on a short pole, flapping.
+            let p = in.q;
+            let pole = sd_box(p - vec2<f32>(-0.55, 0.1), vec2<f32>(0.09, 1.3));
+            let wave = 0.12 * sin(p.x * 4.0 + g.time * 9.0);
+            let cloth = sd_box(p - vec2<f32>(0.25, -0.65 + wave), vec2<f32>(0.75, 0.5)) - 0.04;
+            let d = min(pole, cloth);
+            var m = vec4<f32>(0.0);
+            m = over(m, vec3<f32>(0.02, 0.015, 0.01), cov(d - 0.22, aa));
+            m = over(m, vec3<f32>(0.35, 0.3, 0.25), cov(pole, aa));
+            m = over(m, mix(vec3<f32>(1.0), team, 0.1), cov(cloth, aa));
+            return m;
+        }
         // Pops in a little oversized, fades at the end.
         let p = in.q / (1.0 + 0.45 * smoothstep(0.8, 1.0, flash) * (1.0 - smoothstep(0.98, 1.0, flash)));
         let w = mix(0.2, 0.36, clamp((0.6 - p.y) / 2.2, 0.0, 1.0));

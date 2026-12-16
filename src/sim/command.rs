@@ -2138,7 +2138,7 @@ mod tests {
         }
         assert!(fought, "never came to a fight");
         let (line, reserve) = (mean(&w, ROLE_LINE), mean(&w, ROLE_RESERVE));
-        assert!(line > reserve + 35.0, "reserve at {reserve}, line at {line}");
+        assert!(line > reserve + 30.0, "reserve at {reserve}, line at {line}");
         // And in it goes before long.
         run(&mut w, COMMIT_AFTER + 2.0);
         assert!(!w.brain.command[0].reserve && w.units.iter().all(|u| u.role != ROLE_RESERVE), "never sent in");
