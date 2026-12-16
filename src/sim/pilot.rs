@@ -470,14 +470,10 @@ pub(super) fn think(i: usize, c: &Ctx, hands: &Hands, ev: &mut Vec<Ev>) -> Unit 
     n
 }
 
-/// How readily `o` gives way to a push from a `pusher`: 1 goes along at full
-/// speed, 0 doesn't budge.
-fn gives(pusher: Kind, o: &Unit) -> f32 {
-    if o.kind.is_static() {
-        return 0.0;
-    }
-    let share = (pusher.stats().radius / o.kind.stats().radius).powi(4);
-    if share < 0.05 { 0.0 } else { share.min(1.0) }
+/// How readily `o` gives way to the player: whoever is under control shoves
+/// everyone that moves, a tank included, at full speed. Buildings don't budge.
+fn gives(o: &Unit) -> f32 {
+    if o.kind.is_static() { 0.0 } else { 1.0 }
 }
 
 /// Everyone within reach of a move from `a` to `b` by someone `r` wide.
@@ -526,7 +522,8 @@ pub(super) fn barge(i: usize, c: &Ctx, next: &mut [Unit]) {
     let r = kind.stats().radius;
     let to = next[i].pos;
     let step = to - u.pos;
-    let most = step.length() + 0.02;
+    // (Aside, out of the way, takes more than the step itself.)
+    let most = step.length() * 2.0 + 0.02;
 
     // ---- pass the push on from one to the next, outward
     // Who was pushed, and from where.
@@ -540,7 +537,7 @@ pub(super) fn barge(i: usize, c: &Ctx, next: &mut [Unit]) {
             let (now, ra) = (next[a as usize].pos, next[a as usize].kind.stats().radius);
             for j in around(c, was, now, ra) {
                 let o = next[j as usize];
-                let give = gives(kind, &o);
+                let give = gives(&o);
                 if j as usize == i || j == a || give == 0.0 || (o.pos - was).dot(now - was) <= 0.0 {
                     continue;
                 }
@@ -552,7 +549,10 @@ pub(super) fn barge(i: usize, c: &Ctx, next: &mut [Unit]) {
                 if deep <= 1e-4 {
                     continue;
                 }
-                let away = off.try_normalize().unwrap_or(step.normalize_or(Vec2::X));
+                // The player shoves people aside, out of the way, not along ahead.
+                let ahead = step.normalize_or(Vec2::X);
+                let off = if a as usize == i { off - ahead * off.dot(ahead).max(0.0) * 0.8 } else { off };
+                let away = off.try_normalize().unwrap_or(ahead.perp());
                 let ro = o.kind.stats().radius;
                 let p = (o.pos + away * (deep.min(most) * give)).clamp(Vec2::splat(ro), Vec2::splat(c.walls.size() - ro));
                 let p = c.walls.collide(o.pos, outside_buildings(j as usize, c, p, ro), width(o.kind)).0;
@@ -586,8 +586,9 @@ pub(super) fn barge(i: usize, c: &Ctx, next: &mut [Unit]) {
             next[j as usize].pos = c.walls.collide(from, p, width(o.kind)).0;
         }
     }
-    // Nothing on foot holds up a vehicle.
-    let p = stop_at(u.pos, to, r, &bodies(next, i, u.pos, to, r, !kind.is_vehicle()));
+    // What can't make room (backed against a wall) is slid around, or at
+    // worst walked past: troops never hold up the player.
+    let p = stop_at(u.pos, to, r, &bodies(next, i, u.pos, to, r, false));
     if p != to {
         let n = &mut next[i];
         n.pos = c.walls.collide(u.pos, p, width(kind)).0;
@@ -1142,8 +1143,8 @@ mod tests {
         w
     }
 
-    /// The player shoves whoever is in the way, if they aren't far heavier, and
-    /// never ends up inside anyone. (Flash phases through everything.)
+    /// The player shoves whoever is in the way, a tank too, and never ends up
+    /// inside anyone. (Flash phases through everything.)
     #[test]
     fn the_player_pushes_people_aside_but_never_walks_through_them() {
         for kind in Kind::ALL.into_iter().filter(|k| can_control(*k) && !k.is_static() && *k != Kind::Flash) {
@@ -1161,11 +1162,14 @@ mod tests {
                 let moved = w.units[2..].iter().zip(&before[2..]).map(|(u, p)| u.pos.distance(*p)).fold(0.0, f32::max);
                 let got = me(&w).pos.x - HERE.x;
                 println!("{kind:?} into {team} {other:?}: moved {moved:.2}, got {got:.2}, closest {:.2}", closest / (r + ro));
-                assert!(closest > (r + ro) * 0.9, "{kind:?} is {closest} m from a {other:?}");
+                // (Enemies walk into the player too, who doesn't back off from them.)
+                let most_in = if team == 1 { 0.85 } else { 0.9 };
+                assert!(closest > (r + ro) * most_in, "{kind:?} is {closest} m from a {other:?}");
                 if other == Kind::Infantry {
                     assert!(moved > 0.5 && got > 2.0 + r + ro, "{kind:?} can't push a {other:?}");
-                } else if !kind.is_vehicle() && kind != Kind::Zeus && other == Kind::Tank {
-                    assert!(moved < 0.9 && got < 2.1, "{kind:?} pushed a {other:?}");
+                } else {
+                    // Even a tank is shoved, if slowly: nothing movable stops the player dead.
+                    assert!(moved > 0.1 && got > 2.0, "{kind:?} stuck on a {other:?}");
                 }
             }
         }
@@ -1249,6 +1253,55 @@ mod tests {
                 (h.go, h.run) = (turn.perp(), k % 50 < 10);
                 w.step(DT);
                 assert!(w.units.iter().all(|u| u.pos.is_finite() && u.dir.is_finite() && u.hp.is_finite()), "{kind:?}");
+            }
+        }
+    }
+}
+
+
+#[cfg(test)]
+mod barging {
+    use super::*;
+    const DT: f32 = 1.0 / 60.0;
+    const HERE: Vec2 = Vec2::new(500.0, 500.0);
+
+    /// How far the player gets east in 10 s through `deep` rows of `other`,
+    /// and the most it was ever set back in one step.
+    fn through(kind: Kind, other: Kind, team: u8, deep: usize) -> (f32, f32) {
+        let mut w = World::new();
+        w.spawn(kind, 0, HERE, Vec2::X);
+        w.spawn(Kind::Barracks, 1, Vec2::new(960.0, 960.0), Vec2::X);
+        w.follow = 0;
+        w.hands = Some(Hands { aim: HERE + Vec2::X * 10.0, go: Vec2::X, ..Default::default() });
+        w.immortal = true;
+        let ro = other.stats().radius;
+        for d in 0..deep {
+            for k in 0..13i32 {
+                let p = Vec2::new(3.0 + d as f32 * ro * 2.1, (k - 6) as f32 * ro * 2.1);
+                w.spawn(other, team, HERE + p, Vec2::X);
+            }
+        }
+        let (mut back, mut prev) = (0.0f32, HERE);
+        for _ in 0..600 {
+            w.units.iter_mut().for_each(|u| u.cooldown = 10.0);
+            w.step(DT);
+            let p = w.units[w.follow as usize].pos;
+            back = back.max(prev.x - p.x);
+            prev = p;
+        }
+        (prev.x - HERE.x, back)
+    }
+
+    /// Under control, a troop walks through a crowd, friend or foe, as fast as
+    /// over open ground: everyone is shoved aside, and nobody sets it back.
+    #[test]
+    fn the_player_is_never_held_up_or_set_back_by_troops() {
+        for kind in [Kind::Infantry, Kind::Heavy] {
+            let (open, _) = through(kind, Kind::Infantry, 0, 0);
+            for (other, team, deep) in [(Kind::Infantry, 0, 6), (Kind::Infantry, 1, 6), (Kind::Heavy, 0, 4)] {
+                let (got, back) = through(kind, other, team, deep);
+                println!("{kind:?} through {deep} rows of {other:?} (team {team}): {got:.1} of {open:.1} m, set back {back:.3}");
+                assert!(got > open * 0.97 && back < 1e-3, "{kind:?} through {other:?} team {team}: {got} of {open} m, set back {back}");
             }
         }
     }

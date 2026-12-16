@@ -4506,7 +4506,9 @@ fn travel(i: usize, c: &Ctx, n: &mut Unit, mut desired: Vec2, marching: bool, ev
             }
             for o in c.cgrid.bodies(cell) {
                 let j = o.index;
-                if j as usize == i {
+                // The player is never pushed back by anyone who can be moved:
+                // they're shoved aside instead (pilot::barge).
+                if j as usize == i || (i as u32 == c.driven && o.bits & Body::FIXED == 0) {
                     continue;
                 }
                 checked += 1;
